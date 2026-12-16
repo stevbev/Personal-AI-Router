@@ -77,6 +77,8 @@ Three pull requests, not one. Task 1 is already separate; the rest splits where 
 
 PR C must not open before PR B is merged, since it deletes fields B introduces readers for. Task 14's measurement belongs to PR B's branch and can be committed while C is in review.
 
+Execution order inside PR B differs from the numbering once: **Task 6 precedes Task 5**, because Task 5 marshals the shared `noderec.EngineCapacity` rather than a second private wire struct. Everything else runs in numeric order.
+
 ## Two Decisions the Implementer Must Not Make Alone
 
 1. **Task 3 Step 6 (`--metrics` on PAIR-started llama.cpp)** changes what PAIR launches and what a LAN peer can read. Implement only on an explicit yes.
@@ -278,7 +280,7 @@ git commit -s -m "feat(engine-manager): read slot, queue and context facts from 
 
 **Interfaces:**
 - Consumes: `Executor.engineCapacity(ctx)` (Task 3), `pokeLoaded()` (`loadedwatch.go:145-150`), the last-good retention discipline of `sweepModels`/`changedEngines` (`loadedwatch.go:99-172`).
-- Produces: `const engineCapacityMethod = "engine:capacity-changed"`; notification payload `capacityChangedParams{Engine string `json:"engine"`; Capacity engineCapacitySample `json:"capacity"`}`; the existing `watchLoaded` tick (`loadedwatch.go:51-78`) gains a capacity sweep beside the model sweep, keeping `e.loadedPollInterval` (5 s default) and the single `loadedPoke` channel — **no second ticker and no second poke**. A transient capacity failure **retains the previous sample and does not emit**, exactly as `loadedwatch.go:154-162` refuses to treat a vanished key as a change.
+- Produces: the existing `watchLoaded` tick (`loadedwatch.go:51-78`) gains a capacity sweep beside the model sweep, keeping `e.loadedPollInterval` (5 s default) and the single `loadedPoke` channel — **no second ticker and no second poke** — published through `capacitySnapshot()`. **No new notification:** every consumer pulls (the scanner's loopback fetch for the local node, its mTLS fetch for peers), so a push would be dead wire plus a contract-exception entry for nothing. A transient capacity failure **retains the previous sample**, exactly as `loadedwatch.go:154-162` refuses to treat a vanished key as a change.
 
 - [ ] **Step 1: Write the failing tests**
 
@@ -289,7 +291,7 @@ func TestWatchTick_EmitsCapacityWhenTheCeilingChangesEvenThoughSlotsStayIdle(t *
 func TestWatchTick_AFailedCapacitySweepStillEmitsResidency(t *testing.T)
 ```
 
-Build the executor with a capturing `emit` — `newTestExecutor` passes a no-op (`executor_test.go:59-64`), so construct `NewExecutor(reg, NewReporter(nil), capture, t.TempDir())` locally. First test: tick 1 emits nothing; `POST /testctl/state` changes `slots_total` 8→4; tick 2 emits once per changed engine with `Engine` set. Second: turn reporting off (`{"known":false}`) on the third tick ⇒ no capacity emission, and `capacitySnapshot()` still returns the second tick's pointers. Third: only `SlotsTotal` changes while slots stay idle ⇒ one emission (config facts are not ignorable). Fourth: capacity reads fail while residency reads succeed ⇒ `engine:models-changed` still fires and `engine:capacity-changed` does not — the pair no longer shares a payload but must still not share a failure.
+Read the result through `capacitySnapshot()`, not through a notification — this task publishes no notification. Build the executor with a capturing `emit` (`newTestExecutor` passes a no-op, `executor_test.go:59-64`, so construct `NewExecutor(reg, NewReporter(nil), capture, t.TempDir())` locally) only where a test needs to see the **residency** notification. First test: after the first tick the snapshot reports `slotsTotal == 8`; `POST /testctl/state` changes `slots_total` to 4; after the next tick it reports 4. Second: turn reporting off (`{"known":false}`) ⇒ the snapshot still returns the previous tick's pointers, unchanged. Third: only `SlotsTotal` moves while slots stay idle ⇒ the snapshot reflects the new ceiling (config facts are never ignorable). Fourth: capacity reads fail while residency reads succeed ⇒ `engine:models-changed` still fires and the model sweep still advances — two sweeps on one tick must not share a failure.
 
 - [ ] **Step 2: Run them to verify they fail**
 
@@ -298,23 +300,17 @@ Expected: FAIL — the tick emits no capacity notification, and `capacitySnapsho
 
 - [ ] **Step 3: Implement the watcher as one tick with two independent sweeps**
 
-Use **one** ticker driving both sweeps rather than a second loop: `sweepModels` already returns the residency snapshot (`loadedwatch.go:99-140` returns `res ModelsResult`), and a second loop would double the per-engine HTTP calls just to learn which models are resident. So each tick runs the model sweep and `engineCapacity(ctx)` in sequence, then emits `engine:models-changed` and `engine:capacity-changed` under **separate** error paths — a failed capacity sweep must not suppress a residency emission or vice versa, which is the reason they were never merged into one notification. Feed the model sweep's per-engine loaded list into the capacity sample's `Models` map so `Loaded` costs no extra request. Reuse `pokeLoaded`'s two call sites (`manager.go:587`, `modelrequest.go:157`) to wake the shared tick, and extend `residencyNeutralActions` (`loadedwatch.go:37-41`) so pure-read actions still skip it.
+Use **one** ticker driving both sweeps rather than a second loop: `sweepModels` already returns the residency snapshot (`loadedwatch.go:99-140` returns `res ModelsResult`), and a second loop would double the per-engine HTTP calls just to learn which models are resident. So each tick runs the model sweep and `engineCapacity(ctx)` in sequence, storing the capacity result in the cache and emitting `engine:models-changed` only from the model sweep's path — a failed capacity sweep must not suppress a residency emission. Feed the model sweep's per-engine loaded list into the capacity sample's `Models` map so `Loaded` costs no extra request. Reuse `pokeLoaded`'s two call sites (`manager.go:587`, `modelrequest.go:157`) to wake the shared tick, and extend `residencyNeutralActions` (`loadedwatch.go:37-41`) so pure-read actions still skip it.
 
 - [ ] **Step 4: Run the tests to verify they pass**
 
 Run: `cd services/nvpair-engine-manager && go test ./... -run 'TestWatchTick|TestSweepModels' -v`
 Expected: PASS, with the residency watcher's six existing `TestSweepModels_*` tests unchanged.
 
-- [ ] **Step 5: Register the new notification as broker-internal**
-
-`engine:capacity-changed` is emitted by engine-manager and consumed only by the broker, so the desktop contract check will call it an unintegrated method. Add an entry to `desktop/docs/service-contract-exceptions.json`'s `ignoredMethods` in the established style — one sentence naming producer, consumer and why PAIR does not render it; `schedule:priority` in that same file is the model to copy, since it is the same shape of broker-internal routing notification. This file is hand-edited (unlike `services-api.md`), and the reason is required by its own `$comment`.
-
-Verify: `cd desktop && npm run service-contracts:check` exits clean.
-
-- [ ] **Step 6: Commit**
+- [ ] **Step 5: Commit**
 
 ```bash
-git add services/nvpair-engine-manager/loadedwatch.go services/nvpair-engine-manager/enginestate_test.go desktop/docs/service-contract-exceptions.json
+git add services/nvpair-engine-manager/loadedwatch.go services/nvpair-engine-manager/enginestate_test.go
 git commit -s -m "feat(engine-manager): keep a per-engine capacity sample beside the residency watch"
 ```
 
@@ -327,7 +323,7 @@ git commit -s -m "feat(engine-manager): keep a per-engine capacity sample beside
 - Test: `services/nvpair-engine-manager/httpserver_test.go`, `services/nvpair-engine-manager/models_gate_test.go`
 
 **Interfaces:**
-- Consumes: `e.capacitySnapshot()` (Task 3/4), `loopbackOnly` (`httpserver.go:114-124`), `requirePinnedPeer(mesh, h)` (`:155-159`).
+- Consumes: `e.capacitySnapshot()` (Task 3/4), `noderec.EngineCapacity` (**Task 6 — do it first**), `loopbackOnly` (`httpserver.go:114-124`), `requirePinnedPeer(mesh, h)` (`:155-159`).
 - Produces: `const engineCapacityPath = "/v1/engine-state"`; `engineCapacityHandler(exec)` registered on **both** muxes exactly as `modelsPath` is (`:55` plain+loopback, `:57` TLS+pinned). Wire shape is the exported view of the sample — `{"engines":{"<engine>":{"slotsTotal":8,"slotsInUse":3,"queueLength":1,"contextPool":32768,"contextPerSlot":4096,"models":[{"name":"…","loaded":true,"slotsShare":8,"contextPerSlot":4096}],"observedAtUnix":N}}}` with every absent pointer **omitted**, never `0`.
 
 - [ ] **Step 1: Write the failing tests**
@@ -354,7 +350,7 @@ Expected: FAIL — 404 from the mux.
 
 - [ ] **Step 3: Implement the handler and register it twice**
 
-One `GET`-only handler over the cached snapshot; `503 engine capacity unavailable` when the snapshot is nil, mirroring the "must not look like an authoritative empty list" comment at `httpserver.go:89-91`. Export the sample through a `wireCapacity` struct in `enginestate.go` rather than marshaling the internal type, so the internal `SlotsTotalArgs` corroboration value stays internal.
+One `GET`-only handler over the cached snapshot; `503 engine capacity unavailable` when the snapshot is nil, mirroring the "must not look like an authoritative empty list" comment at `httpserver.go:89-91`. Marshal **`{"engines": map[string]noderec.EngineCapacity}`** — the shared type from Task 6, which engine-manager already imports (`manager.go:20`) — converting each internal sample with one `toWire()` method in `enginestate.go`. No private `wireCapacity` struct: the scanner decodes the same type, so the JSON tags exist once. Internal-only corroboration (`SlotsTotalArgs`) has no counterpart on the shared type and therefore never leaks. Note this makes Task 6 a prerequisite of Task 5 — see the execution-order note under Pull-Request Boundaries.
 
 - [ ] **Step 4: Run the tests to verify they pass**
 
@@ -461,7 +457,7 @@ git commit -s -m "feat(shared): carry per-engine capacity on the directory node"
 
 **Interfaces:**
 - Consumes: `clustertrust.NewPeerClientPool(mesh, timeout)` pattern (`daemon.go:388`), `telemetryRetryGate` (`daemon.go:243-326`), `hostMemory` + `askRemembered` (`enrich_hosts.go:48-146`), `mesh.VerifyPeerCertificate` re-check (`daemon.go:1302-1308`), `noderec.ServiceEngineManager` as the service key whose port is fetched, and `DirectoryNode.EngineCapacity` (Task 6).
-- Produces: `const capacityFetchTimeout = 1500 * time.Millisecond` (must stay under the 2 s tick it rides); `func (d *Daemon) fetchEngineCapacity(ctx context.Context, ip string, port int, clusterUUID string) (map[string]noderec.EngineCapacity, bool)`; `func (d *Directory) applyCapacity(hostUUID, ip string, emPort int, samples map[string]noderec.EngineCapacity) (noderec.DirectoryNode, bool)`; a dedicated `capacityRetries telemetryRetryGate` and `capacityHosts hostMemory`, independent of the telemetry and models gates for exactly the reason the existing pair is independent (`daemon.go:159-165`). No new timer: the fetch is dispatched from the existing per-node telemetry loop, which is already jittered ±250 ms per node (`telemetryIntervalForNode`, `daemon.go:1369-1381`), so peers cannot synchronize onto a peer's port.
+- Produces: `const capacityFetchTimeout = 1500 * time.Millisecond` (must stay under the 2 s tick it rides); `func (d *Daemon) fetchEngineCapacity(ctx context.Context, ip string, port int, clusterUUID string) (map[string]noderec.EngineCapacity, bool)`, unmarshalling engine-manager's `{"engines":{...}}` document **straight into the shared type** — no local decode struct — and setting each record's `Engine` from its map key, since the wire value carries no `engine` field; `func (d *Directory) applyCapacity(hostUUID, ip string, emPort int, samples map[string]noderec.EngineCapacity) (noderec.DirectoryNode, bool)`; a dedicated `capacityRetries telemetryRetryGate` and `capacityHosts hostMemory`, independent of the telemetry and models gates for exactly the reason the existing pair is independent (`daemon.go:159-165`). No new timer: the fetch is dispatched from the existing per-node telemetry loop, which is already jittered ±250 ms per node (`telemetryIntervalForNode`, `daemon.go:1369-1381`), so peers cannot synchronize onto a peer's port.
 - Deliberate: this does **not** replace the 15 s `/v1/models` sweep. The scanner replaces the **whole** per-engine capacity record on the 2 s loop and touches nothing else; `EqualConfig` is what keeps that loop from republishing the directory every two seconds. The three legacy name maps keep traveling on their own sweep as their own fields until Task 13 deletes them, so there is never a second writer of the same record.
 
 - [ ] **Step 1: Write the failing tests**
@@ -708,7 +704,7 @@ git commit -s -m "feat(proxy,ui-broker): make routing decisions and capacity rea
 ## Task 12: Migrate the TUI and the Desktop Bridge to the Structured Records
 
 **Files:**
-- Modify: `services/nvpair-tui/ui/nodeswire.go` (`:18-64`), `services/nvpair-tui/ui/nodesmodel.go` (`:128-131`, `:166-186`), `services/nvpair-tui/ui/nodedetail.go` (`:290-302`, `:433-449`, `:2016-2084`, `:2310-2327`, `:2385-2426`), `services/nvpair-tui/ui/nodes.go` (`:1461-1477`); `desktop/src/electron/service-bridge/modular-state.ts` (`:157-190`, `:301-309`, `:467-474`, `:863-880`, `:911-955`, `:2039-2072`, `:2128-2224`, `:2717-2755`, `:2866-2872`), `desktop/src/electron/service-bridge/modular-supervisor.ts` (the `engine:capacity-changed` forwarding beside `:2111`)
+- Modify: `services/nvpair-tui/ui/nodeswire.go` (`:18-64`), `services/nvpair-tui/ui/nodesmodel.go` (`:128-131`, `:166-186`), `services/nvpair-tui/ui/nodedetail.go` (`:290-302`, `:433-449`, `:2016-2084`, `:2310-2327`, `:2385-2426`), `services/nvpair-tui/ui/nodes.go` (`:1461-1477`); `desktop/src/electron/service-bridge/modular-state.ts` (`:157-190`, `:301-309`, `:467-474`, `:863-880`, `:911-955`, `:2039-2072`, `:2128-2224`, `:2717-2755`, `:2866-2872`), `desktop/src/electron/service-bridge/modular-supervisor.ts` (only if the local-node self-stamp needs it — capacity arrives on the discovery snapshot, so usually no change here)
 - Test: `services/nvpair-tui/ui/nodesmodel_test.go`, `services/nvpair-tui/ui/nodedetail_test.go`, `services/nvpair-tui/ui/nodes_test.go`, `desktop/tests/modular/proxy-engine-identity.test.ts`, `desktop/tests/modular/remote-vllm-models.test.ts`, `desktop/tests/modular/local-vllm-inventory.test.ts`, `desktop/tests/modular/strata-peer-loaded-row.test.ts`, `desktop/tests/modular/lmstudio-stale-model.test.ts`
 
 **Interfaces:**
