@@ -400,7 +400,7 @@ git commit -s -m "feat(engine-manager): expose per-engine capacity to the local 
       QueueLength    *int          `json:"queueLength,omitempty"`
       ContextPool    *int          `json:"contextPool,omitempty"`
       ObservedAtUnix int64         `json:"observedAtUnix,omitempty"`
-      Models         []ModelEntry  `json:"models,omitempty"`
+      Models         []ModelEntry  `json:"models"`   // NOT omitempty: see the presence rule
   }
   func (n DirectoryNode) EngineCapacity(engine string) (EngineCapacity, bool)
   func (a EngineCapacity) EqualConfig(b EngineCapacity) bool   // config facts only
@@ -408,6 +408,10 @@ git commit -s -m "feat(engine-manager): expose per-engine capacity to the local 
   ```
   plus `DirectoryNode.CapacityByEngine map[string]EngineCapacity `json:"capacityByEngine,omitempty"``.
 - Presence rule, copied in behavior from the fields this eventually replaces (`noderec.go:651-671`): **an engine key present in the map means the record was read**; an absent key means it was not read or the engine is not queryable. Within a present record, `Models: []` means "read, serves nothing", and a nil pointer means "not reported", never zero.
+
+`Models` carries **no `omitempty`**, which is why it is spelled out above rather than following its siblings. Go's `omitempty` drops an empty non-nil slice, so `Models: []` would marshal as an absent key and a peer would decode `nil` — after exactly one hop, "inventory read, engine serves nothing" would be indistinguishable from "inventory not read", and the state this field exists to express would exist only in local memory. The sibling inventories avoid this because their `omitempty` sits on the *map*, not on a list inside a record. `nil` marshals to `null` and decodes to `nil`; `[]` marshals to `[]` and decodes to `[]`; the absent key still means unread. Task 12's TypeScript parse must mirror the same three states: absent key  → unknown, `null` → unknown, `[]` → serves nothing.
+
+`ModelEntry.SlotsShare` also needs a field comment stating it is an **allocation** — how many slots the model *may* use, never a count of its busy slots — because Task 3 fills it from engine output beside the `SlotsInUse` counter, and the confusion republishes the directory every sweep (ruling R9).
 - One writer per field, and no merge helpers. The scanner's 2 s capacity fetch replaces **the whole record** for one engine; nothing else writes `CapacityByEngine`, so there is no partial-update problem to solve and no `WithXFrom` pair to get wrong. During Tasks 9-13 the legacy `modelsByEngine` / `loadedByEngine` / `downloadedByEngine` fields keep traveling beside it on their own 15 s cadence as their own fields — separate fields, not two producers of one record. Task 13 deletes the old fields; it does not create a second writer.
 - Migration note for Tasks 9-13: `EngineCapacity` is the eventual home of what those three maps say today, so `ModelEntry` deliberately carries `Loaded` and `Downloaded` now, before anything reads them.
 
@@ -430,6 +434,14 @@ func TestDirectoryNodeEquals_IgnoresQueueDepthAndSlotUsage(t *testing.T)
 func TestDirectoryNodeEquals_FiresWhenAModelBecomesResident(t *testing.T)
 func TestDirectoryNodeEquals_DistinguishesNilCapacityMapFromAnEmptyOne(t *testing.T)
 ```
+
+and one that travels the wire rather than comparing structs in memory — the in-memory family cannot catch a tag that collapses a state during marshaling, which is precisely the defect the previous paragraph prevents:
+
+```go
+func TestDirectoryNode_CapacitySurvivesAJSONRoundTripWithAnEmptyModelList(t *testing.T)
+```
+
+Marshal a `DirectoryNode` whose `CapacityByEngine` holds one record with `Models: []ModelEntry{}` and an unread second engine, unmarshal, and assert the first record is present with a non-nil empty `Models`, the second key is still absent, and a nil-pointer counter stayed nil.
 
 - [ ] **Step 2: Run them to verify they fail**
 
