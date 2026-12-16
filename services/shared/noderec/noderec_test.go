@@ -391,6 +391,40 @@ func TestDirectoryNodeEquals_DistinguishesNilCapacityMapFromAnEmptyOne(t *testin
 	test("unread record against record serving nothing", DirectoryNode{CapacityByEngine: map[string]EngineCapacity{"ollama": {Engine: "ollama", Models: nil}}}, DirectoryNode{CapacityByEngine: map[string]EngineCapacity{"ollama": {Engine: "ollama", Models: []ModelEntry{}}}})
 }
 
+func TestDirectoryNode_CapacitySurvivesAJSONRoundTripWithAnEmptyModelList(t *testing.T) {
+	// The three states must survive one hop over the directory wire, not just
+	// live inside one process: a record read as serving nothing (Models []), an
+	// engine whose record was never read (no key at all), and a counter the
+	// engine did not report (nil). A tag that drops an empty list collapses the
+	// first two into one state a reading router cannot tell apart.
+	orig := DirectoryNode{
+		HostUUID: "host-1",
+		CapacityByEngine: map[string]EngineCapacity{
+			// Read, inventory empty, context pool reported, slot ceiling not reported.
+			"ollama": {Engine: "ollama", ContextPool: capacityPtr(8192), Models: []ModelEntry{}},
+		},
+	}
+	b, err := json.Marshal(orig)
+	require.NoError(t, err, "marshal")
+	assert.Contains(t, string(b), `"models":[]`, "the empty inventory must stay on the wire")
+
+	var got DirectoryNode
+	require.NoError(t, json.Unmarshal(b, &got), "unmarshal")
+
+	record, ok := got.EngineCapacity("ollama")
+	require.True(t, ok, "the read engine's key must survive the wire")
+	require.NotNil(t, record.Models, "an empty inventory must not decode as unread")
+	assert.Empty(t, record.Models)
+	assert.Nil(t, record.SlotsTotal, "an unreported counter must stay unreported")
+	require.NotNil(t, record.ContextPool)
+	assert.Equal(t, 8192, *record.ContextPool)
+
+	_, ok = got.EngineCapacity("lmstudio")
+	assert.False(t, ok, "an engine the sweep never read must stay absent")
+
+	assert.True(t, orig.Equals(got), "a capacity round trip must not look like a change")
+}
+
 func TestDirectoryNode_RoundTripsJSON(t *testing.T) {
 	orig := DirectoryNode{
 		HostUUID: "host-1", Name: "host", IP: "192.168.1.10", ClusterUUID: "clu",

@@ -14,12 +14,24 @@ import (
 // the fields travel here before anything reads them. A nil pointer means the
 // engine did not report that fact — never zero.
 type ModelEntry struct {
-	Name           string `json:"name"`
-	Loaded         bool   `json:"loaded"`
-	Downloaded     bool   `json:"downloaded"`
-	SlotsShare     *int   `json:"slotsShare,omitempty"`
-	ContextPerSlot *int   `json:"contextPerSlot,omitempty"`
-	InFlightEngine *int   `json:"inFlightEngine,omitempty"`
+	Name       string `json:"name"`
+	Loaded     bool   `json:"loaded"`
+	Downloaded bool   `json:"downloaded"`
+	// SlotsShare is how many slots this model may use — the whole process pool
+	// for llama.cpp/vLLM, its own setting for Ollama/LM Studio, never greater
+	// than SlotsTotal. It is an allocation, not a count of this model's busy
+	// slots; that count is SlotsInUse at the engine level. The distinction is
+	// load-bearing: SlotsShare is compared by EqualConfig, so filling it from
+	// live usage would republish the directory on every 2 s sweep.
+	SlotsShare *int `json:"slotsShare,omitempty"`
+	// ContextPerSlot is the context length one slot of this model is sized for —
+	// again an allocation, the configured window, not the tokens currently in
+	// use. EqualConfig compares it for the same reason it compares SlotsShare.
+	ContextPerSlot *int `json:"contextPerSlot,omitempty"`
+	// InFlightEngine is how many of this model's requests the engine has in
+	// flight right now, a live counter: EqualConfig ignores it, so it never
+	// republishes the directory.
+	InFlightEngine *int `json:"inFlightEngine,omitempty"`
 }
 
 // EngineCapacity is one engine's capacity as engine-manager reports it and the
@@ -37,6 +49,17 @@ type ModelEntry struct {
 // map key is the authority and the scanner names each record from its key, so
 // nothing may depend on Engine surviving a round trip through a peer that
 // leaves it out.
+//
+// Models deliberately carries no omitempty, unlike the counters beside it.
+// omitempty drops an empty non-nil slice, so Models [] would vanish from the
+// document and a peer would decode nil — one hop over the wire would turn
+// "inventory read, engine serves nothing" into "inventory not read", destroying
+// a state this type exists to express. Without it: nil marshals to null and
+// decodes to nil, [] marshals to [] and decodes to [], and the absent map key
+// remains the only marker of an unread engine. The sibling per-engine
+// inventories avoid this trap only because their omitempty sits on the map, not
+// on a list inside a record. The pointer counters keep omitempty because for a
+// pointer it drops only nil, which is exactly "not reported".
 type EngineCapacity struct {
 	Engine         string       `json:"engine"`
 	SlotsTotal     *int         `json:"slotsTotal,omitempty"`
@@ -44,7 +67,7 @@ type EngineCapacity struct {
 	QueueLength    *int         `json:"queueLength,omitempty"`
 	ContextPool    *int         `json:"contextPool,omitempty"`
 	ObservedAtUnix int64        `json:"observedAtUnix,omitempty"`
-	Models         []ModelEntry `json:"models,omitempty"`
+	Models         []ModelEntry `json:"models"`
 }
 
 // EqualConfig reports whether two records state the same configuration: which
