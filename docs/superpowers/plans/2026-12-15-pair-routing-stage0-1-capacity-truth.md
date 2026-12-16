@@ -450,9 +450,11 @@ Expected: PASS and clean formatting.
 - [ ] **Step 5: Commit**
 
 ```bash
-git add services/shared/noderec/capacity.go services/shared/noderec/capacity_test.go services/shared/noderec/noderec.go
+git add services/shared/noderec/capacity.go services/shared/noderec/capacity_test.go services/shared/noderec/noderec.go services/shared/noderec/noderec_test.go
 git commit -s -m "feat(shared): carry per-engine capacity on the directory node"
 ```
+
+(Step 5 originally omitted `noderec_test.go`, which the four `TestDirectoryNodeEquals_*` cases in Step 1 live in; leaving it untracked commits a suite that does not exist for anyone checking out the commit.)
 
 ---
 
