@@ -162,6 +162,8 @@ The fake engine's only test-control surface today is `POST /testctl/loaded` (`te
   - `GET /slots` → `{"slots":[{"id":0,"state":"idle","model":null}, …]}` with `state` in `{"idle","running","processing"}` and `model` naming the resident model on an occupied slot. **The length of `slots` is the slot ceiling** and the occupied entries are the in-use count, so this one endpoint carries both; `model` on each row is what makes per-model attribution possible without a second source.
   - `GET /metrics` → Prometheus text ending in `llama_deferred_requests_total N` (the counter `/slots` cannot express: a request llama.cpp deferred silently is absent from `/slots`).
   - `POST /testctl/state {"slots_total":N,"running":N,"running_models":["a","b"],"n_ctx":M,"deferred":N,"kv_unified":bool,"known":true|false}` replaces the whole state; `"known": false` makes `/props`, `/slots` and `/metrics` all answer `404`, which is how a test says "this engine has no capacity surface" — the adopted-Ollama case.
+
+  The implemented default is asymmetric and every later test must know it: a POST that omits `known` means `true`, while a freshly launched fake with no POST is `known: false` — so an untouched fake resembles the adopted-Ollama case, and "known, all counters zero" requires an explicit `POST {}`. **Every test from Task 3 onward states `known` explicitly** (ruling R15) rather than relying on either default.
 - Mutable state lives beside the existing `modelsMu`-guarded `models`/`loaded` maps (`main.go:38-42`) with accessors `stateSnapshot()` and `setState(...)`; `running` slots are the first N slot ids and their `model` comes from `running_models` in order.
 
 - [ ] **Step 1: Write the failing test for the control surface**
@@ -177,15 +179,18 @@ Build the fake with `TestMain`'s `fakeEngineBin` (`main_test.go:36-39`) on a loo
 - [ ] **Step 2: Run it to verify it fails**
 
 Run: `cd services/nvpair-engine-manager && go test ./... -run TestFakeEngineStateSurfaces -v`
-Expected: FAIL — `/props` is 404 on the fake before any state is configured, so the first assertion cannot pass.
+Expected: FAIL. Note the real mechanism, which is not what this step originally claimed: the fake's `"/"` catch-all answers `200` with an empty body, so `/props` did **not** 404 before this change — the assertion fails reading slot data out of an empty document. After Step 3 the three paths genuinely 404 while `known` is false, which is the state a later test needs.
 
 - [ ] **Step 3: Implement the three read endpoints and the control endpoint**
 
-Register them beside `/testctl/loaded` (`main.go:582`) and `/api/ps` (`:539`). Keep the response shapes exactly as the interfaces block states them; guard the new state with the same mutex the model maps use. `/metrics` output is plain text with `# HELP`/`# TYPE` lines and the two gauge lines.
+Register them beside `/testctl/loaded` and `/api/ps` (anchor by name — both files' line numbers move every time a cherry-pick lands). Keep the response shapes exactly as the interfaces block states them; guard the new state with the same mutex the model maps use. `/metrics` output is plain text with `# HELP`/`# TYPE` lines, and `llama_deferred_requests_total` is a **counter**, so declare it `# TYPE ... counter`.
+
+The two slot gauges are **fake-only names**: no llama.cpp build publishes `llama_slots_total` or `llama_slots_busy`. They exist so `/metrics` looks like Prometheus text, and nothing may depend on them — Task 3's decoder takes the ceiling and the in-use count from `/slots` alone (ruling R13). `state: "processing"` has no control knob either; Task 3 adds one if it needs to prove a non-`running` non-idle slot counts as busy, rather than silently dropping the spelling.
 
 - [ ] **Step 4: Run the test to verify it passes**
 
-Run: `cd services/nvpair-engine-manager && go test ./... -run 'TestFakeEngineStateSurfaces|TestModelsResult|TestSweepModels|TestLlamaCpp' -v`
+Run: `cd services/nvpair-engine-manager && go test ./... -run 'TestFakeEngineStateSurfaces|TestModels|TestSweepModels|Readiness|Ready|Llama' -v`
+(`TestLlamaCpp` matched nothing — the real families are `TestCheckLlamaCppUpdate_*` and `TestLlamaUpdateRelease_*`; the filter above catches them.)
 Expected: PASS, and no existing residency or llama.cpp readiness test changed behavior — the fake's `/props` must keep `role: "router"` or the readiness probe in `manifests/llamacpp.json:34-39` stops matching, which shows up here rather than in a device test.
 
 - [ ] **Step 5: Commit**
