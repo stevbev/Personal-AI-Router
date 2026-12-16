@@ -272,6 +272,7 @@ func TestDirectoryNode_EqualsDistinguishesRecordChanges(t *testing.T) {
 	test("timestamp changes", DirectoryNode{LastSeen: 1}, DirectoryNode{LastSeen: 2})
 	test("GPU name changes", DirectoryNode{GPUs: []GPUInfo{{Name: "GPU A"}}}, DirectoryNode{GPUs: []GPUInfo{{Name: "GPU B"}}})
 	test("GPU capacity changes", DirectoryNode{GPUs: []GPUInfo{{VramBytes: 1024}}}, DirectoryNode{GPUs: []GPUInfo{{VramBytes: 2048}}})
+	test("engine capacity ceiling changes", DirectoryNode{CapacityByEngine: map[string]EngineCapacity{"ollama": {Engine: "ollama", SlotsTotal: capacityPtr(8)}}}, DirectoryNode{CapacityByEngine: map[string]EngineCapacity{"ollama": {Engine: "ollama", SlotsTotal: capacityPtr(4)}}})
 	test("GPU count changes", DirectoryNode{GPUs: []GPUInfo{}}, DirectoryNode{GPUs: []GPUInfo{{Name: "GPU"}}})
 	test("GPU order changes", DirectoryNode{GPUs: []GPUInfo{{Name: "GPU A"}, {Name: "GPU B"}}}, DirectoryNode{GPUs: []GPUInfo{{Name: "GPU B"}, {Name: "GPU A"}}})
 	test("CPU name changes", DirectoryNode{CPU: &CPUInfo{Name: "CPU A"}}, DirectoryNode{CPU: &CPUInfo{Name: "CPU B"}})
@@ -311,7 +312,83 @@ func TestDirectoryNode_EqualsDistinguishesAbsentAndEmptyValues(t *testing.T) {
 	test("engine model list", DirectoryNode{ModelsByEngine: map[string][]string{"ollama": nil}}, DirectoryNode{ModelsByEngine: map[string][]string{"ollama": {}}})
 	test("engine loaded model list", DirectoryNode{LoadedByEngine: map[string][]string{"ollama": nil}}, DirectoryNode{LoadedByEngine: map[string][]string{"ollama": {}}})
 	test("engine downloaded model list", DirectoryNode{DownloadedByEngine: map[string][]string{"vllm": nil}}, DirectoryNode{DownloadedByEngine: map[string][]string{"vllm": {}}})
+	test("capacity by engine", DirectoryNode{}, DirectoryNode{CapacityByEngine: map[string]EngineCapacity{}})
+	test("engine capacity model list", DirectoryNode{CapacityByEngine: map[string]EngineCapacity{"ollama": {Engine: "ollama", Models: nil}}}, DirectoryNode{CapacityByEngine: map[string]EngineCapacity{"ollama": {Engine: "ollama", Models: []ModelEntry{}}}})
 	test("aliases", DirectoryNode{}, DirectoryNode{Aliases: []ModelAlias{}})
+}
+
+func TestDirectoryNodeEquals_FiresWhenTheSlotCeilingChanges(t *testing.T) {
+	// The slot ceiling and the context pool are config facts routing places
+	// work against, so a change to either must republish the directory.
+	test := func(name string, a, b DirectoryNode) {
+		t.Run(name, func(t *testing.T) {
+			assert.False(t, a.Equals(b))
+			assert.False(t, b.Equals(a))
+		})
+	}
+	ceiling := DirectoryNode{CapacityByEngine: map[string]EngineCapacity{"ollama": {Engine: "ollama", SlotsTotal: capacityPtr(8)}}}
+	lowerCeiling := DirectoryNode{CapacityByEngine: map[string]EngineCapacity{"ollama": {Engine: "ollama", SlotsTotal: capacityPtr(4)}}}
+	test("slot ceiling drops", ceiling, lowerCeiling)
+	unreportedCeiling := DirectoryNode{CapacityByEngine: map[string]EngineCapacity{"ollama": {Engine: "ollama"}}}
+	test("reported zero ceiling against unreported", DirectoryNode{CapacityByEngine: map[string]EngineCapacity{"ollama": {Engine: "ollama", SlotsTotal: capacityPtr(0)}}}, unreportedCeiling)
+	pool := DirectoryNode{CapacityByEngine: map[string]EngineCapacity{"ollama": {Engine: "ollama", ContextPool: capacityPtr(8192)}}}
+	largerPool := DirectoryNode{CapacityByEngine: map[string]EngineCapacity{"ollama": {Engine: "ollama", ContextPool: capacityPtr(16384)}}}
+	test("context pool grows", pool, largerPool)
+}
+
+func TestDirectoryNodeEquals_IgnoresQueueDepthAndSlotUsage(t *testing.T) {
+	// A queue-depth or usage wobble on a 2 s fetch must never trigger a
+	// network republish; only the config facts in the record may.
+	a := DirectoryNode{CapacityByEngine: map[string]EngineCapacity{"ollama": {
+		Engine: "ollama", SlotsTotal: capacityPtr(8), SlotsInUse: capacityPtr(0), QueueLength: capacityPtr(0), ContextPool: capacityPtr(8192), ObservedAtUnix: 100,
+		Models: []ModelEntry{{Name: "model-a", Loaded: true, Downloaded: true, InFlightEngine: capacityPtr(0)}},
+	}}}
+	b := DirectoryNode{CapacityByEngine: map[string]EngineCapacity{"ollama": {
+		Engine: "ollama", SlotsTotal: capacityPtr(8), SlotsInUse: capacityPtr(8), QueueLength: capacityPtr(5), ContextPool: capacityPtr(8192), ObservedAtUnix: 200,
+		Models: []ModelEntry{{Name: "model-a", Loaded: true, Downloaded: true, InFlightEngine: capacityPtr(3)}},
+	}}}
+	assert.True(t, a.Equals(b))
+	assert.True(t, b.Equals(a))
+
+	// The peer reordering its model list is the same config.
+	c := DirectoryNode{CapacityByEngine: map[string]EngineCapacity{"ollama": {
+		Engine: "ollama", SlotsTotal: capacityPtr(8), SlotsInUse: capacityPtr(8), QueueLength: capacityPtr(5), ContextPool: capacityPtr(8192), ObservedAtUnix: 200,
+		Models: []ModelEntry{{Name: "model-b", Loaded: false, Downloaded: true}, {Name: "model-a", Loaded: true, Downloaded: true, InFlightEngine: capacityPtr(3)}},
+	}}}
+	d := DirectoryNode{CapacityByEngine: map[string]EngineCapacity{"ollama": {
+		Engine: "ollama", SlotsTotal: capacityPtr(8), SlotsInUse: capacityPtr(8), QueueLength: capacityPtr(5), ContextPool: capacityPtr(8192), ObservedAtUnix: 200,
+		Models: []ModelEntry{{Name: "model-a", Loaded: true, Downloaded: true, InFlightEngine: capacityPtr(3)}, {Name: "model-b", Loaded: false, Downloaded: true}},
+	}}}
+	assert.True(t, c.Equals(d))
+	assert.True(t, d.Equals(c))
+}
+
+func TestDirectoryNodeEquals_FiresWhenAModelBecomesResident(t *testing.T) {
+	// Residency is config, not a counter: LoadedByEngine already republishes on
+	// it today and routing reads it, so a model loading or unloading must fire.
+	resident := DirectoryNode{CapacityByEngine: map[string]EngineCapacity{"ollama": {
+		Engine: "ollama", Models: []ModelEntry{{Name: "model-a", Loaded: true, Downloaded: true}},
+	}}}
+	evicted := DirectoryNode{CapacityByEngine: map[string]EngineCapacity{"ollama": {
+		Engine: "ollama", Models: []ModelEntry{{Name: "model-a", Loaded: false, Downloaded: true}},
+	}}}
+	assert.False(t, resident.Equals(evicted))
+	assert.False(t, evicted.Equals(resident))
+}
+
+func TestDirectoryNodeEquals_DistinguishesNilCapacityMapFromAnEmptyOne(t *testing.T) {
+	// Three states stay distinct: no capacity sweep has reported (nil), every
+	// sweep reported no queryable engine (empty map), and one engine read as
+	// serving nothing (a present record with an empty Models list).
+	test := func(name string, a, b DirectoryNode) {
+		t.Run(name, func(t *testing.T) {
+			assert.False(t, a.Equals(b))
+			assert.False(t, b.Equals(a))
+		})
+	}
+	test("nil map against empty map", DirectoryNode{}, DirectoryNode{CapacityByEngine: map[string]EngineCapacity{}})
+	test("absent engine against present record", DirectoryNode{CapacityByEngine: map[string]EngineCapacity{}}, DirectoryNode{CapacityByEngine: map[string]EngineCapacity{"ollama": {Engine: "ollama", Models: []ModelEntry{}}}})
+	test("unread record against record serving nothing", DirectoryNode{CapacityByEngine: map[string]EngineCapacity{"ollama": {Engine: "ollama", Models: nil}}}, DirectoryNode{CapacityByEngine: map[string]EngineCapacity{"ollama": {Engine: "ollama", Models: []ModelEntry{}}}})
 }
 
 func TestDirectoryNode_RoundTripsJSON(t *testing.T) {

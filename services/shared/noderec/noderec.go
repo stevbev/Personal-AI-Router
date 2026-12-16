@@ -703,6 +703,19 @@ type DirectoryNode struct {
 	// not read. Enriched from engine-manager's em /v1/models downloadedByEngine
 	// field; omitted when no engine reports one.
 	DownloadedByEngine map[string][]string `json:"downloadedByEngine,omitempty"`
+	// CapacityByEngine carries each engine's live capacity — slot ceiling,
+	// usage, queue depth, context pool, and the per-model rows routing reads —
+	// keyed by engine-manager engine name (e.g. "ollama", "lmstudio"). It rides
+	// the scanner's 2 s capacity fetch, which replaces the whole record for one
+	// engine; nothing else writes it, so a record is always one sweep's answer,
+	// never a merge. An engine key present means its record was read; a missing
+	// key means it was not read or the engine is not queryable. Within a present
+	// record, Models [] means the inventory was read and serves nothing, and a
+	// nil pointer means the counter was not reported, never zero. Until the
+	// inventories migrate (it is their eventual home), the legacy per-engine
+	// fields above keep traveling beside it on their own cadence as their own
+	// fields. Omitted when no engine reports a record.
+	CapacityByEngine map[string]EngineCapacity `json:"capacityByEngine,omitempty"`
 	// Aliases are the cluster model aliases configured on the node announcing
 	// this one: caller-side synonyms for another model's wire name. They ride
 	// the same enrichment path as ModelsByEngine (peer reads engine-manager's
@@ -738,8 +751,10 @@ type ModelAlias struct {
 }
 
 // Equals compares directory state, including hardware identity and capacity,
-// but ignores utilization and used-memory measurements. Slice order matters,
-// and nil collections differ from empty collections.
+// but ignores utilization and used-memory measurements. Per-engine capacity
+// records are compared by their config facts only (EngineCapacity.EqualConfig),
+// so slot usage and queue depth never republish the directory. Slice order
+// matters, and nil collections differ from empty collections.
 func (n DirectoryNode) Equals(other DirectoryNode) bool {
 	return n.DiscoveryRecordID == other.DiscoveryRecordID &&
 		n.IdentityVerification == other.IdentityVerification &&
@@ -765,6 +780,8 @@ func (n DirectoryNode) Equals(other DirectoryNode) bool {
 		maps.EqualFunc(n.LoadedByEngine, other.LoadedByEngine, equalSlice[string]) &&
 		(n.DownloadedByEngine == nil) == (other.DownloadedByEngine == nil) &&
 		maps.EqualFunc(n.DownloadedByEngine, other.DownloadedByEngine, equalSlice[string]) &&
+		(n.CapacityByEngine == nil) == (other.CapacityByEngine == nil) &&
+		maps.EqualFunc(n.CapacityByEngine, other.CapacityByEngine, EngineCapacity.EqualConfig) &&
 		equalSlice(n.Aliases, other.Aliases) &&
 		n.LastSeen == other.LastSeen
 }
