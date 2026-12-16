@@ -61,6 +61,36 @@ func loadedNames() []string {
 	return out
 }
 
+// engineState is the llama.cpp-shaped capacity picture a test paints with
+// /testctl/state: the slot ceiling and occupancy /slots reports, the context
+// size /props reports, and the deferred-request counter /metrics reports. It is
+// false in known until a test says otherwise, so an engine nobody configured
+// answers 404 on all three read surfaces — the adopted-Ollama case, where there
+// is no capacity surface to read. Guarded by modelsMu, like the maps above.
+type engineState struct {
+	Known         bool
+	SlotsTotal    int
+	Running       int
+	RunningModels []string
+	Nctx          int
+	Deferred      int
+	KVUnified     bool
+}
+
+var state = engineState{}
+
+func stateSnapshot() engineState {
+	modelsMu.Lock()
+	defer modelsMu.Unlock()
+	return state
+}
+
+func setState(next engineState) {
+	modelsMu.Lock()
+	defer modelsMu.Unlock()
+	state = next
+}
+
 func decodeBody(r *http.Request) map[string]any {
 	var m map[string]any
 	_ = json.NewDecoder(r.Body).Decode(&m)
@@ -610,6 +640,99 @@ func main() {
 		modelsMu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{"models": data})
+	})
+	// llama.cpp-shape capacity surfaces. They read the state /testctl/state
+	// paints, so a capacity reader can be tested against a saturated engine, an
+	// idle one, and an engine that reports nothing at all. /slots carries two
+	// facts in one document: its length is the slot ceiling and the entries that
+	// are not idle are the in-use count, each naming its resident model.
+	mux.HandleFunc("/props", func(w http.ResponseWriter, r *http.Request) {
+		s := stateSnapshot()
+		if !s.Known {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			// manifests/llamacpp.json's readiness probe matches role == "router",
+			// so this field and its value stay.
+			"role":       "router",
+			"busy":       s.Running > 0,
+			"n_ctx":      s.Nctx,
+			"kv_unified": s.KVUnified,
+		})
+	})
+	mux.HandleFunc("/slots", func(w http.ResponseWriter, r *http.Request) {
+		s := stateSnapshot()
+		if !s.Known {
+			http.NotFound(w, r)
+			return
+		}
+		total, running := max(s.SlotsTotal, 0), min(max(s.Running, 0), max(s.SlotsTotal, 0))
+		slots := make([]map[string]any, 0, total)
+		for id := range total {
+			slot := map[string]any{"id": id, "state": "idle", "model": nil}
+			if id < running {
+				slot["state"] = "running"
+				if id < len(s.RunningModels) {
+					slot["model"] = s.RunningModels[id]
+				}
+			}
+			slots = append(slots, slot)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"slots": slots})
+	})
+	// /metrics is Prometheus text. The two gauges restate what /slots already
+	// says; the counter is the fact /slots cannot express — a request llama.cpp
+	// deferred silently is absent from /slots. It is a counter, so it is declared
+	// as one and it is the last line of the document.
+	mux.HandleFunc("/metrics", func(w http.ResponseWriter, r *http.Request) {
+		s := stateSnapshot()
+		if !s.Known {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+		fmt.Fprint(w, "# HELP llama_slots_total Number of slots available for parallel requests\n"+
+			"# TYPE llama_slots_total gauge\n"+
+			"llama_slots_total "+strconv.Itoa(max(s.SlotsTotal, 0))+"\n"+
+			"# HELP llama_slots_busy Number of slots currently processing a request\n"+
+			"# TYPE llama_slots_busy gauge\n"+
+			"llama_slots_busy "+strconv.Itoa(min(max(s.Running, 0), max(s.SlotsTotal, 0)))+"\n"+
+			"# HELP llama_deferred_requests_total Number of requests deferred because every slot was busy\n"+
+			"# TYPE llama_deferred_requests_total counter\n"+
+			"llama_deferred_requests_total "+strconv.Itoa(max(s.Deferred, 0))+"\n")
+	})
+	// Test-control: replace the whole capacity state, so a test that posts
+	// {"slots_total":4} after {"slots_total":8,"running":2} ends up with four
+	// slots and nothing running. An omitted "known" means the engine does report,
+	// and "known": false takes all three read surfaces away at once. Not part of
+	// any engine's real API.
+	mux.HandleFunc("/testctl/state", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			SlotsTotal    int      `json:"slots_total"`
+			Running       int      `json:"running"`
+			RunningModels []string `json:"running_models"`
+			Nctx          int      `json:"n_ctx"`
+			Deferred      int      `json:"deferred"`
+			KVUnified     bool     `json:"kv_unified"`
+			Known         *bool    `json:"known"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			http.Error(w, "testctl/state: "+err.Error(), http.StatusBadRequest)
+			return
+		}
+		setState(engineState{
+			Known:         body.Known == nil || *body.Known,
+			SlotsTotal:    body.SlotsTotal,
+			Running:       body.Running,
+			RunningModels: body.RunningModels,
+			Nctx:          body.Nctx,
+			Deferred:      body.Deferred,
+			KVUnified:     body.KVUnified,
+		})
+		w.WriteHeader(http.StatusOK)
 	})
 	// Test-control: replace the loaded set wholesale from {"names":[...]} so a
 	// test can simulate a load, an unload, or a TTL eviction without a real
