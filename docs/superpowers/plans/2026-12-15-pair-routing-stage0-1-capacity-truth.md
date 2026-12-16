@@ -106,7 +106,7 @@ Execution order inside PR B differs from the numbering once: **Task 6 precedes T
 ```bash
 git fetch origin
 git log --oneline -1 origin/develop
-git rev-list --count origin/develop..origin/fix/gpu-reading-provenance   # expect 25
+git rev-list --count origin/develop..origin/fix/gpu-reading-provenance   # 8 today; the number is not the point — merged or not is
 git checkout -b feat/routing-capacity-truth origin/develop
 ```
 
@@ -132,12 +132,14 @@ cd services/nvpair-node-scanner && go test ./...
 cd ../../ && make check && npm run dead-code:check
 ```
 
-Expected: every package `ok`, `make check` clean. These three commits are a separate pull request — say so in the PR description, and declare `nvpair-engine-manager`, `nvpair-node-settings` and `nvpair-node-scanner` bumps in its `pair-release-intent:v1` block.
+Expected: every package `ok`. `make check` will be **red on `contracts` until you add three entries to `desktop/docs/service-contract-exceptions.json`** (`connection/cluster-model-aliases`, `settings/get-cluster-model-aliases`, `settings/set-cluster-model-aliases`) and regenerate the doc with `npm run service-contracts:write`: `6bab249` adds those node-settings methods, and their broker courier is a later stage of this plan. Put that in its **own commit** — the three cherry-picks stay byte-identical to their sources, which is what makes the eventual rebase mechanical. Each entry needs a current technical reason in the file's house style (see `schedule:priority`), naming the real consumer when it lands.
+
+Then `make check` is clean. These three commits are a separate pull request — say so in the PR description, and declare `nvpair-engine-manager`, `nvpair-node-settings` and `nvpair-node-scanner` bumps in its `pair-release-intent:v1` block.
 
 - [ ] **Step 4: Confirm the alias field landed as specified**
 
-Run: `grep -n "Aliases \[\]ModelAlias" services/shared/noderec/noderec.go`
-Expected: one hit, with `json:"aliases"` and no `omitempty`.
+Run: `grep -nE "Aliases +\[\]ModelAlias" services/shared/noderec/noderec.go` (whitespace-tolerant: gofmt aligns the field and its tag, so a single-space pattern finds nothing)
+Expected: one hit, with `json:"aliases"` and no `omitempty`. Also confirm `DirectoryNode.Equals` compares it with `equalSlice`, which is what keeps "peer said nothing" distinct from "peer has none".
 
 - [ ] **Step 5: Record that later tasks depend on it**
 
