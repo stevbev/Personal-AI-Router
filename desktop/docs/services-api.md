@@ -202,15 +202,18 @@
 |---|---|---|
 | `connection/cluster-auto-sync` | notification (we consume) | ➖ ignored |
 | `connection/cluster-identity` | notification (we consume) | ✅ yes |
+| `connection/cluster-model-aliases` | notification (we consume) | ➖ ignored |
 | `ready` | notification (we consume) | ✅ yes |
 | `settings/get-cluster-auto-sync` | request (we call) | ⚠️ not called |
 | `settings/get-cluster-friendly-name` | request (we call) | ✅ yes |
 | `settings/get-cluster-id` | request (we call) | ✅ yes |
+| `settings/get-cluster-model-aliases` | request (we call) | ➖ ignored |
 | `settings/get-engine-allow-lan-bind` | request (we call) | ⚠️ not called |
 | `settings/get-force-ports` | request (we call) | ⚠️ not called |
 | `settings/set-cluster-auto-sync` | request (we call) | ⚠️ not called |
 | `settings/set-cluster-friendly-name` | request (we call) | ✅ yes |
 | `settings/set-cluster-id` | request (we call) | ✅ yes |
+| `settings/set-cluster-model-aliases` | request (we call) | ➖ ignored |
 | `settings/set-engine-allow-lan-bind` | request (we call) | ⚠️ not called |
 | `settings/set-force-ports` | request (we call) | ⚠️ not called |
 
