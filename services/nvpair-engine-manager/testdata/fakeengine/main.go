@@ -23,6 +23,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -72,12 +73,21 @@ type engineState struct {
 	SlotsTotal    int
 	Running       int
 	RunningModels []string
+	// OccupiedState is the state string the in-use rows carry, one of
+	// slotStates. llama.cpp may spell a busy slot either "running" or
+	// "processing", so a reader must key off "not idle" rather than one
+	// spelling; this lets a test pin either. Defaults to "running".
+	OccupiedState string
 	Nctx          int
 	Deferred      int
 	KVUnified     bool
 }
 
-var state = engineState{}
+// slotStates are the states a llama.cpp /slots row may carry. "processing" is
+// why the contract reads "not idle" rather than "running".
+var slotStates = []string{"idle", "running", "processing"}
+
+var state = engineState{OccupiedState: "running"}
 
 func stateSnapshot() engineState {
 	modelsMu.Lock()
@@ -673,7 +683,7 @@ func main() {
 		for id := range total {
 			slot := map[string]any{"id": id, "state": "idle", "model": nil}
 			if id < running {
-				slot["state"] = "running"
+				slot["state"] = s.OccupiedState
 				if id < len(s.RunningModels) {
 					slot["model"] = s.RunningModels[id]
 				}
@@ -683,10 +693,16 @@ func main() {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{"slots": slots})
 	})
-	// /metrics is Prometheus text. The two gauges restate what /slots already
-	// says; the counter is the fact /slots cannot express — a request llama.cpp
-	// deferred silently is absent from /slots. It is a counter, so it is declared
-	// as one and it is the last line of the document.
+	// /metrics is Prometheus text, and it carries exactly one fact: the
+	// deferred count (R13). That is the one thing /slots cannot express — a
+	// request llama.cpp deferred silently never becomes a slot — while the
+	// ceiling and the in-use count come from /slots alone, by counting its
+	// rows. No slot gauges are emitted: no real llama.cpp is known to publish
+	// those names, and a fictional metric is worse than none here, because a
+	// decoder validated against a name the real engine never publishes reads
+	// "unknown" on every real node while passing every test in this repo. If
+	// Task 3's recording of a pinned real build shows slot gauges under real
+	// names, the fake adopts that spelling then, with evidence.
 	mux.HandleFunc("/metrics", func(w http.ResponseWriter, r *http.Request) {
 		s := stateSnapshot()
 		if !s.Known {
@@ -694,26 +710,24 @@ func main() {
 			return
 		}
 		w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
-		fmt.Fprint(w, "# HELP llama_slots_total Number of slots available for parallel requests\n"+
-			"# TYPE llama_slots_total gauge\n"+
-			"llama_slots_total "+strconv.Itoa(max(s.SlotsTotal, 0))+"\n"+
-			"# HELP llama_slots_busy Number of slots currently processing a request\n"+
-			"# TYPE llama_slots_busy gauge\n"+
-			"llama_slots_busy "+strconv.Itoa(min(max(s.Running, 0), max(s.SlotsTotal, 0)))+"\n"+
-			"# HELP llama_deferred_requests_total Number of requests deferred because every slot was busy\n"+
+		fmt.Fprint(w, "# HELP llama_deferred_requests_total Number of requests deferred because every slot was busy\n"+
 			"# TYPE llama_deferred_requests_total counter\n"+
 			"llama_deferred_requests_total "+strconv.Itoa(max(s.Deferred, 0))+"\n")
 	})
 	// Test-control: replace the whole capacity state, so a test that posts
 	// {"slots_total":4} after {"slots_total":8,"running":2} ends up with four
 	// slots and nothing running. An omitted "known" means the engine does report,
-	// and "known": false takes all three read surfaces away at once. Not part of
-	// any engine's real API.
+	// "known": false takes all three read surfaces away at once, and "running_state"
+	// says how the in-use rows are spelled — "running" unless the test says
+	// otherwise, or "processing" for the other spelling llama.cpp uses. A body
+	// naming any other state is refused, so a state outside slotStates cannot
+	// reach a reader. Not part of any engine's real API.
 	mux.HandleFunc("/testctl/state", func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
 			SlotsTotal    int      `json:"slots_total"`
 			Running       int      `json:"running"`
 			RunningModels []string `json:"running_models"`
+			RunningState  string   `json:"running_state"`
 			Nctx          int      `json:"n_ctx"`
 			Deferred      int      `json:"deferred"`
 			KVUnified     bool     `json:"kv_unified"`
@@ -723,11 +737,20 @@ func main() {
 			http.Error(w, "testctl/state: "+err.Error(), http.StatusBadRequest)
 			return
 		}
+		occupied := body.RunningState
+		if occupied == "" {
+			occupied = "running"
+		}
+		if !slices.Contains(slotStates, occupied) {
+			http.Error(w, "testctl/state: running_state must be one of idle, running, processing", http.StatusBadRequest)
+			return
+		}
 		setState(engineState{
 			Known:         body.Known == nil || *body.Known,
 			SlotsTotal:    body.SlotsTotal,
 			Running:       body.Running,
 			RunningModels: body.RunningModels,
+			OccupiedState: occupied,
 			Nctx:          body.Nctx,
 			Deferred:      body.Deferred,
 			KVUnified:     body.KVUnified,
