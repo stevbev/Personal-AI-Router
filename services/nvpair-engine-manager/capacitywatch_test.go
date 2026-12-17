@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -419,6 +420,9 @@ func (c *logCapture) Handle(_ context.Context, r slog.Record) error {
 func (c *logCapture) WithAttrs([]slog.Attr) slog.Handler { return c }
 func (c *logCapture) WithGroup(string) slog.Handler      { return c }
 
+// matching returns the records of one level that carry every part. A part that
+// looks like a field — it contains "=" — has to match a whole field, so
+// "consecutive=2" cannot be satisfied by "consecutive=21".
 func (c *logCapture) matching(level slog.Level, parts ...string) []string {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -427,14 +431,39 @@ func (c *logCapture) matching(level slog.Level, parts ...string) []string {
 		if !strings.HasPrefix(rec, level.String()) {
 			continue
 		}
+		fields := strings.Fields(rec)
 		all := true
 		for _, p := range parts {
+			if strings.Contains(p, "=") {
+				if !slices.Contains(fields, p) {
+					all = false
+					break
+				}
+				continue
+			}
 			if !strings.Contains(rec, p) {
 				all = false
 				break
 			}
 		}
 		if all {
+			out = append(out, rec)
+		}
+	}
+	return out
+}
+
+// blackoutLines snapshots the records the blackout assertions care about, for a
+// failure message. testify formats its arguments eagerly, so handing it
+// c.recs directly would read the slice while a sweep goroutine is still
+// appending to it under the mutex; narrowing it keeps the message readable
+// rather than a wall of skipped-sweep lines.
+func (c *logCapture) blackoutLines() []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var out []string
+	for _, rec := range c.recs {
+		if strings.Contains(rec, "capacity sweep incomplete") || strings.Contains(rec, "missing their deadline") {
 			out = append(out, rec)
 		}
 	}
@@ -470,20 +499,25 @@ func TestWatchCapacity_WarnsOnceWhenSweepsStartMissingTheirDeadline(t *testing.T
 	// them: every sweep now runs to its deadline and publishes nothing.
 	h.gate.gateOn("/slots", true)
 
-	waitForCapacity(t, "the first missed sweep to be said at Warn", func() bool {
-		return len(captured.matching(slog.LevelWarn, "capacity sweeps are missing their deadline")) == 1
+	// The Warn has to name the engine: on a host running several, a bare
+	// "context deadline exceeded" tells an operator nothing to act on.
+	waitForCapacity(t, "the first missed sweep to be said at Warn, naming the engine", func() bool {
+		return len(captured.matching(slog.LevelWarn, "capacity sweeps are missing their deadline", "llamacpp")) == 1
 	})
 	got := capacityCeiling(h)
 	require.NotNil(t, got, "a missed sweep must not empty the cache")
 	require.Equal(t, 8, *got, "the cache holds the last published sample")
 
 	// The streak continues: the fact is already told, so it is counted, not
-	// repeated.
-	waitForCapacity(t, "a continuing missed sweep to log at Debug with its streak", func() bool {
-		return len(captured.matching(slog.LevelDebug, "capacity sweep incomplete", "consecutive=1")) == 1
+	// repeated. Checked against the first continuing line, not against any
+	// later one, or a wrong count would be satisfied by a subsequent miss.
+	waitForCapacity(t, "the first continuing missed sweep to be logged", func() bool {
+		return len(captured.matching(slog.LevelDebug, "capacity sweep incomplete")) > 0
 	})
+	require.NotEmpty(t, captured.matching(slog.LevelDebug, "capacity sweep incomplete", "consecutive=2"),
+		"the sweep after the Warn is the second miss, so it has to count two: %v", captured.blackoutLines())
 	require.Len(t, captured.matching(slog.LevelWarn, "capacity sweeps are missing their deadline"), 1,
-		"one blackout is one warning, got: %v", captured.recs)
+		"one blackout is one warning, got: %v", captured.blackoutLines())
 
 	// The engine answers: a published sweep ends the streak, so a later
 	// blackout starts with a Warn again instead of a silent count.
@@ -501,7 +535,7 @@ func TestWatchCapacity_WarnsOnceWhenSweepsStartMissingTheirDeadline(t *testing.T
 	cancel()
 	time.Sleep(200 * time.Millisecond)
 	require.Len(t, captured.matching(slog.LevelWarn, "capacity sweeps are missing their deadline"), 1,
-		"a cancelled sweep at shutdown is not a missed deadline, got: %v", captured.recs)
+		"a cancelled sweep at shutdown is not a missed deadline, got: %v", captured.blackoutLines())
 }
 
 // TestPokeLoaded_RefreshesTheCapacitySampleAndPureReadsStillSkipIt is ruling

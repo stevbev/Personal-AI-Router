@@ -98,19 +98,26 @@ func (e *Executor) watchLoaded(ctx context.Context) {
 // Because the bound is per sweep, not per request, it also caps how many
 // models one engine may report before a sweep cannot fit: at 4 s the whole
 // fan-out gets 4 s / (1 + 2·models) per round-trip — about 1.3 s with one
-// loaded model, 800 ms with two, 570 ms with three, 235 ms with eight. A
-// llama.cpp router proxies /slots to a child that may have to wake, which can
-// take seconds alone, so an engine with a handful of loaded children can be
-// slow-but-alive and never finish a sweep. That is a capacity blackout with a
-// healthy engine on the other side, and it is why a streak of these goes up at
-// Warn below rather than staying a debug line.
+// loaded model, 800 ms with two, 570 ms with three, 235 ms with eight. Each of
+// those round-trips is itself a router → child → router proxy, they are issued
+// one after another, and PAIR bounds none of them per request: /slots is
+// answered by a task in the child's own queue, so its latency is the busy
+// child's loop latency, and /metrics renders a full Prometheus document for
+// that child. So an engine with a handful of loaded children can be
+// slow-but-alive and never finish a sweep. (Nothing here is a model that has
+// to wake: a sleeping model is read from cached props and is never asked for
+// its slots, and one still loading is skipped before any request
+// (enginestate_llamacpp.go:113), so neither adds latency or a wake-up.) That
+// is a capacity blackout with a healthy engine on the other side, and it is why
+// the first missed sweep is said at Warn below and the ones after it at Debug,
+// counted — see startCapacitySweep.
 const capacitySweepTimeout = 4 * time.Second
 
 // watchCapacity keeps the executor's capacity cache (enginestate.go) fresh for
 // as long as ctx lives, on its own ticker and refreshed by the same poke the
 // residency watcher takes. It is deliberately a second goroutine rather than a
 // second sweep inside watchLoaded: the two have different costs and different
-// failure modes, and a capacity read that queues inside a sleeping child must
+// failure modes, and a capacity fan-out that runs out to its deadline must
 // never delay or suppress the engine:models-changed push that already works.
 // Unlike watchLoaded it is not switched off by loadedPollInterval, which tunes
 // the residency push alone: consumers of this cache pull it, so a cadence that
@@ -189,7 +196,7 @@ func (e *Executor) startCapacitySweep(ctx context.Context) {
 			return
 		}
 		slog.Debug("capacity sweep incomplete; keeping the previous sample",
-			"consecutive", streak-1, "timeout", capacitySweepTimeout, "error", err)
+			"consecutive", streak, "timeout", capacitySweepTimeout, "error", err)
 	}()
 }
 

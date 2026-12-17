@@ -145,7 +145,13 @@ func (e *Executor) engineCapacity(ctx context.Context) (map[string]engineCapacit
 		sample, err := e.readEngineCapacity(ctx, name, port, adopted)
 		if err != nil {
 			if ctxErr := ctx.Err(); ctxErr != nil {
-				return nil, ctxErr
+				// Named, because this error is what the capacity watch logs when
+				// a sweep misses its deadline, and a host running more than one
+				// engine cannot act on a bare "context deadline exceeded": it has
+				// to know which engine's fan-out was too slow. The error stays
+				// the same error underneath — wrapping adds the engine, it does
+				// not change what the sweep means or publishes (nothing).
+				return nil, fmt.Errorf("read %s capacity: %w", name, ctxErr)
 			}
 			slog.Debug("engine capacity read failed", "engine", name, "error", err)
 			sample.ObservedAt = time.Now()
