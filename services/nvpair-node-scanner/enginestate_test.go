@@ -109,8 +109,17 @@ func readNotifyMethods(t *testing.T, output *bytes.Buffer) []string {
 // this host's own engine-manager (empty clusterUUID + loopback); an unpinned
 // principal gets no client at all, and a peer claim is never downgraded to the
 // loopback shortcut just because its address happens to be this machine's.
+// Canonical UUIDs, because clustertrust only recognizes a principal whose
+// certificate carries one: a shorter fake identity is not an unpinned peer, it
+// is no peer, and a "must not be accepted" assertion would pass for that reason
+// instead of the pin.
+const (
+	peerUUID     = "2abc3d03-84cc-4e2f-85ca-c2eae6594e7d"
+	strangerUUID = "9f3c1e88-2d4b-4a6f-9c1a-7b5e2d0f4a11"
+)
+
 func TestFetchEngineCapacity_UsesNoPlaintextFallbackForAPeer(t *testing.T) {
-	f := newDiscoveryPeerFixture(t, "peer-uuid")
+	f := newDiscoveryPeerFixture(t, peerUUID)
 	var served atomic.Int32
 	plaintext := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		served.Add(1)
@@ -122,12 +131,12 @@ func TestFetchEngineCapacity_UsesNoPlaintextFallbackForAPeer(t *testing.T) {
 	port := portFromURL(t, plaintext.URL)
 
 	t.Run("a principal this node does not pin is never dialed", func(t *testing.T) {
-		_, ok := f.daemon.fetchEngineCapacity(t.Context(), "127.0.0.1", port, "stranger-uuid")
+		_, ok := f.daemon.fetchEngineCapacity(t.Context(), "127.0.0.1", port, strangerUUID)
 		assert.False(t, ok, "an unpinned peer must not yield capacity")
 		assert.Zero(t, served.Load(), "no request may reach a plaintext endpoint for an unpinned peer")
 	})
 	t.Run("a plaintext endpoint cannot satisfy the pinned mTLS dial", func(t *testing.T) {
-		_, ok := f.daemon.fetchEngineCapacity(t.Context(), "127.0.0.1", port, "peer-uuid")
+		_, ok := f.daemon.fetchEngineCapacity(t.Context(), "127.0.0.1", port, peerUUID)
 		assert.False(t, ok, "a plaintext answer must not be accepted for a cluster peer")
 		assert.Zero(t, served.Load(), "the plaintext endpoint must not have served a capacity document")
 	})
@@ -139,7 +148,7 @@ func TestFetchEngineCapacity_UsesNoPlaintextFallbackForAPeer(t *testing.T) {
 // held and rechecked, so a peer whose pin changed — re-paired, or replaced by
 // another principal this host also trusts — gets no capacity accepted.
 func TestFetchEngineCapacity_RejectsAPeerCertificateThatNoLongerMatchesThePin(t *testing.T) {
-	f := newDiscoveryPeerFixture(t, "peer-uuid")
+	f := newDiscoveryPeerFixture(t, peerUUID)
 	f.respond = func(w http.ResponseWriter, r *http.Request) bool {
 		if r.URL.Path != engineCapacityPath {
 			return false
@@ -151,7 +160,7 @@ func TestFetchEngineCapacity_RejectsAPeerCertificateThatNoLongerMatchesThePin(t 
 	}
 	port := portFromURL(t, f.server.URL)
 
-	sample, ok := f.daemon.fetchEngineCapacity(t.Context(), "127.0.0.1", port, "peer-uuid")
+	sample, ok := f.daemon.fetchEngineCapacity(t.Context(), "127.0.0.1", port, peerUUID)
 	require.True(t, ok, "the current pin must accept the document")
 	require.Len(t, sample.byEngine, 1)
 	record, ok := sample.byEngine["ollama"]
@@ -164,8 +173,8 @@ func TestFetchEngineCapacity_RejectsAPeerCertificateThatNoLongerMatchesThePin(t 
 
 	// Replace this host's saved pin for the peer: the certificate the peer
 	// still presents no longer matches what is pinned here.
-	clustertrusttest.WritePeerPin(t, f.selfDir, "peer-uuid")
-	_, ok = f.daemon.fetchEngineCapacity(t.Context(), "127.0.0.1", port, "peer-uuid")
+	clustertrusttest.WritePeerPin(t, f.selfDir, peerUUID)
+	_, ok = f.daemon.fetchEngineCapacity(t.Context(), "127.0.0.1", port, peerUUID)
 	assert.False(t, ok, "capacity from a superseded peer certificate must not be accepted")
 }
 
@@ -505,12 +514,12 @@ func TestPromote_DropsFetchedCapacityWhenTheEngineManagersEndpointChanges(t *tes
 // the accepted local answer must be folded back on every publication, so a
 // service registration never blanks the capacity until the next fetch.
 func TestPublishSelf_RetainsLocalCapacityWithoutWaitingForHTTP(t *testing.T) {
-	d := newRefreshTestDaemon() // reg self uuid = "self-node-uuid"
+	d := newRefreshTestDaemon() // reg self uuid = "88243a2a-3c28-4e75-8bc5-1e0e8ee9a928"
 	_, port := startCapacityStub(t, http.StatusOK,
 		`{"engines":{"ollama":{"slotsTotal":8,"slotsInUse":0,"queueLength":0,"models":[{"name":"llama3:8b","loaded":true}]}}}`)
 	d.reg.register(noderec.RegisterParams{Service: noderec.ServiceEngineManager, Port: port})
 	d.publishSelf()
-	target, present := d.dir.get("self-node-uuid")
+	target, present := d.dir.get("88243a2a-3c28-4e75-8bc5-1e0e8ee9a928")
 	require.True(t, present)
 	require.True(t, d.refreshNodeCapacityOnce(t.Context(), target), "the loopback capacity fetch should land")
 
@@ -518,7 +527,7 @@ func TestPublishSelf_RetainsLocalCapacityWithoutWaitingForHTTP(t *testing.T) {
 	d.reg.register(noderec.RegisterParams{Service: noderec.ServiceOllama, Port: 11434})
 	d.publishSelf()
 
-	got, present := d.dir.get("self-node-uuid")
+	got, present := d.dir.get("88243a2a-3c28-4e75-8bc5-1e0e8ee9a928")
 	require.True(t, present)
 	record, ok := got.EngineCapacity("ollama")
 	require.True(t, ok, "re-publication must not blank the local capacity")
@@ -542,7 +551,7 @@ func TestPublishSelf_DropsCachedLocalCapacityWhenTheEngineManagerServiceGoesAway
 		`{"engines":{"ollama":{"slotsTotal":8,"models":[{"name":"llama3:8b","loaded":true}]}}}`)
 	d.reg.register(noderec.RegisterParams{Service: noderec.ServiceEngineManager, Port: port})
 	d.publishSelf()
-	target, present := d.dir.get("self-node-uuid")
+	target, present := d.dir.get("88243a2a-3c28-4e75-8bc5-1e0e8ee9a928")
 	require.True(t, present)
 	require.True(t, d.refreshNodeCapacityOnce(t.Context(), target), "the loopback capacity fetch should land")
 
@@ -550,7 +559,7 @@ func TestPublishSelf_DropsCachedLocalCapacityWhenTheEngineManagerServiceGoesAway
 	// read "not read" rather than carry the departed endpoint's numbers.
 	d.reg.unregister(noderec.ServiceEngineManager)
 	d.publishSelf()
-	got, present := d.dir.get("self-node-uuid")
+	got, present := d.dir.get("88243a2a-3c28-4e75-8bc5-1e0e8ee9a928")
 	require.True(t, present)
 	assert.False(t, got.HasService(noderec.ServiceEngineManager), "the service really left the local record")
 	assert.Nil(t, got.CapacityByEngine, "a local record without the engine-manager service must not carry capacity")
@@ -562,7 +571,7 @@ func TestPublishSelf_DropsCachedLocalCapacityWhenTheEngineManagerServiceGoesAway
 	d.reg.register(noderec.RegisterParams{Service: noderec.ServiceEngineManager, Port: port + 1})
 	d.publishSelf()
 
-	got, present = d.dir.get("self-node-uuid")
+	got, present = d.dir.get("88243a2a-3c28-4e75-8bc5-1e0e8ee9a928")
 	require.True(t, present)
 	require.True(t, got.HasService(noderec.ServiceEngineManager), "the re-registration itself landed")
 	assert.Nil(t, got.CapacityByEngine,
