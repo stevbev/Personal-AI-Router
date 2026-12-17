@@ -342,7 +342,9 @@ cross-engine strings, which would fire mostly on accidents.
 **[MY CALL]** engine-manager rather than node-info: ceilings are engine-identity
 knowledge, and `node-info` deliberately knows nothing about engines (GPUs, CPU, memory,
 identity only). Note that today's manifests carry **no** concurrency or context controls at
-all — llama.cpp fixes only `--sleep-idle-seconds/--host/--port/--cors-origins`, LM Studio only
+all — llama.cpp fixes `--sleep-idle-seconds/--metrics/--host/--port/--cors-origins` (the
+`--metrics` entry is new: it is what makes `/metrics?model=X` answer at all, and it is deliberately
+non-removable by the operator), LM Studio only
 `--port/--bind/--cors`, Strata only `--access/--port`. **[MY CALL]** PAIR does **not** write a
 concurrency default for an engine whose ceiling it cannot read back. A written default is a
 claim about the memory headroom of a machine PAIR has not measured, and the unknown-ceiling
@@ -393,12 +395,21 @@ matches `role: "router"`. Two consequences bind every reader:
    `{"id","n_ctx","speculative","is_processing"}` plus task keys when occupied — a **bare array**, no
    `{"slots": …}` envelope, no `state` string and no `model` field, so attribution comes from the
    query you sent, never from the row.
-2. **Reading capacity must never wake a sleeping model.** `/slots` on a sleeping model proxies into
-   the child and queues until it wakes (`server-context.cpp:4651-4769`), silently defeating
-   `--sleep-idle-seconds 300` and burning VRAM on every sweep. Only cached surfaces
-   (`/props?model=X`, `/metrics?model=X` — the ones documented as reachable while sleeping) may be
-   touched for a sleeping model, and a sleeping model reports zero in-flight, because sleep is
-   reached only through idleness.
+2. **Reading capacity must never wake a sleeping model.** A sleeping model still counts as running
+   (`server_model_meta::is_running()`, `server-models.h:94`, corroborated by the comment "child is
+   sleeping but still running" at `server-models.cpp:1460`), so the router does not refuse a
+   `?model=` request for it — it proxies, and that same comment states the consequence: "new
+   request will wake it up".
+   A `/slots` read therefore queues until the child wakes, silently defeating
+   `--sleep-idle-seconds 300` and burning VRAM on every sweep. Two surfaces are safe by construction:
+   `/props` is built from meta and params only — “do NOT use ctx_server here, otherwise it’s not
+   possible to use this during sleep” (`server-context.cpp:4599-4643`) — and `/metrics` branches on
+   `queue_tasks.is_sleeping()` to render `cached_metrics` without enqueueing a task
+   (`server-context.cpp:4674-4689`). Only those two may be touched for a sleeping model, and a
+   sleeping model reports zero in-flight, because sleep is reached only through idleness. Child props
+   also advertise `endpoint_slots` / `endpoint_props` / `endpoint_metrics` booleans
+   (`server-context.cpp:4624-4626`), so a reader can learn whether metrics are enabled instead of
+   probing with a request; PAIR does not need that today, and the recorded 400 remains the authority.
 
 A side effect worth recording: the router merges its own argv into every model child and
 `unset_reserved_args` (`server-models.cpp:469-485,726`) does not strip `--metrics` or `--parallel`,
