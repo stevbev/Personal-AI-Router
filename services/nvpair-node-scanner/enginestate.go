@@ -226,7 +226,13 @@ func (d *daemon) refreshNodeCapacityOnce(ctx context.Context, target noderec.Dir
 		// capacity map or one of its records in place, so folding the cached
 		// reference into a rebuilt local record cannot show a torn or partially
 		// updated sweep. A writer that edited in place would have to clone here.
+		//
+		// The port stamp is written with the answer it describes: this fetch
+		// asked target's engine-manager at emPort, so the cache is that
+		// endpoint's answer and publication compares this stamp with whatever
+		// port the local record advertises when it folds the cache back.
 		d.localCapacity = sample.byEngine
+		d.localCapacityPort = emPort
 	}
 	if changed {
 		d.emit(noderec.NotifyNodeUpdated, node)

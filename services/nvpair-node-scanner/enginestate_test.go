@@ -578,6 +578,53 @@ func TestPublishSelf_DropsCachedLocalCapacityWhenTheEngineManagerServiceGoesAway
 		"a re-registered engine-manager starts unread; the dead endpoint's capacity must not be folded back")
 }
 
+// R39 has a second door that does not go through unregister: registry.register
+// updates a service's port in place and the register handler republishes self,
+// so an engine-manager that crash-restarts on another port leaves the local
+// record still advertising *an* engine-manager. The service-presence check
+// therefore still passes and the cached map folds back onto an endpoint that
+// never reported it — the same stale answer the unregister case drops, arriving
+// by the route that skips that drop. So the cache also remembers the port it was
+// measured from, and the fold only happens while that is still the port on the
+// record.
+func TestPublishSelf_DropsCachedLocalCapacityWhenTheEngineManagersPortChangesInPlace(t *testing.T) {
+	const selfUUID = "88243a2a-3c28-4e75-8bc5-1e0e8ee9a928"
+	d := newRefreshTestDaemon()
+	_, firstPort := startCapacityStub(t, http.StatusOK,
+		`{"engines":{"ollama":{"slotsTotal":8,"models":[{"name":"llama3:8b","loaded":true}]}}}`)
+	d.reg.register(noderec.RegisterParams{Service: noderec.ServiceEngineManager, Port: firstPort})
+	d.publishSelf()
+	target, present := d.dir.get(selfUUID)
+	require.True(t, present)
+	require.True(t, d.refreshNodeCapacityOnce(t.Context(), target), "the loopback capacity fetch should land")
+
+	// The owned engine-manager is now on another port, with no unregister in
+	// between, and the service is still advertised on the local record.
+	_, secondPort := startCapacityStub(t, http.StatusOK, `{"engines":{"ollama":{"slotsTotal":3,"models":[]}}}`)
+	require.NotEqual(t, firstPort, secondPort, "the two stubs must be two different endpoints")
+	d.reg.register(noderec.RegisterParams{Service: noderec.ServiceEngineManager, Port: secondPort})
+	d.publishSelf()
+
+	got, present := d.dir.get(selfUUID)
+	require.True(t, present)
+	require.Equal(t, secondPort, got.Services[noderec.ServiceEngineManager].Port,
+		"the record does advertise the new endpoint, which is what makes the cached fold wrong")
+	assert.Nil(t, got.CapacityByEngine,
+		"capacity measured on the old engine-manager port must not be re-attributed to the new one")
+
+	// And the drop means "not read", not a lockout: the endpoint that is
+	// actually there gets its own answer published as soon as it is fetched.
+	target, present = d.dir.get(selfUUID)
+	require.True(t, present)
+	require.True(t, d.refreshNodeCapacityOnce(t.Context(), target), "the current endpoint should be fetchable")
+	got, present = d.dir.get(selfUUID)
+	require.True(t, present)
+	record, ok := got.EngineCapacity("ollama")
+	require.True(t, ok, "a fetch of the current endpoint must publish capacity again")
+	require.NotNil(t, record.SlotsTotal)
+	assert.Equal(t, 3, *record.SlotsTotal, "the new endpoint's own ceiling, not the departed one's 8")
+}
+
 // sameCapacity's outer nil guard — (a == nil) == (b == nil) — is what keeps
 // "no sweep has reported this node" (nil) distinct from "every sweep read
 // every engine and none is queryable" (empty map), and that difference is

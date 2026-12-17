@@ -142,8 +142,13 @@ type daemon struct {
 	// localCapacity preserves this host's own engine-manager capacity records
 	// when publication rebuilds the local record, on the same peerMu-guarded
 	// cache-after-apply contract as localModels. Remote capacity stays in the
-	// directory.
-	localCapacity map[string]noderec.EngineCapacity
+	// directory. localCapacityPort is the engine-manager port that answer was
+	// measured from: a capacity map describes one endpoint, and the service key
+	// outlives its port whenever registry.register updates a port in place, so
+	// the fold compares this stamp with the advertised port and drops the
+	// answer when they disagree. Guarded by peerMu alongside the cache.
+	localCapacity     map[string]noderec.EngineCapacity
+	localCapacityPort int
 
 	// activityMu guards lastActivityAt, when each peer was last seen returning
 	// inference response bytes to one of this node's proxies (keyed by hostUuid,
@@ -1158,6 +1163,20 @@ func (d *daemon) publishSelfLocked() {
 	defer d.peerMu.Unlock()
 	if node.HasService(noderec.ServiceEngineManager) {
 		d.localModels.applyTo(&node)
+		// An answer is only this host's own while it still describes the
+		// endpoint on the record. registry.register updates a service's port in
+		// place — no unregister is involved, and the register handler
+		// republishes self — so an engine-manager that comes back on another
+		// port leaves the service present and HasService true while the cached
+		// map belongs to the endpoint that is gone. That is the same stale fold
+		// the else branch below drops, arriving by the route that skips it, so
+		// the cache is stamped with the port it was measured from and an answer
+		// from another port is discarded rather than re-attributed onto the new
+		// endpoint. The next loopback sweep replaces it within one tick.
+		if emPort := node.Services[noderec.ServiceEngineManager].Port; d.localCapacity != nil && d.localCapacityPort != emPort {
+			d.localCapacity = nil
+			d.localCapacityPort = 0
+		}
 		// Publication rebuilds this record wholesale, so the capacity the 2 s
 		// loop fetched must be folded back on the same cached-answer contract
 		// as the models — otherwise a service registration blanks this host's
@@ -1181,6 +1200,7 @@ func (d *daemon) publishSelfLocked() {
 		// read", the one state every consumer already treats as no opinion —
 		// until a fresh loopback sweep replaces it.
 		d.localCapacity = nil
+		d.localCapacityPort = 0
 	}
 
 	method := noderec.NotifyNodeUpdated
