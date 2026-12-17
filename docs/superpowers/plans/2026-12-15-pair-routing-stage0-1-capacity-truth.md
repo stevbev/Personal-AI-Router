@@ -504,6 +504,32 @@ git commit -s -m "feat(shared): carry per-engine capacity on the directory node"
 
 ## Task 7: Fetch a Peer's Capacity on the Scanner's Two-Second Loop
 
+**`promote()` will silently destroy everything this task writes (ruling R33, found by reading `directory.go`
+before dispatch).** `directory.promote` replaces the stored record wholesale and preserves the fetched
+inventories by naming them **one at a time**, gated on `sameModelSource(old, n)`:
+
+```go
+if sameModelSource(old, n) {
+	n.Models, n.ModelsByEngine, n.LoadedByEngine = old.Models, old.ModelsByEngine, old.LoadedByEngine
+	n.DownloadedByEngine = old.DownloadedByEngine
+	n.Aliases = old.Aliases
+}
+```
+
+`CapacityByEngine` is not in that list, and `promote()` runs on **every verified peer-info sample**
+(`daemon.go:759`), so without a deliberate change the capacity a 2 s fetch just wrote is wiped by the next
+peer-info arrival — capacity appears, vanishes, appears, and the scheduler sees an engine that reports
+capacity and then does not. That is strictly worse than never fetching it, and no test of the fetch path will
+catch it: it needs a test of the *promote* path. Three requirements follow, each needing its own test:
+
+1. `promote()` preserves `CapacityByEngine` from the stored record exactly like the inventories, with the
+   same reasoning written down.
+2. It is **dropped** when `sameModelSource` says the engine-manager endpoint changed — carrying capacity
+   across to a different port would attribute one endpoint's answer to another, which is the reason the
+   inventories are gated there and not preserved unconditionally.
+3. A test that drives the real sequence — capacity applied, then a peer-info `promote` for the same node —
+   and asserts the capacity survives, and a second one asserting it is gone after an endpoint change.
+
 **Files:**
 - Create: `services/nvpair-node-scanner/enginestate.go`, `services/nvpair-node-scanner/enginestate_test.go`, `services/tests/capacity_http_test.go`
 - Modify: `services/nvpair-node-scanner/daemon.go` (`:87-94`, `:162-165`, `:181-231`, `:1266-1330`, `:1361-1446`), `services/nvpair-node-scanner/directory.go` (`:119-148`, `:235-263`), `services/nvpair-node-scanner/enrich_hosts.go` (`:17-31`)
