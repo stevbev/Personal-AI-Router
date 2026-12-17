@@ -2458,11 +2458,57 @@ func (p *Proxy) moveReservation(r reservation, nodeID string) reservation {
 // normalized so the answer agrees with the federated model list's dedupe key;
 // if they disagreed the proxy could advertise a model it then refuses to route.
 //
+// Two inventories can answer, and the rule between them is ruling R35's table:
+//
+//   - the node carries no capacity record for this engine → the name inventory
+//     (Node.Models, the EngineModels projection) decides, exactly as before
+//     capacity existed;
+//   - a record is present but states no model rows (Models nil) → same, because
+//     "the inventory was not read" is not an exclusion. This is the permanent shape
+//     of every Ollama and LM Studio node and of a vLLM node, and the transient shape
+//     of a llama.cpp node whose GET /models blipped;
+//   - a record present with an empty row list → the engine was read and serves
+//     nothing, so it owns nothing, name inventory notwithstanding;
+//   - a record present with rows → the engine's own answer, authoritative: owner if
+//     and only if the model is listed.
+//
+// The two are never unioned. They disagree about a model this engine stopped
+// serving, and the name list is the slower of the two reads, so a union would put
+// requests against an engine that has already let the model go — the round trip this
+// gate exists to remove. Nor may the name list rescue a model a stated inventory
+// omits: that is the one cell allowed to answer locally, and it is why the
+// producer keeps nil and [] distinct all the way here.
+//
+// The gate deliberately ignores how old the record is. Ownership is a config fact —
+// the same class EngineCapacity.EqualConfig treats as config — and it does not decay
+// because time passed: it changes when the engine says so, or when the node leaves
+// discovery, which the snapshot diff already handles by retiring the whole Node.
+// Treating ObservedAtUnix as an expiry would make the gate oscillate between the two
+// inventories every time the scanner's fetch slowed down (one capacity sweep costs
+// 1 + 2·models HTTP reads per engine, so a slow engine is normal), and the failure
+// direction is the worst one available here: an expired record on a real owner means
+// a local 502 with zero upstream dials. The freshness window the plan reserves (10 s,
+// ruling R26: no operator flag) belongs to the scheduler's ranking decisions, where a
+// stale counter is a wrong number; ownership has no comparable half-life, so this
+// gate reads the record it has and none other.
+//
+// Residency is likewise not eligibility: a row the engine marked unloaded (a sleeping
+// llama.cpp child) is still a model this engine serves, and Loaded stays a ranking
+// input.
+//
 // Kept a free function taking the profile so the match is testable without a
 // Proxy.
 func nodeAdvertisesModel(p engineProfile, n Node, model string) bool {
 	requested := p.normalizeModel(model)
 	if requested == "" {
+		return false
+	}
+	if rows := capacityRows(n); rows != nil {
+		for _, entry := range rows {
+			if p.normalizeModel(entry.Name) == requested {
+				return true
+			}
+		}
 		return false
 	}
 	for _, available := range n.Models {
@@ -2471,6 +2517,63 @@ func nodeAdvertisesModel(p engineProfile, n Node, model string) bool {
 		}
 	}
 	return false
+}
+
+// capacityRows returns the model inventory a node's engine stated about itself, or
+// nil for every case where nothing was stated: no record, a withheld record, or a
+// record whose inventory was not read. The nil-vs-empty distinction is load-bearing
+// — an empty slice is the engine saying it serves nothing and reaches the caller's
+// loop as a definite no.
+func capacityRows(n Node) []noderec.ModelEntry {
+	if n.Capacity == nil {
+		return nil
+	}
+	return n.Capacity.Models
+}
+
+// nodeSlotCeiling reports how many requests this node's engine admits for one
+// model, when it reports a ceiling at all. Spec §6.2: the ceiling is stated at two
+// scopes at once and the smaller binds — llama.cpp and vLLM size one pool for the
+// whole process (-np, --max-num-seqs) and hand each model that whole pool as its
+// share, while Ollama and LM Studio size each model on its own. Taking only the
+// per-model share over-admits: one llama.cpp process with -np 4 serving two models
+// would look like it had four free slots each, PAIR would put eight requests
+// against four slots, and the engine would defer the surplus silently.
+//
+// The bool is the absence rule the rest of this stage keeps: false means the engine
+// gave no ceiling, which is "unbounded, no opinion", never zero. A reported zero
+// would travel as a reported zero — this helper relays what the engine stated and
+// repairs nothing, so a producer that ever states a nonsense count is fixed at the
+// producer rather than quietly overwritten here.
+//
+// Not yet wired into placement: saturation is a later task, and until it is, no
+// routing decision reads a ceiling.
+func nodeSlotCeiling(p engineProfile, n Node, model string) (int, bool) {
+	if n.Capacity == nil {
+		return 0, false
+	}
+	requested := p.normalizeModel(model)
+	if requested == "" {
+		return 0, false
+	}
+	ceiling := 0
+	stated := false
+	if total := n.Capacity.SlotsTotal; total != nil {
+		ceiling, stated = *total, true
+	}
+	for _, entry := range n.Capacity.Models {
+		if p.normalizeModel(entry.Name) != requested {
+			continue
+		}
+		if share := entry.SlotsShare; share != nil && (!stated || *share < ceiling) {
+			ceiling, stated = *share, true
+		}
+		break
+	}
+	if !stated {
+		return 0, false
+	}
+	return ceiling, true
 }
 
 // isSelfTarget reports whether u points back at this proxy's own listener.
@@ -2788,7 +2891,36 @@ func subscribedToNode(p engineProfile, n noderec.DirectoryNode) (Node, bool) {
 		// accepted as an Ollama owner here (falls back to the union for a peer
 		// that sends no attribution — see DirectoryNode.EngineModels).
 		Models: append([]string(nil), n.EngineModels(p.Name)...),
+		// This engine's capacity record, or nil when the node states nothing about
+		// this engine's capacity. Selected by the map key rather than by the
+		// record's own Engine field — the key is the authority on the wire — and
+		// otherwise relayed exactly as the peer stated it, so nil rows and an empty
+		// row list stay the two different claims they are. The rows inside it are
+		// what the owner gate reads; the name list above stays in place as the
+		// fallback for every case where the engine stated no inventory (ruling R35),
+		// so dual-engine attribution and its nil-map fallback keep working exactly
+		// as before.
+		Capacity: engineCapacity(p, n),
 	}, true
+}
+
+// engineCapacity returns this facade's engine's capacity record from a directory
+// node, or nil when the node carries none for it.
+//
+// The three absences it collapses are the same answer and must stay collapsed: no
+// capacity map at all (a pre-capacity peer, or a record the broker deliberately
+// stripped of capacity because its host UUID is contested and this address did not
+// do the measuring), a map with no entry for this engine (that engine's reader is
+// not installed on that host), and an empty map (no queryable engine). Ruling R40
+// depends on the first of those: a withheld map must produce the same deferral as
+// an absent one, never a new ownership claim at an address that never served the
+// model.
+func engineCapacity(p engineProfile, n noderec.DirectoryNode) *noderec.EngineCapacity {
+	record, ok := n.EngineCapacity(p.Name)
+	if !ok {
+		return nil
+	}
+	return &record
 }
 
 func (p *Proxy) readLoop(ctx context.Context) error {

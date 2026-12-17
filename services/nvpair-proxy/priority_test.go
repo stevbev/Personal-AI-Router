@@ -11,6 +11,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"nvpair-shared/noderec"
 	"nvpair-shared/schedulerwire"
 )
 
@@ -95,6 +96,61 @@ func TestResolveCandidates_FiltersBeforeSelectionAndPriority(t *testing.T) {
 
 	p.soleFacade().SetSelected("a")
 	assertOrder(t, candidateIDsForModel(p, "llama"), []string{"a", "c"})
+}
+
+// The owner gate reading capacity must not lose a candidate it used to find, and
+// must not manufacture one it would have refused. Each case here is one cell of
+// ruling R35 at the layer that hands candidates to the dispatcher: an empty result
+// is what turns into a local 502 with zero upstream dials, so the first case is the
+// regression guard and the last is the one rejection this task authorizes.
+//
+// The overlay entries are assembled by hand rather than projected from a snapshot,
+// because a manual entry is the only non-pinned target resolveCandidates will dial
+// in a unit test; the snapshot → Node capacity projection is pinned in
+// TestSubscribedToNode_ProjectsTheEngineCapacityRecord.
+func TestResolveCandidates_StillDispatchesToASoleOwnerInsteadOfReturningNoOwner(t *testing.T) {
+	tc := ollamaCase(t)
+
+	t.Run("rows naming the model yield that one candidate", func(t *testing.T) {
+		node := prNode("sole-owner")
+		node.Capacity = &noderec.EngineCapacity{
+			Engine: tc.profile.Name,
+			Models: []noderec.ModelEntry{{Name: tc.advertisedModel, Loaded: true}},
+		}
+		disc := NewDiscovery()
+		disc.AddManual(node)
+		p := testProxy(tc.profile, disc, 11435)
+
+		assertOrder(t, candidateIDsForModel(p, tc.requestedModel), []string{"sole-owner"})
+	})
+
+	t.Run("counters with no rows keep the name inventory's owner", func(t *testing.T) {
+		// The permanent shape of an Ollama or LM Studio peer: capacity records
+		// arrive, and none of them names a model.
+		node := prNode("sole-owner")
+		node.Models = []string{tc.advertisedModel}
+		node.Capacity = &noderec.EngineCapacity{Engine: tc.profile.Name, SlotsTotal: capacityInt(4)}
+		disc := NewDiscovery()
+		disc.AddManual(node)
+		p := testProxy(tc.profile, disc, 11435)
+
+		assertOrder(t, candidateIDsForModel(p, tc.requestedModel), []string{"sole-owner"})
+	})
+
+	t.Run("rows naming only other models yield no candidate", func(t *testing.T) {
+		node := prNode("sole-owner")
+		node.Models = []string{tc.advertisedModel}
+		node.Capacity = &noderec.EngineCapacity{
+			Engine: tc.profile.Name,
+			Models: []noderec.ModelEntry{{Name: "another-model", Loaded: true}},
+		}
+		disc := NewDiscovery()
+		disc.AddManual(node)
+		p := testProxy(tc.profile, disc, 11435)
+
+		assert.Empty(t, candidateIDsForModel(p, tc.requestedModel),
+			"an engine that names what it serves rules this model out")
+	})
 }
 
 // TestResolveCandidates_EmptyReverts: an empty priority list reverts to the

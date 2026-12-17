@@ -327,6 +327,13 @@ func (f *facade) targetURL(n Node) *url.URL {
 // peers advertising this engine with a canonical IP, and clears a user selection
 // whose node is absent from both the relay and manual overlays. Each snapshot
 // supplies the full filtered set, replacing the relay overlay wholesale.
+//
+// Replacing it wholesale is also what keeps a capacity-bearing node's counters
+// alive: the broker re-pushes this engine's snapshot roughly every two seconds
+// while any node's capacity sample moves, and the counters and receipt stamp are
+// deliberately invisible to the diff below so a queue wobble announces nothing.
+// The snapshot is therefore stored first and the diff is computed only to decide
+// what to announce and what to clear — never whether to keep the record.
 func (f *facade) replaceSubscribed(params json.RawMessage) {
 	var res noderec.GetNodesResult
 	if err := json.Unmarshal(params, &res); err != nil {

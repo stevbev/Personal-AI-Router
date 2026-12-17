@@ -21,6 +21,7 @@ import (
 
 	"nvpair-shared/discovery"
 	"nvpair-shared/netpick"
+	"nvpair-shared/noderec"
 )
 
 // uuidFromTXT extracts a node's stable uuid= from its TXT records. Kept as a
@@ -50,6 +51,30 @@ type Node struct {
 	// stamped onto outbound node/* notifications only (see withPrimaryIP) so a
 	// downstream consumer agrees on the same address the proxy routes to.
 	IP string `json:"ip,omitempty"`
+	// Capacity is this facade's engine's capacity record as the peer's directory
+	// record reported it — the model inventory the engine stated about itself, plus
+	// the saturation counters routing will one day read. Nil means the node states
+	// NOTHING about this engine's capacity, and the three ways that arrives are
+	// deliberately the same value: the record carried no capacity map at all (a
+	// peer predating capacity, or the broker withholding it from a relay entry whose
+	// host UUID is contested, where the address did not do the measuring), the map
+	// carried no record for this engine (its reader is not installed on that host),
+	// or this is a manual entry, which no capacity sweep ever reads. Only nil is
+	// "no opinion"; a present record with a nil Models list is a different statement
+	// (the inventory was not read) and a present record with an empty one is a third
+	// (read, and this engine serves nothing). Pointed rather than a bare
+	// EngineCapacity because a value type cannot hold the first of those three
+	// without inventing a sentinel, and a sentinel a decoder can also produce by
+	// accident is how an absent fact starts looking like a stated zero.
+	//
+	// Written in production only by the relay-snapshot projection
+	// (subscribedToNode), which is the one place that knows which engine the record
+	// belongs to: the map key on the wire is the authority and the record's own
+	// Engine field is not guaranteed to survive a peer. node/add-manual decodes this
+	// same struct, and the broker's manual payload (nvpair-ui-broker's
+	// proxyManualNode) declares no capacity field, so a manual entry arrives with
+	// none and is gated by the name inventory as it always was.
+	Capacity *noderec.EngineCapacity `json:"capacity,omitempty"`
 	// ClusterUUID is the relay peer's cluster principal (its mTLS cert UUID),
 	// carried from the discovery DirectoryNode. Non-empty only for a clustered
 	// peer; it is the key used to pin the peer's server cert when dialing its
@@ -139,6 +164,14 @@ func (d *Discovery) Has(id string) bool {
 // engine — the signal the proxy's own _nvpair-ollama browse provided before
 // discovery was consolidated onto the relay. Manual nodes are a separate overlay
 // and are untouched.
+//
+// The store is unconditional and the diff is only ever a decision about acting.
+// A capacity-bearing node re-pushes its record roughly every two seconds with a
+// newer receipt stamp and different counters, and nodeEqual ignores exactly those
+// fields so a queue wobble cannot churn node/* events; if this function kept the
+// previous Node whenever nodeEqual called the pair equal, the proxy's capacity
+// counters would freeze at the last config change and every saturation reading
+// downstream would be a statue. Nothing here may consult the diff before storing.
 func (d *Discovery) SetSubscribed(nodes []Node) (discovered, updated, removed []Node) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -164,10 +197,30 @@ func (d *Discovery) SetSubscribed(nodes []Node) (discovered, updated, removed []
 // nodeEqual reports whether two routable Nodes carry the same routing/display
 // identity — the fields a consumer dials or renders. A change in any of them
 // warrants a node/updated.
+//
+// Capacity is compared by EngineCapacity.EqualConfig on purpose: which models an
+// engine states, its slot ceiling and each model's share are routing facts a
+// consumer must hear about, while SlotsInUse, QueueLength, InFlightEngine and the
+// receipt stamp move on every ~2 s sample and must never announce a node change.
+// That is a reason to stay quiet, never a reason to drop the sample: the caller
+// stores whatever it was given and only uses this comparison to decide whether to
+// act (see SetSubscribed).
 func nodeEqual(a, b Node) bool {
 	return a.ID == b.ID && a.Host == b.Host && a.Port == b.Port && a.IP == b.IP &&
 		slices.Equal(a.Addresses, b.Addresses) && slices.Equal(a.TXT, b.TXT) &&
-		slices.Equal(a.Models, b.Models)
+		slices.Equal(a.Models, b.Models) && capacityEqual(a.Capacity, b.Capacity)
+}
+
+// capacityEqual compares two nodes' capacity claims by their config facts, keeping
+// "neither said anything" (both nil) equal and any change of mind — a claim
+// appearing, disappearing, or moving — a change. A nil pointer is not compared with
+// EqualConfig, because a zero EngineCapacity and a withheld record are different
+// statements that must not be read as equal.
+func capacityEqual(a, b *noderec.EngineCapacity) bool {
+	if (a == nil) != (b == nil) {
+		return false
+	}
+	return a == nil || a.EqualConfig(*b)
 }
 
 func (d *Discovery) AddManual(node Node) (added bool) {

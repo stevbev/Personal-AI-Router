@@ -19,6 +19,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"nvpair-shared/noderec"
 )
 
 // rwNop is a no-op io.ReadWriter so a Codec can be constructed in tests
@@ -759,6 +761,82 @@ func TestHandleHTTP_RoutesOnlyToNodesAdvertisingRequestedModel(t *testing.T) {
 		require.Equal(t, 1, missHits, "non-inference hits miss (%v, %v, %v)", missHits, unknownHits, matchHits)
 		require.Equal(t, 0, unknownHits, "non-inference hits miss (%v, %v, %v)", missHits, unknownHits, matchHits)
 		require.Equal(t, 1, matchHits, "non-inference hits miss (%v, %v, %v)", missHits, unknownHits, matchHits)
+	})
+}
+
+// capacityBackedNode is a routing target whose model statement is the engine's
+// capacity record instead of, or in addition to, the name inventory.
+//
+// The entry is assembled by hand because a manual overlay entry is the only
+// non-pinned target resolveCandidates dials inside a unit test — a relay peer
+// without a cluster pin is dropped as unroutable, and a pinned one is dialed over
+// cluster mTLS, which no httptest server answers. How a relay snapshot becomes a
+// Node carrying capacity is pinned in
+// TestSubscribedToNode_ProjectsTheEngineCapacityRecord; this pair covers what the
+// gate does with it once it is there.
+func capacityBackedNode(t *testing.T, id, serverURL string, rows []noderec.ModelEntry, nameInventory []string) Node {
+	t.Helper()
+	node := nodeFor(t, id, serverURL)
+	node.Models = nameInventory
+	node.Capacity = &noderec.EngineCapacity{Models: rows}
+	return node
+}
+
+// Review focus #5, the half that must never break: an owner named only in the
+// engine's own capacity rows is dispatched to. Read this cell as a local 502 and
+// every request for a model the name inventory missed becomes a rejection with
+// zero upstream dials.
+func TestHandleHTTP_DispatchesToTheSoleOwnerNamedOnlyInCapacityRows(t *testing.T) {
+	forEachEngine(t, func(t *testing.T, tc engineCase) {
+		hits := 0
+		engine := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits++
+			body, err := io.ReadAll(r.Body)
+			assert.NoError(t, err, "read forwarded body")
+			assert.Equal(t, tc.inferenceBody(), string(body), "forwarded body")
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer engine.Close()
+
+		disc := NewDiscovery()
+		disc.AddManual(capacityBackedNode(t, "engine-says-so", engine.URL,
+			[]noderec.ModelEntry{{Name: tc.advertisedModel, Loaded: true}}, nil))
+		p := testProxy(tc.profile, disc, tc.profile.FacadePort)
+
+		rec := httptest.NewRecorder()
+		p.soleFacade().handleHTTP(rec, tc.inferenceRequest())
+
+		require.Equal(t, http.StatusOK, rec.Code, "status")
+		require.Equal(t, 1, hits, "the node the engine named must be dialed")
+	})
+}
+
+// Review focus #5, the other cell: the one arrival that is allowed to reject does
+// so locally and dials nobody. The name inventory still advertises the model here,
+// so this is precisely the case where the engine's own statement outranks it, and
+// the point of doing so is that the doomed round trip never happens.
+func TestHandleHTTP_RejectsLocallyWhenTheEngineRowsRuleOutTheRequestedModel(t *testing.T) {
+	forEachEngine(t, func(t *testing.T, tc engineCase) {
+		hits := 0
+		engine := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			hits++
+			assert.Fail(t, "a node whose engine rows omit the model must not be dialed")
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer engine.Close()
+
+		disc := NewDiscovery()
+		disc.AddManual(capacityBackedNode(t, "engine-says-no", engine.URL,
+			[]noderec.ModelEntry{{Name: "a-model-this-engine-serves", Loaded: true}},
+			[]string{tc.advertisedModel}))
+		p := testProxy(tc.profile, disc, tc.profile.FacadePort)
+
+		rec := httptest.NewRecorder()
+		p.soleFacade().handleHTTP(rec, tc.inferenceRequest())
+
+		require.Equal(t, http.StatusBadGateway, rec.Code, "status")
+		require.Contains(t, rec.Body.String(), "no available node advertises the requested model", "rejection body")
+		require.Equal(t, 0, hits, "a locally ruled-out model must cost no upstream dial")
 	})
 }
 

@@ -4,8 +4,10 @@
 package main
 
 import (
+	"encoding/json"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"nvpair-shared/noderec"
@@ -166,6 +168,177 @@ func TestSubscribedToNode_ProjectsDiscoveryFields(t *testing.T) {
 		require.True(t, ok, "dual-engine node advertising this engine should project")
 		require.Equal(t, []string{ownModel}, got.Models, "dual-engine projection Models")
 	})
+}
+
+// A snapshot's per-engine capacity record is the owner gate's input, so the
+// projection must carry this facade's engine verbatim: nil rows, an empty row
+// list, and no record at all are three different statements and a projection that
+// tidied one into another would turn "the engine says it serves nothing" into
+// "nobody has an opinion" (or the reverse) one hop before routing reads it.
+func TestSubscribedToNode_ProjectsTheEngineCapacityRecord(t *testing.T) {
+	forEachEngine(t, func(t *testing.T, tc engineCase) {
+		other := otherEngine(t, tc)
+		base := noderec.DirectoryNode{
+			IdentityVerification: noderec.IdentityPinned,
+			Trusted:              true,
+			HostUUID:             "7f2a1f66-9f0e-4b1e-9e1d-6b9a1f2a3d4e",
+			Name:                 "host-a",
+			IP:                   "192.0.2.40",
+			Services: map[noderec.ServiceKey]noderec.ServiceStatus{
+				tc.profile.DiscoveryService: {Port: tc.profile.FacadePort},
+			},
+		}
+		row := noderec.ModelEntry{Name: "qwen3:latest", Loaded: true, SlotsShare: capacityInt(2)}
+
+		t.Run("the record for this engine rides the projection unchanged", func(t *testing.T) {
+			record := noderec.EngineCapacity{
+				Engine:         tc.profile.Name,
+				SlotsTotal:     capacityInt(4),
+				SlotsInUse:     capacityInt(1),
+				ObservedAtUnix: 1700000000,
+				Models:         []noderec.ModelEntry{row},
+			}
+			rec := base
+			rec.CapacityByEngine = map[string]noderec.EngineCapacity{tc.profile.Name: record}
+
+			got, ok := subscribedToNode(tc.profile, rec)
+
+			require.True(t, ok, "a node advertising this engine + IP should project")
+			require.NotNil(t, got.Capacity, "this engine's capacity record must reach the routing view")
+			assert.Equal(t, record, *got.Capacity, "the projected record must be what the peer stated, counters included")
+		})
+
+		t.Run("a nil row list stays nil and an empty one stays empty", func(t *testing.T) {
+			notRead := base
+			notRead.CapacityByEngine = map[string]noderec.EngineCapacity{
+				tc.profile.Name: {Engine: tc.profile.Name, Models: nil},
+			}
+			servesNothing := base
+			servesNothing.CapacityByEngine = map[string]noderec.EngineCapacity{
+				tc.profile.Name: {Engine: tc.profile.Name, Models: []noderec.ModelEntry{}},
+			}
+
+			notReadNode, ok := subscribedToNode(tc.profile, notRead)
+			require.True(t, ok, "a record with no rows should still project")
+			require.NotNil(t, notReadNode.Capacity, "a record present with no rows is still a record")
+			assert.Nil(t, notReadNode.Capacity.Models, `Models: nil is "inventory not read" and must not arrive as []`)
+
+			emptyNode, ok := subscribedToNode(tc.profile, servesNothing)
+			require.True(t, ok, "a record read as empty should still project")
+			require.NotNil(t, emptyNode.Capacity, "a record read as empty is still a record")
+			assert.NotNil(t, emptyNode.Capacity.Models, `Models: [] is "inventory read, serves nothing" and must not arrive as nil`)
+			assert.Empty(t, emptyNode.Capacity.Models, "an inventory read as empty stays empty")
+		})
+
+		t.Run("another engine's record is not this facade's opinion", func(t *testing.T) {
+			rec := base
+			rec.CapacityByEngine = map[string]noderec.EngineCapacity{
+				other.Name: {Engine: other.Name, Models: []noderec.ModelEntry{row}},
+			}
+
+			got, ok := subscribedToNode(tc.profile, rec)
+
+			require.True(t, ok, "a node advertising this engine + IP should project")
+			assert.Nil(t, got.Capacity, "a sibling engine's rows may not gate this engine's routing")
+		})
+
+		t.Run("a node that reported no capacity map projects no record", func(t *testing.T) {
+			// Two different origins land here identically, and that is the behavior
+			// being pinned: a peer that predates capacity sends no map, and the
+			// broker withholds the map deliberately from a relay entry whose host
+			// UUID is contested (ruling R40), because that address did not measure
+			// it. The proxy cannot and must not tell them apart: both say "no
+			// capacity claim here", so the gate keeps the ownership answer it
+			// already had instead of inventing a new one.
+			before, ok := subscribedToNode(tc.profile, base)
+			require.True(t, ok, "a node advertising this engine + IP should project")
+			after, ok := subscribedToNode(tc.profile, noderec.DirectoryNode{
+				IdentityVerification: base.IdentityVerification,
+				Trusted:              base.Trusted,
+				HostUUID:             base.HostUUID,
+				Name:                 base.Name,
+				IP:                   base.IP,
+				CapacityByEngine:     nil,
+				Services:             base.Services,
+			})
+			require.True(t, ok, "a node advertising this engine + IP should project")
+
+			assert.Nil(t, before.Capacity, "no capacity map means no capacity claim")
+			assert.Nil(t, after.Capacity, "an explicitly withheld capacity map means the same no-claim")
+		})
+
+		t.Run("an empty capacity map projects no record", func(t *testing.T) {
+			rec := base
+			rec.CapacityByEngine = map[string]noderec.EngineCapacity{}
+
+			got, ok := subscribedToNode(tc.profile, rec)
+
+			require.True(t, ok, "a node advertising this engine + IP should project")
+			assert.Nil(t, got.Capacity, "a sweep that found no queryable engine says nothing about this engine")
+		})
+	})
+}
+
+// Ruling R38: the overlay stores every snapshot it is given and uses the
+// config-only comparison to decide what to announce, never what to keep. Capacity
+// samples advance their receipt stamp every ~2 s, so a store gated on
+// Capacity.EqualConfig would freeze the proxy's counters at the last config change
+// and leave the saturation reads downstream staring at a statue.
+func TestReplaceSubscribed_StoresEveryCapacitySampleAndAnnouncesOnlyConfigChanges(t *testing.T) {
+	const hostUUID = "4db0d2c6-3a1b-4f4a-9c2b-8e7f6a5d4c3b"
+	profile, ok := profileFor("ollama")
+	require.True(t, ok, "ollama profile missing")
+	rec := &recRW{}
+	f := newTestProxy(profile, NewCodec(rec), NewDiscovery(), profile.FacadePort).soleFacade()
+
+	snapshot := func(slotsInUse, queueLength int, observedAt int64, rows []noderec.ModelEntry) json.RawMessage {
+		out, err := json.Marshal(noderec.GetNodesResult{Nodes: []noderec.DirectoryNode{{
+			DiscoveryRecordID:    "record-a",
+			IdentityVerification: noderec.IdentityLocal,
+			HostUUID:             hostUUID,
+			Name:                 "host-a",
+			IP:                   "192.0.2.41",
+			Services:             map[noderec.ServiceKey]noderec.ServiceStatus{profile.DiscoveryService: {Port: profile.FacadePort}},
+			CapacityByEngine: map[string]noderec.EngineCapacity{
+				profile.Name: {
+					Engine:         profile.Name,
+					SlotsTotal:     capacityInt(4),
+					SlotsInUse:     capacityInt(slotsInUse),
+					QueueLength:    capacityInt(queueLength),
+					ObservedAtUnix: observedAt,
+					Models:         rows,
+				},
+			},
+		}}})
+		require.NoError(t, err, "marshal snapshot")
+		return out
+	}
+
+	storedCapacity := func() noderec.EngineCapacity {
+		nodes := f.discovery.Nodes()
+		require.Len(t, nodes, 1, "the snapshot should leave exactly one routing target")
+		require.NotNil(t, nodes[0].Capacity, "the overlay must store the record it was given")
+		return *nodes[0].Capacity
+	}
+
+	rows := []noderec.ModelEntry{{Name: "qwen3:latest", Loaded: true}}
+
+	f.replaceSubscribed(snapshot(1, 0, 1700000000, rows))
+	require.Contains(t, rec.String(), "node/discovered", "a first snapshot announces a new node")
+	require.Equal(t, 1, *storedCapacity().SlotsInUse, "first snapshot stores its counters")
+
+	// A counter-only sample: same config, busier engine, newer receipt.
+	f.replaceSubscribed(snapshot(3, 7, 1700000002, rows))
+	assert.Equal(t, 3, *storedCapacity().SlotsInUse, "a counter-only snapshot must still be stored")
+	assert.Equal(t, 7, *storedCapacity().QueueLength, "a counter-only snapshot must still be stored")
+	assert.Equal(t, int64(1700000002), storedCapacity().ObservedAtUnix, "the receipt stamp must keep advancing")
+	assert.NotContains(t, rec.String(), "node/updated", "counters alone are not a node change to announce")
+
+	// A config fact moves: the same comparator now has to say so.
+	moved := []noderec.ModelEntry{{Name: "qwen3:latest", Loaded: true, SlotsShare: capacityInt(2)}}
+	f.replaceSubscribed(snapshot(3, 7, 1700000004, moved))
+	assert.Contains(t, rec.String(), "node/updated", "a changed ceiling is a node change to announce")
+	require.Equal(t, 2, *storedCapacity().Models[0].SlotsShare, "the changed config must be stored too")
 }
 
 // The stable host UUID keeps routing and scheduling independent of PC renames

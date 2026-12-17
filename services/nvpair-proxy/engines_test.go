@@ -11,6 +11,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"nvpair-shared/engines"
+	"nvpair-shared/noderec"
 )
 
 func TestProxyProfiles_MatchCanonicalEngineList(t *testing.T) {
@@ -173,6 +174,218 @@ func TestNodeAdvertisesModel_UsesEngineSpecificModelNames(t *testing.T) {
 	assert.True(t, nodeAdvertisesModel(ollama, tagged, "llama3"), "ollama must treat an untagged request as the :latest tag")
 	assert.False(t, nodeAdvertisesModel(lmstudio, tagged, "llama3"), "lmstudio matches identifiers exactly, so llama3 is not llama3:latest")
 	assert.False(t, nodeAdvertisesModel(ollama, Node{Models: []string{"llama3:latest"}}, ""), "an empty request model advertises nothing")
+}
+
+// capacityInt is a reported capacity counter. A nil *int is the engine saying
+// nothing about that fact, which is never the same as a reported zero.
+func capacityInt(v int) *int { return &v }
+
+// capacityRecord builds the record the owner gate reads. rows is passed through
+// untouched so a caller can keep a nil list ("inventory not read") apart from an
+// empty one ("inventory read, this engine serves nothing"): that distinction is
+// the whole of ruling R35, and a helper that collapsed them would make every
+// test written against it lie.
+func capacityRecord(rows []noderec.ModelEntry) *noderec.EngineCapacity {
+	return &noderec.EngineCapacity{Models: rows}
+}
+
+// Ruling R35, row 4. A per-model inventory the engine stated and did not leave
+// empty is the engine's own answer about what it serves, so it makes this node an
+// owner on its own — with no help from the legacy name inventory, which is a
+// different read on a different cadence. Row names are normalized exactly as name
+// rows always were, so nothing about model identity changes here.
+func TestNodeAdvertisesModel_AcceptsAOwnerNamedOnlyInCapacityRecords(t *testing.T) {
+	forEachEngine(t, func(t *testing.T, tc engineCase) {
+		t.Run("the engine's own row is enough to own the model", func(t *testing.T) {
+			node := Node{Capacity: capacityRecord([]noderec.ModelEntry{
+				{Name: tc.advertisedModel, Loaded: true},
+			})}
+
+			assert.True(t, nodeAdvertisesModel(tc.profile, node, tc.requestedModel),
+				"a capacity row naming the model must make this node an owner")
+		})
+
+		t.Run("a row the engine did not mark loaded still owns the model", func(t *testing.T) {
+			node := Node{Capacity: capacityRecord([]noderec.ModelEntry{
+				{Name: tc.advertisedModel, Loaded: false},
+			})}
+
+			assert.True(t, nodeAdvertisesModel(tc.profile, node, tc.requestedModel),
+				"residency is not eligibility: a sleeping row is still a model this engine serves")
+		})
+	})
+}
+
+// Ruling R35's one dangerous cell, stated so its name cannot be misread: the
+// rejection requires a record whose Models list is NON-EMPTY and does not name the
+// model. A record with nil rows, or no record at all, must never reject — only
+// llama.cpp writes rows at all, so rejecting on silence would 502 every Ollama and
+// LM Studio model in the field. This is the pair of the "no owner ⇒ 502" half of
+// review-focus item 5.
+func TestNodeAdvertisesModel_RejectsAModelWhenTheCapacityRowsNameOnlyOtherModels(t *testing.T) {
+	forEachEngine(t, func(t *testing.T, tc engineCase) {
+		t.Run("rows naming other models outrank a name inventory that still lists it", func(t *testing.T) {
+			node := Node{
+				Models:   []string{tc.advertisedModel},
+				Capacity: capacityRecord([]noderec.ModelEntry{{Name: "a-model-this-engine-serves", Loaded: true}}),
+			}
+
+			assert.False(t, nodeAdvertisesModel(tc.profile, node, tc.requestedModel),
+				"an engine that names what it serves and does not name this model serves none of it here")
+		})
+
+		t.Run("rows naming other models reject a model the name inventory never carried", func(t *testing.T) {
+			node := Node{Capacity: capacityRecord([]noderec.ModelEntry{{Name: "a-model-this-engine-serves", Loaded: true}})}
+
+			assert.False(t, nodeAdvertisesModel(tc.profile, node, tc.requestedModel),
+				"a model absent from a stated inventory is not owned here")
+		})
+	})
+}
+
+// Ruling R35, row 3: an empty-but-present inventory is the engine stating that it
+// serves nothing, which is a claim, not silence. It holds even against a name
+// inventory that still advertises the model, because the two disagree about a
+// model this engine has stopped serving — dialing it is the wasted round trip this
+// gate exists to remove.
+func TestNodeAdvertisesModel_RejectsEveryModelWhenTheInventoryWasReadAsEmpty(t *testing.T) {
+	forEachEngine(t, func(t *testing.T, tc engineCase) {
+		node := Node{
+			Models:   []string{tc.advertisedModel},
+			Capacity: capacityRecord([]noderec.ModelEntry{}),
+		}
+
+		assert.False(t, nodeAdvertisesModel(tc.profile, node, tc.requestedModel),
+			`an inventory read as empty (Models: []) rules out every model`)
+	})
+}
+
+// Ruling R35, rows 1 and 2 — the dominant case on real clusters, not a migration
+// nicety. Only llama.cpp writes per-model rows, so an Ollama or LM Studio node
+// carries capacity counters with no inventory forever, and a llama.cpp node whose
+// GET /models blipped carries the same shape for one sweep. Neither may cost the
+// node its ownership: both defer to the name inventory exactly as before capacity
+// existed.
+func TestNodeAdvertisesModel_DefersToTheNameInventoryWhenCapacityStatesNoInventory(t *testing.T) {
+	forEachEngine(t, func(t *testing.T, tc engineCase) {
+		t.Run("no capacity record at all defers to the name inventory", func(t *testing.T) {
+			node := Node{Models: []string{tc.advertisedModel}}
+
+			assert.True(t, nodeAdvertisesModel(tc.profile, node, tc.requestedModel),
+				"a peer that reported no capacity for this engine keeps the answer it always gave")
+		})
+
+		t.Run("a record with no rows defers to the name inventory", func(t *testing.T) {
+			node := Node{
+				Models:   []string{tc.advertisedModel},
+				Capacity: capacityRecord(nil),
+			}
+
+			assert.True(t, nodeAdvertisesModel(tc.profile, node, tc.requestedModel),
+				`Models: nil means the inventory was not read, which is not an exclusion`)
+		})
+
+		t.Run("a record of counters only defers to the name inventory", func(t *testing.T) {
+			// The shape a vLLM or an unqueryable-inventory engine actually reports:
+			// a slot ceiling and no statement about which models it serves.
+			rec := capacityRecord(nil)
+			rec.SlotsTotal = capacityInt(4)
+			node := Node{Models: []string{tc.advertisedModel}, Capacity: rec}
+
+			assert.True(t, nodeAdvertisesModel(tc.profile, node, tc.requestedModel),
+				"a saturation reading carries no opinion about ownership")
+		})
+	})
+}
+
+// An engine that reports neither a process pool nor a per-model share states no
+// ceiling, and the caller must read that as "unbounded", never as zero: a
+// fabricated zero is the bug that once made one node look like the freest in the
+// cluster and take 94% of traffic.
+func TestNodeSlotCeiling_ReturnsNotKnownWhenTheEngineReportsNoCeiling(t *testing.T) {
+	profile, ok := profileFor("ollama")
+	require.True(t, ok, "ollama profile missing")
+
+	t.Run("a node with no capacity record reports no ceiling", func(t *testing.T) {
+		ceiling, known := nodeSlotCeiling(profile, Node{Models: []string{"qwen3:latest"}}, "qwen3")
+		assert.False(t, known, "no record, no ceiling (%v)", ceiling)
+	})
+
+	t.Run("a record with neither scope reports no ceiling", func(t *testing.T) {
+		rec := capacityRecord([]noderec.ModelEntry{{Name: "qwen3:latest", Loaded: true}})
+		ceiling, known := nodeSlotCeiling(profile, Node{Capacity: rec}, "qwen3")
+		assert.False(t, known, "no reported scope, no ceiling (%v)", ceiling)
+	})
+
+	t.Run("a model with no row and no process pool reports no ceiling", func(t *testing.T) {
+		rec := capacityRecord([]noderec.ModelEntry{{Name: "other:latest", Loaded: true}})
+		ceiling, known := nodeSlotCeiling(profile, Node{Capacity: rec}, "qwen3")
+		assert.False(t, known, "an unlisted model inherits no ceiling from a record that does not name it (%v)", ceiling)
+	})
+
+	t.Run("an empty request model reports no ceiling", func(t *testing.T) {
+		rec := capacityRecord(nil)
+		rec.SlotsTotal = capacityInt(4)
+		ceiling, known := nodeSlotCeiling(profile, Node{Capacity: rec}, "")
+		assert.False(t, known, "a request naming no model has no per-model ceiling (%v)", ceiling)
+	})
+}
+
+// Spec §6.2: ceilings live at two scopes at once, and the smaller one binds.
+// llama.cpp and vLLM size one pool for the whole process (-np, --max-num-seqs) and
+// hand every model that whole pool as its share; Ollama and LM Studio size each
+// model on its own. A per-model share that exceeds the pool is capped by the pool,
+// or one llama.cpp process with -np 4 serving two models would admit eight
+// requests to four slots and let the engine defer them silently.
+func TestNodeSlotCeiling_ReturnsThePerModelShareCappedByTheProcessPool(t *testing.T) {
+	profile, ok := profileFor("llamacpp")
+	require.True(t, ok, "llamacpp profile missing")
+
+	t.Run("the process pool caps a larger per-model share", func(t *testing.T) {
+		rec := capacityRecord([]noderec.ModelEntry{{Name: "org/model:Q4_K_M", Loaded: true, SlotsShare: capacityInt(8)}})
+		rec.SlotsTotal = capacityInt(4)
+
+		ceiling, known := nodeSlotCeiling(profile, Node{Capacity: rec}, "org/model:Q4_K_M")
+		require.True(t, known, "both scopes are reported")
+		assert.Equal(t, 4, ceiling, "one pool shared by several models bounds each model's share")
+	})
+
+	t.Run("the per-model share caps a larger process pool", func(t *testing.T) {
+		profile, ok := profileFor("ollama")
+		require.True(t, ok, "ollama profile missing")
+		rec := capacityRecord([]noderec.ModelEntry{{Name: "qwen3:latest", Loaded: true, SlotsShare: capacityInt(2)}})
+		rec.SlotsTotal = capacityInt(8)
+
+		ceiling, known := nodeSlotCeiling(profile, Node{Capacity: rec}, "qwen3")
+		require.True(t, known, "both scopes are reported")
+		assert.Equal(t, 2, ceiling, "OLLAMA_NUM_PARALLEL bounds this model however large the node is")
+	})
+
+	t.Run("one reported scope stands alone", func(t *testing.T) {
+		poolOnly := capacityRecord([]noderec.ModelEntry{{Name: "org/model:Q4_K_M", Loaded: true}})
+		poolOnly.SlotsTotal = capacityInt(4)
+		pool, known := nodeSlotCeiling(profile, Node{Capacity: poolOnly}, "org/model:Q4_K_M")
+		require.True(t, known, "the process pool is a ceiling for a model with no share of its own")
+		assert.Equal(t, 4, pool, "pool-only ceiling")
+
+		shareOnly := capacityRecord([]noderec.ModelEntry{{Name: "qwen3:latest", Loaded: true, SlotsShare: capacityInt(3)}})
+		share, known := nodeSlotCeiling(profile, Node{Capacity: shareOnly}, "qwen3:latest")
+		require.True(t, known, "a per-model share is a ceiling with no pool reported")
+		assert.Equal(t, 3, share, "share-only ceiling")
+	})
+
+	t.Run("a reported zero stays a reported zero", func(t *testing.T) {
+		// The other side of "unknown is never zero": this helper may not turn a
+		// stated number into an opinion-free result either. A producer that reports
+		// zero slots has said the engine admits nothing, and hiding that as unknown
+		// would be this layer inventing a fact to soften someone else's.
+		rec := capacityRecord([]noderec.ModelEntry{{Name: "org/model:Q4_K_M", Loaded: true}})
+		rec.SlotsTotal = capacityInt(0)
+
+		ceiling, known := nodeSlotCeiling(profile, Node{Capacity: rec}, "org/model:Q4_K_M")
+		require.True(t, known, "a stated zero is a stated ceiling")
+		assert.Equal(t, 0, ceiling, "a stated zero is relayed, not laundered into unknown")
+	})
 }
 
 // A path may legitimately be declared twice under different methods. roleFor
