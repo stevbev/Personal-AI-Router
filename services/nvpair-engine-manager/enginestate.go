@@ -30,8 +30,18 @@ import (
 // SlotsShare is an allocation — the slot pool this model may use — never a
 // count of its busy slots; filling it from live usage would republish the
 // directory on every sweep.
+//
+// Downloaded is a read fact, not a derivation, and only the llama.cpp router
+// reader states it: it comes from the status.value of the /models row that
+// produced the entry (R41), so a model the engine lists but has no child for
+// still carries its own row, with Loaded false, Downloaded as read, and every
+// slot fact nil because nothing was asked. Readers that never see a download
+// state (vLLM, an adopted engine, an engine with no capacity surface) leave it
+// nil, which means "this reader does not report download state" — never
+// "the model is off disk".
 type modelCapacity struct {
 	Loaded         bool
+	Downloaded     *bool
 	SlotsShare     *int
 	ContextPerSlot *int
 	InFlightEngine *int
@@ -208,16 +218,16 @@ func (s engineCapacitySample) toWire(engine string) noderec.EngineCapacity {
 	if s.Models != nil {
 		record.Models = make([]noderec.ModelEntry, 0, len(s.Models))
 		for name, model := range s.Models {
-			// Downloaded is left nil on purpose. Every row this reader emits
-			// names a resident model — its engine's /models surface lists only
-			// loaded and sleeping models — so false would assert the opposite
-			// of what is true and true would be this serializer inventing a
-			// fact instead of relaying one. Nil means what it says: this reader
-			// does not report download state, and DirectoryNode.DownloadedByEngine
-			// is the disk inventory.
+			// Downloaded travels exactly as the reader read it. The llama.cpp
+			// router reader states it for every model the engine lists, cold
+			// included (R41): it is the fact that separates "on disk, loads on
+			// demand" from "not on disk yet" on a row whose engine has no child
+			// process. It stays nil for a reader that never sees a download
+			// surface, and nil means no statement, never off disk.
 			record.Models = append(record.Models, noderec.ModelEntry{
 				Name:           name,
 				Loaded:         model.Loaded,
+				Downloaded:     model.Downloaded,
 				SlotsShare:     model.SlotsShare,
 				ContextPerSlot: model.ContextPerSlot,
 				InFlightEngine: model.InFlightEngine,
@@ -289,3 +299,7 @@ func (e *Executor) launchArgsIfOurs(engine string) ([]string, bool) {
 }
 
 func intPtr(v int) *int { return &v }
+
+// boolPtr states a reported boolean fact. A nil *bool is never a reported false,
+// which is what lets a reader that did not look say nothing.
+func boolPtr(v bool) *bool { return &v }

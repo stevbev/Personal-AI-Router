@@ -2472,12 +2472,18 @@ func (p *Proxy) moveReservation(r reservation, nodeID string) reservation {
 //   - a record present with rows → the engine's own answer, authoritative: owner if
 //     and only if the model is listed.
 //
-// The two are never unioned. They disagree about a model this engine stopped
-// serving, and the name list is the slower of the two reads, so a union would put
-// requests against an engine that has already let the model go — the round trip this
-// gate exists to remove. Nor may the name list rescue a model a stated inventory
-// omits: that is the one cell allowed to answer locally, and it is why the
-// producer keeps nil and [] distinct all the way here.
+// The two are never unioned. For llama.cpp they cannot even disagree about what
+// the engine can serve: since ruling R41 the rows are the engine's complete
+// self-statement, cold models included, because both inventories read that one
+// GET /models and the name list is that list minus nothing. What remains for the
+// name list to disagree about is a model the engine no longer lists at all — off
+// disk, or uninstalled — and that is the case a local answer is correct for, since
+// no dial reaches it. It is NOT a model the engine lists while it is idle: a model
+// on disk is served by the engine's own admission, by loading it on request, so its
+// row is present, its `loaded` is false, and this gate owns it. Nor may the name
+// list rescue a model a stated inventory omits: that is the one cell allowed to
+// answer locally, and it is why the producer keeps nil and [] distinct all the way
+// here.
 //
 // The gate deliberately ignores how old the record is. Ownership is a config fact —
 // the same class EngineCapacity.EqualConfig treats as config — and it does not decay
@@ -2492,9 +2498,12 @@ func (p *Proxy) moveReservation(r reservation, nodeID string) reservation {
 // stale counter is a wrong number; ownership has no comparable half-life, so this
 // gate reads the record it has and none other.
 //
-// Residency is likewise not eligibility: a row the engine marked unloaded (a sleeping
-// llama.cpp child) is still a model this engine serves, and Loaded stays a ranking
-// input.
+// Residency is not eligibility either, for the same reason and in both directions of
+// it: a sleeping llama.cpp child and a file the engine lists as downloaded but has
+// never started are both models this engine serves, and `loaded` tells the scheduler
+// how expensive the request will be, not whether to send it. So `Loaded` stays out of
+// this predicate entirely — and since R41 put cold rows in the record, that is now a
+// decision the gate has to actually make rather than one the producer made for it.
 //
 // Kept a free function taking the profile so the match is testable without a
 // Proxy.

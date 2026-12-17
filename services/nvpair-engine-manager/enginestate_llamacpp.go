@@ -12,6 +12,10 @@
 //     (server-models.cpp:2037-2110). status.value spellings: "loading",
 //     "loaded", "sleeping", "downloaded", "downloading", "unloaded"
 //     (server-models.h:52-62). Only loaded and sleeping children answer.
+//     Every listed model still gets a capacity row (R41): the six known
+//     statuses are read as residency plus on-disk, and only loaded and
+//     sleeping ones are queried further — a cold row is filled from this
+//     document alone, because any child-scoped query can start the child.
 //   - GET /slots?model=<name> (proxied to the child, server.cpp:237): a BARE
 //     ARRAY of rows (server-task.cpp:1513-1515), each at minimum
 //     {"id","n_ctx","speculative","is_processing"} (server-context.cpp:
@@ -118,23 +122,50 @@ func (e *Executor) readLlamaCppCapacity(ctx context.Context, engine string, port
 	inUse, deferred := 0, 0.0
 	for _, row := range models.Data {
 		sleeping := row.Status.Value == "sleeping"
-		if row.Status.Value != "loaded" && !sleeping {
+		resident := row.Status.Value == "loaded" || sleeping
+		if !resident {
 			if !slices.Contains(llamaModelStatuses, row.Status.Value) {
 				// The engine's vocabulary moved under us. Name the spelling
 				// once so a bump reads as "engine reports nothing I
 				// understand", and mark the sweep: a model we cannot
 				// classify must never be silently reclassified as not
 				// running, or a saturated engine would publish itself idle.
+				// An unclassifiable model also gets no row at all: unlike the
+				// six recorded statuses below, nothing about it is read, so
+				// there is nothing to state (R41 lists what the engine
+				// states, not what we guess).
 				slog.Debug("llama.cpp model status unrecognized",
 					"engine", engine, "model", row.ID, "status_value", row.Status.Value)
 				unrecognized = true
+				continue
 			}
-			continue // nothing about an unloaded model's slots is reportable
+			// R41: the engine lists this model and has no child for it. It still
+			// gets a row, because downstream a row IS the ownership claim, and a
+			// model that is on disk is served by this engine — llama.cpp loads a
+			// requested model on demand, which is the whole point of its managed
+			// cache mode and of --sleep-idle-seconds evicting a child. The row
+			// carries exactly the two facts this one document states: not
+			// resident, and whether the file is on disk. "downloading" is the one
+			// listed status that is honestly not yet on disk.
+			//
+			// Nothing else may be asked of it. /slots, /props and /metrics are all
+			// child-scoped proxies, and a query through the router can START the
+			// child; this sweep runs on a timer, so waking a model to fill in its
+			// row would leave every downloaded model permanently resident. The nil
+			// counters are therefore not a gap to close — they are the model not
+			// having been woken, which is the better answer.
+			sample.Models[row.ID] = modelCapacity{
+				Downloaded: boolPtr(row.Status.Value != "downloading"),
+			}
+			continue
 		}
 		running++
 		query := "?" + url.Values{"model": []string{row.ID}}.Encode()
 		var entry modelCapacity
 		entry.Loaded = true
+		// A resident model is trivially on disk; stated rather than left nil so
+		// every row of this reader answers the same question.
+		entry.Downloaded = boolPtr(true)
 
 		if sleeping {
 			// Cached props: the allocation without waking the model. Sleep

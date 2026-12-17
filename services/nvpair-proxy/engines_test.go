@@ -180,6 +180,10 @@ func TestNodeAdvertisesModel_UsesEngineSpecificModelNames(t *testing.T) {
 // nothing about that fact, which is never the same as a reported zero.
 func capacityInt(v int) *int { return &v }
 
+// capacityBool is a reported boolean fact, for the one such field a row carries:
+// nil means the producer does not report download state at all.
+func capacityBool(v bool) *bool { return &v }
+
 // capacityRecord builds the record the owner gate reads. rows is passed through
 // untouched so a caller can keep a nil list ("inventory not read") apart from an
 // empty one ("inventory read, this engine serves nothing"): that distinction is
@@ -212,6 +216,22 @@ func TestNodeAdvertisesModel_AcceptsAOwnerNamedOnlyInCapacityRecords(t *testing.
 
 			assert.True(t, nodeAdvertisesModel(tc.profile, node, tc.requestedModel),
 				"residency is not eligibility: a sleeping row is still a model this engine serves")
+		})
+
+		t.Run("a cold row the producer lists per R41 owns the model", func(t *testing.T) {
+			// The row shape R41 makes the llama.cpp producer publish for a model
+			// that is on disk and has no child process: not resident, on disk, no
+			// slot facts. Before that ruling the producer omitted the row, and this
+			// gate's fourth row turned the omission into a local 502 for a model the
+			// engine cold-loads on request.
+			node := Node{Capacity: capacityRecord([]noderec.ModelEntry{{
+				Name:       tc.advertisedModel,
+				Loaded:     false,
+				Downloaded: capacityBool(true),
+			}})}
+
+			assert.True(t, nodeAdvertisesModel(tc.profile, node, tc.requestedModel),
+				"a model the engine lists as on disk and not running is still an owner here")
 		})
 	})
 }

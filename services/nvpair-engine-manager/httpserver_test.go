@@ -299,9 +299,14 @@ func TestEngineCapacityHandler_ReportsTheCachedSampleWithoutSweepingTheEngine(t 
 	require.NotContains(t, body, `"observedAtUnix":0`, "a real sample never omits its observation time")
 
 	require.Len(t, record.Models, 1)
+	// Downloaded:true is R41 on the wire. This literal used to omit the key,
+	// which was correct only while no producer stated download state at all;
+	// a resident llama.cpp model is trivially on disk, and the reader now says
+	// so on every row it writes.
 	require.Equal(t, noderec.ModelEntry{
 		Name:           llamaQwen,
 		Loaded:         true,
+		Downloaded:     boolPtr(true),
 		SlotsShare:     intPtr(8),
 		ContextPerSlot: intPtr(4096),
 		InFlightEngine: intPtr(3),

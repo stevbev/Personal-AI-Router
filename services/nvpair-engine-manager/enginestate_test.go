@@ -65,7 +65,8 @@ import (
 const (
 	llamaQwen  = "qwen:7b"
 	llamaDeep  = "deepseek:r1"
-	llamaCache = "llama3.2:1b" // downloaded, never loaded
+	llamaCache = "llama3.2:1b" // on disk, never loaded
+	llamaPull  = "gemma:3b"    // still downloading: not yet on disk
 )
 
 // modelsDoc builds the router's GET /models answer (server-models.cpp:2037-2110).
@@ -282,7 +283,12 @@ func TestReadEngineCapacity_TakesTheSlotCeilingAndUsageFromSlots(t *testing.T) {
 	requireReported(t, "ContextPerSlot", sample.ContextPerSlot, 4096)
 	requireUnknown(t, "SlotsTotalArgs", sample.SlotsTotalArgs)
 
-	require.Len(t, sample.Models, 1)
+	// Two rows: the loaded model, and the downloaded one the router also lists.
+	// R41 keeps the cold model listed (its row and its nil facts are pinned by
+	// TestReadEngineCapacity_ListsEveryEngineListedModelWithoutQueryingItsChild);
+	// what this test owns is that only the child that was queried feeds the rows
+	// and the engine sums.
+	require.Len(t, sample.Models, 2)
 	m := sample.Models[llamaQwen]
 	require.True(t, m.Loaded)
 	requireReported(t, "Models[qwen:7b].SlotsShare", m.SlotsShare, 8)
@@ -445,6 +451,121 @@ func TestReadEngineCapacity_ReportsNothingWhenEveryModelStatusIsUnrecognized(t *
 	requireUnknown(t, "SlotsTotal", sample.SlotsTotal)
 	requireUnknown(t, "ContextPerSlot", sample.ContextPerSlot)
 	require.Empty(t, sample.Models, "no capacity entry may be invented for a model the reader cannot classify")
+}
+
+// R41: the router's GET /models is the engine's complete statement of what it
+// can serve, and — since the proxy's owner gate started reading these rows — a
+// row is routing's ownership claim. So the reader emits one row per listed model
+// and invents nothing for the cold ones. A downloaded-but-idle GGUF is the
+// routine state after --sleep-idle-seconds evicts a child, and the only state on
+// a node where a model has never loaded; the engine itself serves it by loading on
+// demand, while an omitted row reads as "this machine does not serve that" and
+// answers locally.
+//
+// The hard half of the same ruling: a non-resident row may not cost a single
+// child-scoped request. /slots, /props and /metrics are all proxied to a child,
+// and a query through the router can START that child; the scanner sweeps every
+// ~2 s, so a reader that woke models to fill their rows would pin every downloaded
+// model resident forever. Every fact on a cold row comes from the /models document
+// the sweep already read, so the whole sweep for a cold-only engine is one request.
+func TestReadEngineCapacity_ListsEveryEngineListedModelWithoutQueryingItsChild(t *testing.T) {
+	t.Run("each engine-listed cold status becomes a row with only the facts the engine stated", func(t *testing.T) {
+		cases := []struct {
+			name           string
+			status         string
+			wantLoaded     bool
+			wantDownloaded bool
+		}{
+			{name: "loading is not yet resident and the file is already on disk", status: "loading", wantLoaded: false, wantDownloaded: true},
+			{name: "downloaded is on disk and not resident", status: "downloaded", wantLoaded: false, wantDownloaded: true},
+			{name: "unloaded is on disk and not resident", status: "unloaded", wantLoaded: false, wantDownloaded: true},
+			{name: "downloading is honest about not being on disk yet", status: "downloading", wantLoaded: false, wantDownloaded: false},
+		}
+		for _, tc := range cases {
+			t.Run("status "+tc.status, func(t *testing.T) {
+				ex := llamaTestExecutor(t, "llamacpp")
+				hits := map[string]int{}
+				ex.client = capacityTransport(t, map[string]capacityRoute{
+					"/models": ok(modelsDocWithStatus(map[string]string{llamaCache: tc.status}, llamaCache)),
+				}, hits)
+				markRunning(t, ex, "llamacpp", nil)
+
+				sample, err := ex.readEngineCapacity(context.Background(), "llamacpp", 8123, false)
+				require.NoError(t, err)
+
+				entry, listed := sample.Models[llamaCache]
+				require.True(t, listed, "R41: a model the engine lists must carry a row (status %s)", tc.status)
+				require.Equal(t, tc.wantLoaded, entry.Loaded, "Loaded states residency only (status %s)", tc.status)
+				require.NotNil(t, entry.Downloaded, "the reader read a status, so download state is stated, never nil (status %s)", tc.status)
+				require.Equal(t, tc.wantDownloaded, *entry.Downloaded, "Downloaded for status %s", tc.status)
+				requireUnknown(t, "Models[llama3.2:1b].SlotsShare (no child was asked)", entry.SlotsShare)
+				requireUnknown(t, "Models[llama3.2:1b].ContextPerSlot (no child was asked)", entry.ContextPerSlot)
+				requireUnknown(t, "Models[llama3.2:1b].InFlightEngine (no child was asked)", entry.InFlightEngine)
+
+				// The whole sweep for a cold model is the /models read alone. Any
+				// child-scoped query here is the wake-on-read defect, not a
+				// missing number.
+				require.Equal(t, map[string]int{"/models": 1}, hits,
+					"R41's hard rule: a non-resident row may not cost any child-scoped read (status %s)", tc.status)
+
+				// And nothing about a cold model reaches the engine-wide sums: no
+				// child answered, so usage and queue stay unknown rather than zero.
+				requireUnknown(t, "SlotsTotal (no child reported a pool)", sample.SlotsTotal)
+				requireUnknown(t, "SlotsInUse (a cold model has no child to sum)", sample.SlotsInUse)
+				requireUnknown(t, "QueueLength (same rule)", sample.QueueLength)
+			})
+		}
+	})
+
+	t.Run("a mixed sweep takes engine facts only from the children it actually queried", func(t *testing.T) {
+		ex := llamaTestExecutor(t, "llamacpp")
+		hits := map[string]int{}
+		ex.client = capacityTransport(t, map[string]capacityRoute{
+			"/models": ok(modelsDocWithStatus(map[string]string{
+				llamaQwen:  "loaded",
+				llamaDeep:  "sleeping",
+				llamaCache: "downloaded",
+				llamaPull:  "downloading",
+			}, llamaQwen, llamaDeep, llamaCache, llamaPull)),
+			"/slots" + q(llamaQwen):   ok(slotsJSON(8, 2, 4096)),
+			"/metrics" + q(llamaQwen): ok(metricsText(99, 3)),
+			"/props" + q(llamaDeep):   ok(childPropsJSON(llamaDeep, 8, 2048, true)),
+			"/metrics" + q(llamaDeep): ok(metricsText(0, 0)),
+		}, hits)
+		markRunning(t, ex, "llamacpp", nil)
+
+		sample, err := ex.readEngineCapacity(context.Background(), "llamacpp", 8123, false)
+		require.NoError(t, err)
+
+		// Four listed models, four rows: the router's list is the inventory.
+		require.Len(t, sample.Models, 4, "every engine-listed model carries a row")
+		require.True(t, sample.Models[llamaQwen].Loaded)
+		require.True(t, sample.Models[llamaDeep].Loaded, "sleeping counts as resident, as it always has")
+		require.False(t, sample.Models[llamaCache].Loaded)
+		require.False(t, sample.Models[llamaPull].Loaded)
+		require.NotNil(t, sample.Models[llamaCache].Downloaded)
+		require.True(t, *sample.Models[llamaCache].Downloaded)
+		require.NotNil(t, sample.Models[llamaPull].Downloaded)
+		require.False(t, *sample.Models[llamaPull].Downloaded, "the engine says the file is incomplete")
+		for _, cold := range []string{llamaCache, llamaPull} {
+			requireUnknown(t, "Models["+cold+"].SlotsShare", sample.Models[cold].SlotsShare)
+			requireUnknown(t, "Models["+cold+"].ContextPerSlot", sample.Models[cold].ContextPerSlot)
+			requireUnknown(t, "Models["+cold+"].InFlightEngine", sample.Models[cold].InFlightEngine)
+			require.NotContains(t, hits, "/slots"+q(cold), "the reader asked a cold model for its slots: that query can wake it")
+			require.NotContains(t, hits, "/props"+q(cold), "the reader asked a cold model for its props: that query can wake it")
+			require.NotContains(t, hits, "/metrics"+q(cold), "the reader asked a cold model for its metrics: that query can wake it")
+		}
+
+		// Engine-wide usage is the busy rows of the children that were queried:
+		// qwen's two, sleeping deepseek's implied zero, and nothing at all from
+		// the two cold models — a downloading model in particular must never
+		// become occupancy.
+		require.Equal(t, 5, len(hits), "the sweep is /models plus each resident model's surfaces, got %v", hits)
+		requireReported(t, "SlotsTotal", sample.SlotsTotal, 8)
+		requireReported(t, "SlotsInUse", sample.SlotsInUse, 2)
+		requireReported(t, "QueueLength", sample.QueueLength, 3)
+		requireUnknown(t, "ContextPerSlot (4096 vs 2048 disagree)", sample.ContextPerSlot)
+	})
 }
 
 // TestReadEngineCapacity_ReportsNoEngineUsageForAnEmptyModelList: with zero
@@ -689,12 +810,33 @@ func TestReadEngineCapacity_ReadsTheFakeEngineServingItsRecordedRouterShape(t *t
 	requireReported(t, "Models[deepseek:r1].SlotsShare", sample.Models[llamaDeep].SlotsShare, 8)
 	requireReported(t, "Models[deepseek:r1].ContextPerSlot", sample.Models[llamaDeep].ContextPerSlot, 2048)
 	requireReported(t, "Models[deepseek:r1].InFlightEngine (sleeping is reported idle)", sample.Models[llamaDeep].InFlightEngine, 0)
-	require.NotContains(t, sample.Models, llamaCache, "a downloaded-but-never-loaded model has no reported capacity")
+	// **Inverted here on purpose, per R41.** This line used to read
+	// `require.NotContains(t, sample.Models, llamaCache)` with the message "a
+	// downloaded-but-never-loaded model has no reported capacity". That was
+	// faithful to Task 3's design, in which a row was a slot record and a cold
+	// model has no slots — and it is the behavior R41 rules wrong, because once
+	// the proxy's owner gate treats a non-empty row list as authoritative, an
+	// omitted row is a local 502 for a model this router serves by cold-loading
+	// it on request. The row must exist; what it may not do is invent slot facts.
+	cold, listed := sample.Models[llamaCache]
+	require.True(t, listed, "R41: the router lists this model, so its row must be published")
+	require.False(t, cold.Loaded, "a downloaded-but-never-loaded model is not resident")
+	require.NotNil(t, cold.Downloaded, "the reader read its status, so it states download state")
+	require.True(t, *cold.Downloaded, "the engine says the file is on disk")
+	requireUnknown(t, "Models[llama3.2:1b].SlotsShare (no child exists to ask)", cold.SlotsShare)
+	requireUnknown(t, "Models[llama3.2:1b].ContextPerSlot (no child exists to ask)", cold.ContextPerSlot)
+	requireUnknown(t, "Models[llama3.2:1b].InFlightEngine (no child exists to ask)", cold.InFlightEngine)
 
 	calls := fakeCapacityCalls(t, ex, "llamacpp")
 	require.Equal(t, 1, calls["qwen:7b /slots"], "the loaded model's slots are read")
 	require.NotContains(t, calls, "deepseek:r1 /slots", "the sleeping model is never asked for slots: that request would queue until it wakes")
 	require.Equal(t, 1, calls["deepseek:r1 /props"], "the sleeping model's cached props are read instead")
+	// The fake counts every per-model query it receives, refused ones included,
+	// so these two are the R41 hard rule measured against a real process: asking a
+	// cold model anything child-scoped would show up here even though the fake
+	// answers it with the router's refusal.
+	require.NotContains(t, calls, "llama3.2:1b /slots", "R41: asking a cold model for slots can start its child")
+	require.NotContains(t, calls, "llama3.2:1b /props", "R41: asking a cold model for props can start its child")
 }
 
 func TestReadEngineCapacity_TreatsAMissingMetricsEndpointAsNoOpinion(t *testing.T) {

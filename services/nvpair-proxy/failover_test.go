@@ -811,6 +811,37 @@ func TestHandleHTTP_DispatchesToTheSoleOwnerNamedOnlyInCapacityRows(t *testing.T
 	})
 }
 
+// Review focus #5's coldest case, and the one that round 1 of this task could only
+// flag as a concern: the engine lists the model as on disk and not running — the
+// routine state after --sleep-idle-seconds evicts a child — and the node must still
+// be dispatched to. R41 put that row in the record; this is the gate treating it as
+// the ownership claim it is. The name inventory is left empty on purpose so the row
+// alone has to carry it.
+func TestHandleHTTP_DispatchesToTheOwnerWhoseRowSaysTheModelIsCold(t *testing.T) {
+	forEachEngine(t, func(t *testing.T, tc engineCase) {
+		hits := 0
+		engine := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits++
+			body, err := io.ReadAll(r.Body)
+			assert.NoError(t, err, "read forwarded body")
+			assert.Equal(t, tc.inferenceBody(), string(body), "forwarded body")
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer engine.Close()
+
+		disc := NewDiscovery()
+		disc.AddManual(capacityBackedNode(t, "engine-cold-owner", engine.URL,
+			[]noderec.ModelEntry{{Name: tc.advertisedModel, Loaded: false, Downloaded: capacityBool(true)}}, nil))
+		p := testProxy(tc.profile, disc, tc.profile.FacadePort)
+
+		rec := httptest.NewRecorder()
+		p.soleFacade().handleHTTP(rec, tc.inferenceRequest())
+
+		require.Equal(t, http.StatusOK, rec.Code, "status")
+		require.Equal(t, 1, hits, "a cold model the engine still lists must reach the engine that owns it")
+	})
+}
+
 // Review focus #5, the other cell: the one arrival that is allowed to reject does
 // so locally and dials nobody. The name inventory still advertises the model here,
 // so this is precisely the case where the engine's own statement outranks it, and

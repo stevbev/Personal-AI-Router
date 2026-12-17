@@ -404,10 +404,20 @@ recorded, without reading an engine for the request:
 
 ```json
 {"engines":{"llamacpp":{"engine":"llamacpp","slotsTotal":8,"slotsInUse":3,
-  "queueLength":1,"models":[{"name":"qwen:7b","loaded":true,
-  "slotsShare":8,"contextPerSlot":4096,"inFlightEngine":3}],
+  "queueLength":1,"models":[{"name":"qwen:7b","loaded":true,"downloaded":true,
+  "slotsShare":8,"contextPerSlot":4096,"inFlightEngine":3},
+  {"name":"llama3.2:1b","loaded":false,"downloaded":true}],
   "observedAtUnix":1765000000}}}
 ```
+
+Every model the engine lists gets a row, including one it has no child process
+for — the second row above is a downloaded model nobody has asked for yet, and the
+one a router serves by loading it on request. Its counters are absent because
+nothing was asked of it: `/slots`, `/props` and `/metrics` are all child-scoped
+proxies and a query through the router can start the child, while the scanner pulls
+this endpoint every couple of seconds. So a cold row is filled from the model list
+alone, and the engine-wide `slotsInUse` and `queueLength` count only the children
+that actually answered.
 
 | On the wire | Meaning |
 | --- | --- |
@@ -415,7 +425,7 @@ recorded, without reading an engine for the request:
 | `"models": []` | the inventory was read and the engine serves **nothing** |
 | `"models": null` | the inventory was **not** read (Ollama, LM Studio, an adopted process, a stopped engine, or a running engine whose inventory read just failed) |
 | counter absent | the engine did not report it — never 0, and never this node's guess |
-| `downloaded` absent | **this reader does not report download state.** It is not evidence the model is off disk: `downloadedByEngine` on `engine:models` is the disk inventory. Today no row on this endpoint ever carries the key, because the capacity reader only sees resident models and has nothing honest to say |
+| `downloaded` absent | **this reader does not report download state.** It is not evidence the model is off disk: `downloadedByEngine` on `engine:models` is the disk inventory. llama.cpp rows carry the key, because that engine's own model list states each model's status: `true` for a model on disk, `false` for one whose download is still running |
 
 A present `slotsTotal` is not always the engine's own answer. For llama.cpp it is
 read from the engine — the `/slots` row count of an awake model's child, or that

@@ -142,10 +142,15 @@ func setState(next engineState) {
 	state = next
 }
 
-// recordHit counts one capacity-surface read against a model, so
-// /testctl/calls can show which surfaces a reader touched. The maps inside
-// engineState are shared with the snapshot, so the count lands in the live
-// state even though the handler read a copy.
+// recordHit counts one per-model capacity-surface query the engine received,
+// whether or not it went on to answer it, so /testctl/calls shows which surfaces
+// a reader touched. The maps inside engineState are shared with the snapshot, so
+// the count lands in the live state even though the handler read a copy.
+//
+// Counting before the status gates is the point. For a model with no child, the
+// query itself is the defect — the router proxies /slots, /props and /metrics to a
+// child and answering can START one — so a refusal that left no trace would let a
+// wake-on-read reader look perfectly clean.
 func recordHit(hits map[string]int, name string) {
 	modelsMu.Lock()
 	defer modelsMu.Unlock()
@@ -745,11 +750,11 @@ func main() {
 			routerError(w, http.StatusBadRequest, "model '"+name+"' not found", "invalid_request")
 			return
 		}
+		recordHit(s.PropsHits, name)
 		if m.Status != "loaded" && m.Status != "sleeping" {
 			routerError(w, http.StatusBadRequest, "model is not loaded", "invalid_request")
 			return
 		}
-		recordHit(s.PropsHits, name)
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"default_generation_settings": map[string]any{"params": map[string]any{}, "n_ctx": m.Nctx},
@@ -786,6 +791,7 @@ func main() {
 			routerError(w, http.StatusBadRequest, "model '"+name+"' not found", "invalid_request")
 			return
 		}
+		recordHit(s.SlotsHits, name)
 		if m.Status == "sleeping" {
 			// Recorded behavior: the request proxies into the child and
 			// queues until the model wakes. The fake refuses loudly instead
@@ -798,7 +804,6 @@ func main() {
 			routerError(w, http.StatusBadRequest, "model is not loaded", "invalid_request")
 			return
 		}
-		recordHit(s.SlotsHits, name)
 		slots := make([]map[string]any, 0, max(m.Slots, 0))
 		for id := range max(m.Slots, 0) {
 			slot := map[string]any{"id": id, "n_ctx": m.Nctx, "speculative": false, "is_processing": id < m.Busy}

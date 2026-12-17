@@ -13,25 +13,25 @@ import (
 // engine-manager's capacity reader (Loaded is true for its loaded and sleeping
 // rows alike); SlotsShare, ContextPerSlot and InFlightEngine are the counters
 // that reader takes from /slots, /props and /metrics, nil where the engine
-// reported nothing. Downloaded is declared but written by no producer yet — the
-// capacity reader cannot state it (see its comment), and the sibling
-// loadedByEngine / downloadedByEngine inventories remain what they say today, so
-// nothing on the capacity path fills or reads this field until a reader that
-// sees a downloaded-but-not-loaded model arrives. A nil pointer means the engine
-// did not report that fact — never zero.
+// reported nothing — which is also the whole content of a row for a model the
+// engine lists but has no child for, since asking a cold model anything
+// child-scoped could wake it (ruling R41). Downloaded is stated by that same
+// reader for every model its engine lists, cold included, where it separates a
+// file on disk from one still being downloaded; readers whose surface says
+// nothing about download leave it nil. A nil pointer means the engine did not
+// report that fact — never zero.
 type ModelEntry struct {
 	Name   string `json:"name"`
 	Loaded bool   `json:"loaded"`
 	// Downloaded is a fact, not a derivation, and nil means the reader that
-	// wrote this row does not report download state at all. It is a pointer
-	// because the capacity reader cannot honestly fill it: every row that
-	// reader emits names a resident model (its engine's /models surface lists
-	// loaded and sleeping models only), so `false` would assert the opposite of
-	// what is true and `true` would be the serializer inventing a fact instead
-	// of relaying one. A row for a downloaded-but-not-loaded model is written by
-	// a producer that read status.value == "downloaded" from the engine, and that
-	// producer sets this from what it read. Absence is never evidence a model is
-	// off disk: DirectoryNode.DownloadedByEngine is the disk inventory.
+	// wrote this row does not report download state at all. It is a pointer so a
+	// reader with no download surface (vLLM, an adopted engine, an engine with no
+	// capacity surface at all) can say nothing instead of guessing. The llama.cpp
+	// router reader fills it for every model that engine lists: true for
+	// loading, loaded, sleeping, downloaded and unloaded, and false for
+	// downloading, which is the one listed status whose file the engine says is
+	// not complete yet (ruling R41). Absence is never evidence a model is off
+	// disk: DirectoryNode.DownloadedByEngine is the disk inventory.
 	Downloaded *bool `json:"downloaded,omitempty"`
 	// SlotsShare is how many slots this model may use — the whole process pool
 	// for llama.cpp/vLLM, its own setting for Ollama/LM Studio, never greater
