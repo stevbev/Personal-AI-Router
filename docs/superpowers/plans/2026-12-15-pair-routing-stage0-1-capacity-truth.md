@@ -748,6 +748,76 @@ UUID, and the two records flap as each side republishes. Do not attempt to fix r
 name/IP/telemetry inside this branch; Task 9's job is to make sure capacity does not turn that pre-existing
 confusion into routing.
 
+**Ruling R41 (forced by Task 9's own concern, verified before accepting) — the llama.cpp capacity
+reader must emit a row for every model the engine itself lists, not only the resident ones, because
+R35's row four makes row-absence an exclusion and a downloaded-but-idle GGUF would otherwise 502.**
+Task 9 implemented R35 verbatim, and the plan then walked into a defect it had itself documented. The
+facts, each verified by reading the code:
+
+- llama.cpp declares no `advertised_models` mode, so its `EngineModels` comes from `list_models`,
+  which is `GET /models` result array `data`, field `id`, **unfiltered** (manifest
+  `list_models`; `models.go:241` feeds `downloaded` from the same sweep). Statuses the pinned router
+  emits: `loading`, `loaded`, `sleeping`, `downloaded`, `downloading`, `unloaded`
+  (`enginestate_llamacpp.go:66`).
+- The capacity reader keeps only `loaded` and `sleeping` (`enginestate_llamacpp.go:121`) — designed
+  that way because a row was conceived as a *slot* record (Task 3's presence ruling).
+- Both inventories therefore read the **same** `GET /models`; they differ only by status filter. The
+  name inventory is not "slower information" about llama.cpp, it is the same endpoint minus cold rows.
+- R35's row four then says: rows non-empty and model unlisted → **not an owner**. So on a llama.cpp
+  router — whose entire managed-cache mode exists to cold-load a requested model that is on disk but
+  has no child process — every downloaded-but-idle model becomes a local `502` with zero upstream
+  dials. On a single-node cluster that is the routine morning state after `--sleep-idle-seconds`
+  evicts a child, and it contradicts the spec: the spec lets VRAM **gate cold loads**, which
+  presupposes cold loads are routable.
+- `noderec`'s own `ModelEntry` comment already states the correct principle: "**Absence is never
+  evidence a model is off disk**: `DirectoryNode.DownloadedByEngine` is the disk inventory," and
+  describes exactly this producer: "A row for a downloaded-but-not-loaded model is written by a
+  producer that read `status.value == "downloaded"` from the engine, and that producer sets
+  `Downloaded` from what it read." R30's Task 13 block pre-authorized the fix as its option (a) and
+  noted it is representable today because every counter on the row is a pointer.
+
+**Ruled: execute option (a) now, in Task 9's fix round, not at Task 13.** R30 scheduled the choice
+against a deletion, but R35 makes the same gap actionable eight tasks earlier; deferring it would
+ship a regression through PR B for eight tasks to fix. One row per engine-listed model with facts as
+read and no facts invented:
+
+| `status.value` | `Loaded` | `Downloaded` | slot facts | per-model HTTP |
+|---|---|---|---|---|
+| `loaded` | true | true | as today | as today (`/slots`, `/props`) |
+| `sleeping` | true | true | cached props, as today | `/props` only, as today |
+| `loading` | false | true | nil | **none** |
+| `downloaded`, `unloaded` | false | true | nil | **none** |
+| `downloading` | false | false | nil | **none** |
+| unrecognized | — | — | — | unchanged: excluded, sweep marked unrecognized |
+
+`Loaded` stays "resident in memory" (sleeping counts, as today — the wire comment already says so).
+`Downloaded:false` for `downloading` is the honest statement: the engine says the file is incomplete.
+Cold rows are **listed**, so R35's row four owns them — which keeps today's routability (the name
+list included them) while the row itself now says cold, which is exactly the residency fact Task 10's
+scheduler must rank on and the fact §VRAM-gating needs. R35's table is **unchanged**; its "Models
+non-empty" row simply now means what the engine said, not what the slot reader kept.
+
+**Hard rule: the sweep must never wake a model.** A non-resident row may not cause any
+`/slots?model=` or `/props?model=` request — those are child-scoped and a query through the router
+can start a child. Cold rows come only from the `GET /models` data the sweep already performed. This
+is load-bearing, not hygiene: the scanner fetches every ~2 s, so a wake-on-read would keep every
+downloaded model permanently resident. Pin it (a fake engine that counts per-model queries).
+
+Correct the gate's written rationale while in there: "a union would put requests against an engine
+that has already let the model go" is true only of a model **off disk**; a disk-present model is
+still served by the engine's own statement, via on-demand load. And update `ModelEntry`'s "written
+by no producer yet" note — R29 amended: `Downloaded` now has a producer filling true/false as above.
+
+Rejected alternative (recorded so it doesn't return): have the proxy's gate consult
+`DirectoryNode.DownloadedByEngine` as a second authority. It fixes today's bug while making the
+split permanent — ownership would need two records forever, which is precisely what Task 13's
+"exactly one record describes what this engine serves here" forbids, and both fields are the same
+sweep anyway.
+
+Task 13's R30 block is thereby updated: option (a) was executed at Task 9's fix round (R41), so its
+remaining decision is only whether `downloadedByEngine` (and the other name inventories) may go once
+consumers are moved, with `Downloaded` populated by that same reader.
+
 **Ruling R38 — Task 9's proxy overlay must store every received capacity record and use `EqualConfig` only to
 decide whether to *act*, never whether to *keep*.** This is R36 wearing a different hat, and the plan's own
 Task 9 interface line invites the bug: "`nodeEqual` compares `Capacity.EqualConfig`". `EqualConfig` ignores
@@ -986,7 +1056,9 @@ row** for a model that is downloaded but not loaded (there are no slot facts to 
 ruling), so `capacity.models[]` cannot currently express the one state `downloadedByEngine` uniquely carries,
 "on disk, not resident". Deleting the field before that state has a home loses a fact the routing plan needs
 (a cold load is cheap for an on-disk model and expensive for one that must be pulled, and the spec lets VRAM
-gate exactly that decision). Before deleting anything here, either (a) emit a row for downloaded-but-not-loaded
+gate exactly that decision). **Update at Task 9's fix round: option (a) below has already been executed
+(ruling R41) — the llama.cpp reader now emits rows for every engine-listed status with `Downloaded` populated.**
+Before deleting anything here, either (a) emit a row for downloaded-but-not-loaded
 models — representable today, since every counter on the row is a pointer, so it carries `loaded: false` with
 nil slot facts — or (b) keep `downloadedByEngine` and delete only the other three. Decide by checking
 consumers, and record the choice: `ModelEntry.Downloaded` is a `*bool` that this stage's producer always
