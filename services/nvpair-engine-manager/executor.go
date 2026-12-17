@@ -241,8 +241,15 @@ type Executor struct {
 	capacityPoke chan struct{}
 	// capacitySweeping is the capacity watch's single-flight flag: one fan-out
 	// over the engines at a time, so a trigger that arrives mid-sweep is
-	// dropped rather than queued behind it.
+	// dropped rather than queued behind it. engineCapacity has no other
+	// production caller, so this flag is also what keeps one writer per field
+	// in the cache.
 	capacitySweeping atomic.Bool
+	// capacitySweepStreak counts capacity sweeps that missed their deadline in
+	// a row, reset by a publish. capacitySweepWarnStreak is the point the
+	// failure is said at Warn: a streak means the fan-out cannot fit the bound
+	// at all and the cache has stopped being current.
+	capacitySweepStreak atomic.Uint64
 	// StopAll is terminal for an Executor; the gate closes its start/snapshot race.
 	shuttingDown atomic.Bool
 	// stopAllOnce collapses the shutdown entry points into a single sweep.
@@ -280,7 +287,7 @@ func NewExecutor(reg *Registry, reporter *Reporter, emit func(string, any), base
 		pullCleanupTimeout:   5 * time.Second,
 		loadedPollInterval:   defaultLoadedPollSeconds * time.Second,
 		loadedPoke:           make(chan struct{}, 1),
-		capacityPollInterval: defaultLoadedPollSeconds * time.Second,
+		capacityPollInterval: defaultCapacityPollSeconds * time.Second,
 		capacityPoke:         make(chan struct{}, 1),
 		githubReleases:       make(map[string]*cachedGitHubRelease),
 		engines:              make(map[string]*engineState),

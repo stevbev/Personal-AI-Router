@@ -21,6 +21,26 @@ const modelsChangedMethod = "engine:models-changed"
 // drift. 0 (via the flag) disables the watcher.
 const defaultLoadedPollSeconds = 5
 
+// defaultCapacityPollSeconds is the default cadence of the capacity watch. It
+// shares the residency watcher's number by accident of history, not by
+// contract: it is not a flag value, nothing may set it to 0, and it must never
+// be read from loadedPollInterval — the flag that disables the residency push
+// must not take the capacity cache with it. Only capacitySweepTimeout is drawn
+// from it: one sweep has to be able to finish before the tick after it.
+const defaultCapacityPollSeconds = 5
+
+// capacitySweepWarnStreak is how many consecutive capacity sweeps have to miss
+// their deadline before the fact is said at Warn. One miss is a blip — an
+// engine that woke up late for one sweep — and keeping the previous sample is
+// the right answer, so only a streak can tell a blackout apart from a blip.
+// Two is enough to say it: at the default cadence the second miss is already
+// ten seconds of a frozen sample, and waiting for a third only delays an
+// operator who can do nothing until the engine answers. A streak is counted
+// rather than escalating the first failure after a successful publish because a
+// host whose very first sweep times out has no publish to miss, and would then
+// report nothing forever while caching nothing at all.
+const capacitySweepWarnStreak = 2
+
 // modelsChangedParams is the engine:models-changed payload: which engine's
 // lists changed (the trigger) plus the full current model result — the same
 // shape engine:models returns — so a push-driven consumer swaps its whole
@@ -80,11 +100,22 @@ func (e *Executor) watchLoaded(ctx context.Context) {
 }
 
 // capacitySweepTimeout bounds one capacity sweep. A llama.cpp sweep is
-// 1 + 2·models sequential round-trips and the HTTP client bounds only one
-// response header (engineResponseHeaderTimeout, executor.go), so a wedged
-// engine would otherwise hold the single-flight flag for minutes. It sits
-// under the default cadence so a sweep that uses all of it still leaves the
-// next tick free to start.
+// 1 + 2·models sequential round-trips (GET /models, then /slots or /props plus
+// /metrics per model) and the HTTP client bounds only one response header
+// (engineResponseHeaderTimeout, executor.go), so a wedged engine would
+// otherwise hold the single-flight flag for minutes. It sits under the default
+// cadence (defaultCapacityPollSeconds) so a sweep that uses all of it still
+// leaves the next tick free to start.
+//
+// Because the bound is per sweep, not per request, it also caps how many
+// models one engine may report before a sweep cannot fit: at 4 s the whole
+// fan-out gets 4 s / (1 + 2·models) per round-trip — about 1.3 s with one
+// loaded model, 800 ms with two, 570 ms with three, 235 ms with eight. A
+// llama.cpp router proxies /slots to a child that may have to wake, which can
+// take seconds alone, so an engine with a handful of loaded children can be
+// slow-but-alive and never finish a sweep. That is a capacity blackout with a
+// healthy engine on the other side, and it is why a streak of these goes up at
+// Warn below rather than staying a debug line.
 const capacitySweepTimeout = 4 * time.Second
 
 // watchCapacity keeps the executor's capacity cache (enginestate.go) fresh for
@@ -100,7 +131,7 @@ const capacitySweepTimeout = 4 * time.Second
 func (e *Executor) watchCapacity(ctx context.Context) {
 	interval := e.capacityPollInterval
 	if interval <= 0 {
-		interval = defaultLoadedPollSeconds * time.Second
+		interval = defaultCapacityPollSeconds * time.Second
 	}
 	t := time.NewTicker(interval)
 	defer t.Stop()
@@ -121,10 +152,19 @@ func (e *Executor) watchCapacity(ctx context.Context) {
 // flight, in which case the trigger is dropped with one debug line. Only the
 // background watch calls this, and engineCapacity publishes its own result, so
 // a dropped trigger costs nothing: the sweep already running is reading the
-// same engines, and the next tick is at most an interval away. The sweep's own
-// deadline is what guarantees the flag comes back even when an engine has
-// stopped answering; a sweep that misses it publishes nothing, which leaves the
-// previous sample in the cache rather than an empty one.
+// same engines, and the next tick is at most an interval away.
+//
+// A sweep fails only when its own deadline or the watch's context ends it, and
+// a failed sweep publishes nothing, which leaves the previous sample in the
+// cache rather than an empty one. That is the whole of the retention rule, and
+// it is deliberately narrower than the residency watcher's: there, a list that
+// could not be re-read is carried forward as last-good, because the cost of a
+// blip is a churn of push notifications. Here the engine's own answer — however
+// empty it is, including an engine with no capacity surface at all — is always
+// published, because a stale ceiling carried forward with a fresh timestamp is
+// exactly what routing must never be handed. So the two watchers disagree on
+// purpose, in opposite directions: residency keeps last-good across a miss,
+// capacity publishes the unknown.
 func (e *Executor) startCapacitySweep(ctx context.Context) {
 	if !e.capacitySweeping.CompareAndSwap(false, true) {
 		slog.Debug("capacity sweep skipped", "reason", "one is already in flight")
@@ -134,9 +174,31 @@ func (e *Executor) startCapacitySweep(ctx context.Context) {
 		defer e.capacitySweeping.Store(false)
 		sweepCtx, cancel := context.WithTimeout(ctx, capacitySweepTimeout)
 		defer cancel()
-		if _, err := e.engineCapacity(sweepCtx); err != nil {
-			slog.Debug("capacity sweep incomplete; keeping the previous sample", "timeout", capacitySweepTimeout, "error", err)
+		_, err := e.engineCapacity(sweepCtx)
+		if err == nil {
+			e.capacitySweepStreak.Store(0)
+			return
 		}
+		if ctx.Err() != nil {
+			return // the watch itself is being torn down; nothing is going stale
+		}
+		// One sweep that misses its deadline is a blip, and the cache holding
+		// its previous sample is the right answer. A streak of them is not a
+		// blip: it means the fan-out cannot fit inside capacitySweepTimeout at
+		// all, so the cache is frozen at whatever it last read and routing will
+		// keep reading that until the engine gets faster. At Debug that state
+		// is invisible to an operator, so from capacitySweepWarnStreak on the
+		// same fact is said at Warn. Streak rather than "the first failure
+		// after a success" because a host whose very first sweep times out has
+		// no successful publish to compare against, and would say nothing
+		// forever while reporting nothing at all.
+		streak := e.capacitySweepStreak.Add(1)
+		if streak >= capacitySweepWarnStreak {
+			slog.Warn("capacity sweeps keep missing their deadline; the cached sample is no longer current",
+				"consecutive", streak, "timeout", capacitySweepTimeout, "error", err)
+			return
+		}
+		slog.Debug("capacity sweep incomplete; keeping the previous sample", "timeout", capacitySweepTimeout, "error", err)
 	}()
 }
 

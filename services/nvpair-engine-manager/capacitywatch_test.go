@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -328,20 +329,28 @@ func TestWatchCapacity_AHungSweepDoesNotDelayTheResidencyWatchOrItsModelsChanged
 
 	// Wedge the capacity surface, then change what the engine has resident.
 	h.gate.gateOn("/slots", false)
-	sweepsAtWedge := h.gate.hitCount("/slots")
 	setResident(t, h) // evict everything: the residency sweep must see it
 
 	waitForCapacity(t, "engine:models-changed while capacity is hung", func() bool {
 		return h.emitted(modelsChangedMethod) > 0
 	})
-	require.Greater(t, h.gate.hitCount("/api/ps"), 1, "the residency sweep kept advancing on cadence")
+
+	// The push alone is not the requirement. An implementation that ran the
+	// capacity sweep inline *after* sweepModels in the residency goroutine
+	// still emits this push — it happens before the hang — and then freezes the
+	// residency watcher for as long as the engine stays wedged. So the push has
+	// to be followed by more residency sweeps, on cadence, with the wedge still
+	// up: count the resident reads, wait out several intervals, and count again.
+	advanced := h.gate.hitCount("/api/ps")
+	time.Sleep(5 * h.ex.loadedPollInterval)
+	require.Greater(t, h.gate.hitCount("/api/ps"), advanced,
+		"the residency sweep stopped advancing while a capacity sweep was hung")
 
 	// The capacity cache holds the last complete sweep — a hung read never
 	// resets it, and the ceiling it keeps is still the one it read.
 	got := capacityCeiling(h)
 	require.NotNil(t, got, "a hung capacity sweep must leave the previous sample in place")
 	require.Equal(t, 8, *got)
-	require.GreaterOrEqual(t, h.gate.hitCount("/slots"), sweepsAtWedge)
 }
 
 // TestWatchCapacity_AbortsASweepThatOutlivesItsDeadlineAndKeepsThePreviousSample
@@ -382,6 +391,109 @@ func TestWatchCapacity_AbortsASweepThatOutlivesItsDeadlineAndKeepsThePreviousSam
 		got := capacityCeiling(h)
 		return got != nil && *got == 4
 	})
+}
+
+// logCapture records every slog record with its level, so a test can tell a
+// debug line apart from the same fact said where an operator will see it. The
+// package's captureDebug keeps no level.
+type logCapture struct {
+	mu   sync.Mutex
+	recs []string
+}
+
+func (c *logCapture) Enabled(context.Context, slog.Level) bool { return true }
+
+func (c *logCapture) Handle(_ context.Context, r slog.Record) error {
+	var b strings.Builder
+	fmt.Fprintf(&b, "%s %s", r.Level, r.Message)
+	r.Attrs(func(a slog.Attr) bool {
+		fmt.Fprintf(&b, " %s=%s", a.Key, a.Value)
+		return true
+	})
+	c.mu.Lock()
+	c.recs = append(c.recs, b.String())
+	c.mu.Unlock()
+	return nil
+}
+
+func (c *logCapture) WithAttrs([]slog.Attr) slog.Handler { return c }
+func (c *logCapture) WithGroup(string) slog.Handler      { return c }
+
+func (c *logCapture) matching(level slog.Level, parts ...string) []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var out []string
+	for _, rec := range c.recs {
+		if !strings.HasPrefix(rec, level.String()) {
+			continue
+		}
+		all := true
+		for _, p := range parts {
+			if !strings.Contains(rec, p) {
+				all = false
+				break
+			}
+		}
+		if all {
+			out = append(out, rec)
+		}
+	}
+	return out
+}
+
+// TestWatchCapacity_EscalatesToWarnWhenEverySweepMissesItsDeadline pins the one
+// failure the 4 s bound can cause on its own. The bound is per sweep, so an
+// engine that is slow-but-alive — a llama.cpp router with several loaded
+// children whose proxied reads legitimately need longer together — fails every
+// sweep, publishes nothing, and would say so only in a debug line that no
+// operator reads. A missed sweep is a blip and stays quiet; a streak of them is
+// a frozen cache and has to reach Warn.
+func TestWatchCapacity_EscalatesToWarnWhenEverySweepMissesItsDeadline(t *testing.T) {
+	h := newCapacityWatchHarness(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	h.ex.capacityPollInterval = 20 * time.Millisecond
+
+	setCapacityCeiling(t, h, 8)
+	go h.ex.watchCapacity(ctx)
+	waitForCapacity(t, "a successful publish to baseline the streak against", func() bool {
+		return capacityCeiling(h) != nil
+	})
+
+	captured := &logCapture{}
+	previousLogger := slog.Default()
+	slog.SetDefault(slog.New(captured))
+	t.Cleanup(func() { slog.SetDefault(previousLogger) })
+
+	// The engine stops answering slot reads and no reader-side bound frees
+	// them: every sweep now runs to its deadline and publishes nothing.
+	h.gate.gateOn("/slots", true)
+
+	waitForCapacity(t, "the first missed sweep to be recorded", func() bool {
+		return len(captured.matching(slog.LevelDebug, "capacity sweep incomplete")) > 0
+	})
+	require.Empty(t, captured.matching(slog.LevelWarn, "capacity sweeps keep missing"),
+		"one missed sweep is a blip, and the previous sample is the right answer: %v", captured.recs)
+	got := capacityCeiling(h)
+	require.NotNil(t, got, "the first missed sweep must not empty the cache")
+	require.Equal(t, 8, *got)
+
+	// The next sweep misses too: the cache is now provably stale, and that is
+	// not a fact to whisper.
+	waitForCapacity(t, "the streak of missed sweeps to reach Warn", func() bool {
+		return len(captured.matching(slog.LevelWarn, "capacity sweeps keep missing")) > 0
+	})
+
+	// The engine answers: a published sweep ends the streak, so a later blip
+	// has to start quiet again rather than Warn on its first miss.
+	h.gate.gateOff()
+	setCapacityCeiling(t, h, 4)
+	waitForCapacity(t, "a sweep to publish again and reset the streak", func() bool {
+		return h.ex.capacitySweepStreak.Load() == 0
+	})
+	got = capacityCeiling(h)
+	require.NotNil(t, got)
+	require.Equal(t, 4, *got, "the cache is current again")
 }
 
 // TestPokeLoaded_RefreshesTheCapacitySampleAndPureReadsStillSkipIt is ruling
