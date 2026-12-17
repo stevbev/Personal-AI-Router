@@ -275,6 +275,21 @@ func TestReadEngineCapacity_TreatsAMissingMetricsEndpointAsNoOpinion(t *testing.
 
 The first asserts the assembled args for a managed llama.cpp contain `--metrics` and that `formatLaunchParts` (`launch.go:99-102`) still strips it from the operator-visible editable text, so the launch box does not show a flag they cannot remove. The second is already covered by Step 2's third test if the fake 404s `/metrics` by default — confirm rather than duplicate. Then run `go test ./... -run 'TestLlamaCppLaunch|TestLaunch'` in the module and check no existing launch-text round-trip test (`launchtext.go`, `launchmodel_test.go`) pins the old argument list.
 
+### Recorded engine reality (Task 3 Step 1) — binding on every later task
+
+The pinned build forced one structural correction, verified against `b11146` source and independently re-checked by the controller. Tasks 2 and 3 above describe the **guessed** shapes; where they disagree with this list, this list wins (ruling R4). Full citations: `task-3-report.md` §1-§2 and the commit message of `882b4ea`.
+
+- PAIR-managed llama.cpp is a **router**: model-less `/slots` and `/metrics` answer `400`. The reader fans out — `GET /models`, then `/slots?model=X` for loaded models and cached `/props?model=X` for sleeping ones, plus `/metrics?model=X`. Request count per sweep is `1 + 2·models` per engine.
+- `/slots?model=X` is a **bare array**; rows carry `id`, `n_ctx`, `speculative`, `is_processing` and no `state`, no `model`. "In use" is `is_processing == true`, which is the engine's own non-idle rule. Task 2's `running_state` knob was deleted whole — there is no state vocabulary left to vary.
+- Per-model ceiling comes from the child's `total_slots`; engine-level `SlotsTotal` and `ContextPerSlot` are **unanimous-or-nil** across children with a `slog.Debug` when they disagree. There is no process-wide context pool and no `kv_unified` in any JSON document at this tag, so `ContextPool` is always nil for llama.cpp and must never be derived.
+- `SlotsInUse` and `QueueLength` are **all-or-nothing** across running models: one undecodable child makes the counter nil rather than a partial sum posing as the whole truth.
+- **Never read `/slots` on a sleeping model** — it queues until the model wakes, defeating `--sleep-idle-seconds 300`. Sleeping ⇒ cached surfaces only, `InFlightEngine = 0`.
+- Queue fact is `llamacpp:requests_deferred` (Task 2's `llama_deferred_requests_total` was fiction). `llamacpp:requests_processing` is real and **not** used for usage; a fixture sets it to 99 while `/slots` says 2 so a reader that grabbed the gauge fails.
+- `--metrics` is now in `runtime.args` and `fixed_args` and propagates to every model child; two pre-existing tests pinned the old argument list and were updated (`TestResolvedLaunch_MatchesBundledEngines`, `TestBundledManifests_DeclareReviewedNetworkingControls`) — neither is matched by this task's `-run` filter, so use the full module run to catch that class of breakage.
+- vLLM's argv spelling is `--max-num-seqs`; the plan's earlier `max_num_seqs` never matched because the flag normalizer does not add the dashes.
+
+**Consequence for Task 4 (ruling R18):** the capacity sweep now issues `1 + 2·models` HTTP requests per engine inside a tick that also performs the pre-existing residency sweep, and `readEngineCapacity` sets **no timeout of its own** — it honours the caller's context. Task 4 must give the capacity sweep its own bounded context sized for the fan-out, and a capacity timeout must never abort or delay the residency sweep, which is load-bearing today and must stay that way.
+
 - [ ] **Step 7: Commit**
 
 ```bash

@@ -368,19 +368,41 @@ element** (`registry.go:429-446`, and `extractStringsResult` discards everything
 `models.go:314-345`), so a numeric ceiling cannot be declared at all — it needs a Go reader.
 The template is `readRunningEngineVersion` (`engine_update_check.go:114-124`), which already
 fetches llama.cpp `/props` for version detection and then decodes it into a version-only
-struct (`llamacpp_update.go:143`), throwing `parallel` and `n_ctx` away. Reading `/props`
-properly is the cheapest real ceiling source in the tree, and no code reads `/slots` or
-`/metrics` today.
+struct (`llamacpp_update.go:143`). Reading `/props` properly is still the cheapest real
+ceiling source in the tree, but the recorded build says it is **per model, not per process**
+(see the router-mode note below), and no code reads `/slots` or `/metrics` today.
 
 Per-engine sources, verified December 2026:
 
 | Engine | Ceiling | Context | Loaded | In-flight / queued |
 |---|---|---|---|---|
-| llama.cpp | `/props` is the source — PAIR already fetches it and discards these fields (`llamacpp_update.go:143`); `--parallel` in argv corroborates only for a PAIR-started engine still running | `/props` for effective `n_ctx`; per-slot split unless `--kv-unified`; argv corroborates only as above | `/props`, `/slots` | `--metrics` (opt-in flag PAIR does not set today): `requests_processing`, `requests_deferred`; `/slots?fail_on_no_slot=1` snapshot |
+| llama.cpp (b11146, recorded from the pinned tag — see the router-mode note) | `GET /props?model=X` → `total_slots` (it *is* `params.n_parallel`, `server-context.cpp:4614`); model-less `/props` reports **no** `total_slots`, no `n_ctx`, no `busy`. `--parallel` in argv corroborates only for a PAIR-started engine still running | `/props?model=X` → `default_generation_settings.n_ctx` (= `meta.slot_n_ctx`, the per-slot window, `server-context.cpp:4606`). **There is no process-wide pool and no `kv_unified` in any JSON document at this tag** — `kv_unified` exists only in params and log lines, so engine-level `ctx_pool` is unknown for llama.cpp and must never be synthesized | `GET /models` → `status.value` ∈ `loading/loaded/sleeping/downloaded/downloading/unloaded` (`server-models.cpp:2037-2110`); `is_sleeping` on child props | `--metrics` (PAIR now sets it): `llamacpp:requests_deferred` is the queue fact. `llamacpp:requests_processing` exists and is deliberately **not** used for usage — `/slots` rows are the authority. `/slots?model=X` rows carry `is_processing` (which literally is `state != SLOT_STATE_IDLE`, `server-context.cpp:467,693`); `/slots` also accepts `fail_on_no_slot` (`server-context.cpp:4759-4760`) |
 | Ollama | **Unknown for an adopted Ollama**, which is the normal setup: no `/metrics`, no concurrency surface, and `OLLAMA_NUM_PARALLEL` is unreadable in an adopted process. Known only where PAIR wrote the env itself | same limitation; `OLLAMA_CONTEXT_LENGTH` and per-model `num_ctx` are unreadable externally | `/api/ps`, `ModelsByEngine` | **None.** Warm-model requests wait unbounded |
 | vLLM | `--max-num-seqs` (PAIR may have written it, `AutoLaunch`) | `--max-model-len` (PAIR may have written it) | served-model-name inventory | `/metrics`: `num_requests_running`, `num_requests_waiting`, `gpu_cache_usage_perc` |
 | LM Studio | per-model load parameter, **not a launch flag**: `lms ps --json` → `parallel`, or native `GET /api/v1/models` | same, `contextLength` / `maxContextLength` | `lms ps --json` → `status` | `lms ps --json` → `queued`; native `/v1/chat` responses carry tokens/s and TTFT |
 | Strata | **unknown** | unknown | inventory only | unknown |
+
+**Router mode is the only mode PAIR launches (recorded 2026-12-16 against `b11146`).** PAIR starts
+llama.cpp with no `--model` and loads models through `/models/load`, and the build classifies a server
+with no model argument as a router (`server.cpp:139`), which is also why the existing readiness probe
+matches `role: "router"`. Two consequences bind every reader:
+
+1. **Capacity surfaces are model-scoped.** Model-less `/slots` and `/metrics` answer `400` ("model
+   name is missing from the request", `server-models.cpp:1877`), so a reader must enumerate `GET
+   /models` and then read `/slots?model=X` and `/metrics?model=X` per model. A `/slots` row is
+   `{"id","n_ctx","speculative","is_processing"}` plus task keys when occupied — a **bare array**, no
+   `{"slots": …}` envelope, no `state` string and no `model` field, so attribution comes from the
+   query you sent, never from the row.
+2. **Reading capacity must never wake a sleeping model.** `/slots` on a sleeping model proxies into
+   the child and queues until it wakes (`server-context.cpp:4651-4769`), silently defeating
+   `--sleep-idle-seconds 300` and burning VRAM on every sweep. Only cached surfaces
+   (`/props?model=X`, `/metrics?model=X` — the ones documented as reachable while sleeping) may be
+   touched for a sleeping model, and a sleeping model reports zero in-flight, because sleep is
+   reached only through idleness.
+
+A side effect worth recording: the router merges its own argv into every model child and
+`unset_reserved_args` (`server-models.cpp:469-485,726`) does not strip `--metrics` or `--parallel`,
+which is what makes `/metrics?model=X` answer at all once PAIR passes the flag.
 
 LM Studio matters more than its manifest suggests: with the llama.cpp runtime (v2.0.0+) it
 defaults to 4 concurrent predictions with a unified KV cache, and `lms ps --json` reports
