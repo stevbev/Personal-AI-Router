@@ -82,11 +82,12 @@ func loadedNames() []string {
 // model for slots: in the real engine that request queues until the model
 // wakes. Guarded by modelsMu, like the maps above.
 type engineState struct {
-	Known     bool
-	Metrics   bool
-	Models    []modelState
-	SlotsHits map[string]int
-	PropsHits map[string]int
+	Known       bool
+	Metrics     bool
+	Models      []modelState
+	SlotsHits   map[string]int
+	PropsHits   map[string]int
+	MetricsHits map[string]int
 }
 
 // modelState is one model as the router lists it, with the facts the child
@@ -104,7 +105,7 @@ type modelState struct {
 // server-models.h:52-62.
 var llamaStatuses = []string{"loading", "loaded", "sleeping", "downloaded", "downloading", "unloaded"}
 
-var state = engineState{SlotsHits: map[string]int{}, PropsHits: map[string]int{}}
+var state = engineState{SlotsHits: map[string]int{}, PropsHits: map[string]int{}, MetricsHits: map[string]int{}}
 
 // routerBuildInfo reports the fake router's build the way llama-server does.
 // Update tests control it by writing <binary>.version-output; the capacity
@@ -136,6 +137,9 @@ func setState(next engineState) {
 	}
 	if next.PropsHits == nil {
 		next.PropsHits = map[string]int{}
+	}
+	if next.MetricsHits == nil {
+		next.MetricsHits = map[string]int{}
 	}
 	modelsMu.Lock()
 	defer modelsMu.Unlock()
@@ -837,6 +841,7 @@ func main() {
 			routerError(w, http.StatusBadRequest, "model '"+name+"' not found", "invalid_request")
 			return
 		}
+		recordHit(s.MetricsHits, name)
 		if m.Status != "loaded" && m.Status != "sleeping" {
 			routerError(w, http.StatusBadRequest, "model is not loaded", "invalid_request")
 			return
@@ -931,15 +936,18 @@ func main() {
 	// engine's real API.
 	mux.HandleFunc("/testctl/calls", func(w http.ResponseWriter, r *http.Request) {
 		s := stateSnapshot()
-		slots, props := s.SlotsHits, s.PropsHits
+		slots, props, metrics := s.SlotsHits, s.PropsHits, s.MetricsHits
 		if slots == nil {
 			slots = map[string]int{}
 		}
 		if props == nil {
 			props = map[string]int{}
 		}
+		if metrics == nil {
+			metrics = map[string]int{}
+		}
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{"slots": slots, "props": props})
+		_ = json.NewEncoder(w).Encode(map[string]any{"slots": slots, "props": props, "metrics": metrics})
 	})
 	// Test-control: replace the loaded set wholesale from {"names":[...]} so a
 	// test can simulate a load, an unload, or a TTL eviction without a real

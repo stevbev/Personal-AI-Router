@@ -237,8 +237,9 @@ func fakeCapacityCalls(t *testing.T, ex *Executor, engine string) map[string]int
 	defer resp.Body.Close()
 	require.Equal(t, http.StatusOK, resp.StatusCode, "GET /testctl/calls")
 	var doc struct {
-		Slots map[string]int `json:"slots"`
-		Props map[string]int `json:"props"`
+		Slots   map[string]int `json:"slots"`
+		Props   map[string]int `json:"props"`
+		Metrics map[string]int `json:"metrics"`
 	}
 	require.NoError(t, json.NewDecoder(resp.Body).Decode(&doc))
 	out := map[string]int{}
@@ -247,6 +248,9 @@ func fakeCapacityCalls(t *testing.T, ex *Executor, engine string) map[string]int
 	}
 	for name, n := range doc.Props {
 		out[name+" /props"] = n
+	}
+	for name, n := range doc.Metrics {
+		out[name+" /metrics"] = n
 	}
 	return out
 }
@@ -837,6 +841,11 @@ func TestReadEngineCapacity_ReadsTheFakeEngineServingItsRecordedRouterShape(t *t
 	// answers it with the router's refusal.
 	require.NotContains(t, calls, "llama3.2:1b /slots", "R41: asking a cold model for slots can start its child")
 	require.NotContains(t, calls, "llama3.2:1b /props", "R41: asking a cold model for props can start its child")
+	// /metrics is child-scoped on the pinned build like the other two, so the
+	// same rule covers it: the fake now counts /metrics hits too, closing the
+	// gap where a reader could have woken a cold model through the only
+	// untracked child surface.
+	require.NotContains(t, calls, "llama3.2:1b /metrics", "R41: asking a cold model for metrics can start its child")
 }
 
 func TestReadEngineCapacity_TreatsAMissingMetricsEndpointAsNoOpinion(t *testing.T) {
