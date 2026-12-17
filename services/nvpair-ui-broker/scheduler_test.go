@@ -277,3 +277,64 @@ func waitSchedulerTestChannel(t *testing.T, ch <-chan struct{}, failure string) 
 		require.FailNow(t, failure)
 	}
 }
+
+// scheduler:get-status already returns exactly the interesting structure —
+// per-engine emitted rankings and the capacity section — but it had no
+// broker relay, so it was reachable only by hand-piping JSON-RPC to the
+// child's stdin. The relay makes the same read-only snapshot callable from a
+// client, verbatim in both directions.
+func TestRelaySchedulerGetStatus_ReturnsTheSchedulersPerEngineRankings(t *testing.T) {
+	clientSide, brokerClient := net.Pipe()
+	brokerScheduler, schedulerSide := net.Pipe()
+	t.Cleanup(func() {
+		_ = clientSide.Close()
+		_ = brokerClient.Close()
+		_ = brokerScheduler.Close()
+		_ = schedulerSide.Close()
+	})
+	worker := &rpcWorker{peer: NewPeer(NewCodec(brokerScheduler))}
+	go worker.peer.Serve(nil, nil)
+
+	b := &Broker{codec: NewCodec(brokerClient)}
+	b.setScheduler(worker)
+
+	id := json.RawMessage(`41`)
+	handled := make(chan struct{})
+	go func() {
+		b.handleMessage(&Message{JSONRPC: "2.0", ID: &id, Method: "scheduler:get-status"})
+		close(handled)
+	}()
+
+	require.NoError(t, schedulerSide.SetDeadline(time.Now().Add(2*time.Second)), "set scheduler pipe deadline")
+	schedulerCodec := NewCodec(schedulerSide)
+	request := readSchedulerTestMessage(t, schedulerCodec)
+	require.Equal(t, "scheduler:get-status", request.Method, "relayed method")
+	require.NoError(t, schedulerCodec.Respond(request.ID, json.RawMessage(
+		`{"interval_ms":2000,`+
+			`"engines":{`+
+			`"ollama":{"engine":"ollama","emitted":[{"id":"b","pending":1,"gpuPressure":0,"rank":0}],"lastEmittedAt":1700000000000},`+
+			`"lmstudio":{"engine":"lmstudio","emitted":[],"lastEmittedAt":0}},`+
+			`"capacity":{}}`)), "respond as the scheduler")
+
+	// The relayed response travels the client pipe before handleMessage
+	// returns, and a net.Pipe write blocks until it is read: read the
+	// response first, and only then join the handler goroutine.
+	require.NoError(t, clientSide.SetDeadline(time.Now().Add(2*time.Second)), "set client pipe deadline")
+	response := readSchedulerTestMessage(t, NewCodec(clientSide))
+	require.Nil(t, response.Error, "relayed error instead of a result: %v", response.Error)
+	var got struct {
+		Engines map[string]struct {
+			Engine  string `json:"engine"`
+			Emitted []struct {
+				ID   string `json:"id"`
+				Rank int    `json:"rank"`
+			} `json:"emitted"`
+		} `json:"engines"`
+	}
+	require.NoError(t, json.Unmarshal(response.Result, &got), "decode relayed result")
+	require.Contains(t, got.Engines, "ollama", "per-engine rankings")
+	require.Len(t, got.Engines["ollama"].Emitted, 1, "ollama emitted list")
+	require.Equal(t, "b", got.Engines["ollama"].Emitted[0].ID, "ranked node id")
+	require.Equal(t, 0, got.Engines["ollama"].Emitted[0].Rank, "rank")
+	waitSchedulerTestChannel(t, handled, "scheduler:get-status relay did not finish")
+}

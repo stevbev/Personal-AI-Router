@@ -3518,6 +3518,9 @@ func (b *Broker) handleMessage(msg *Message) {
 	case "node/add", "node/remove", "nodes/list":
 		b.relayToManualNodes(msg)
 
+	case "scheduler:get-status":
+		b.relayToScheduler(msg)
+
 	case "engine:set-reserved-port", "internal:set-reserved-port":
 		if err := b.codec.RespondError(msg.ID, -32601, "method not found: "+msg.Method); err != nil {
 			log.Printf("failed to reject private engine method %s: %v", msg.Method, err)
@@ -3794,6 +3797,37 @@ func (b *Broker) relayToSettings(msg *Message) {
 	default:
 		if err := b.codec.Respond(msg.ID, result); err != nil {
 			log.Printf("failed to relay settings result for %s: %v", msg.Method, err)
+		}
+	}
+}
+
+// relayToScheduler forwards a scheduler:<method> request to nvpair-job-scheduler
+// and relays its response straight back. scheduler:get-status is a read of
+// the scheduler's own in-memory snapshot — per-engine emitted rankings plus
+// the capacity section — so it fits the bounded synchronous Call shape of
+// the settings relay. The method was previously reachable only by hand-piping
+// JSON-RPC to the child's stdin: the broker had no scheduler: case at all.
+func (b *Broker) relayToScheduler(msg *Message) {
+	sc := b.getScheduler()
+	if sc == nil {
+		if err := b.codec.RespondError(msg.ID, -32000, "job-scheduler not available"); err != nil {
+			log.Printf("failed to respond to %s: %v", msg.Method, err)
+		}
+		return
+	}
+	result, rpcErr, err := sc.Call(context.Background(), msg.Method, msg.Params)
+	switch {
+	case err != nil:
+		if err := b.codec.RespondError(msg.ID, -32000, fmt.Sprintf("scheduler call failed: %v", err)); err != nil {
+			log.Printf("failed to respond to %s: %v", msg.Method, err)
+		}
+	case rpcErr != nil:
+		if err := b.codec.RespondError(msg.ID, rpcErr.Code, rpcErr.Message); err != nil {
+			log.Printf("failed to relay scheduler error for %s: %v", msg.Method, err)
+		}
+	default:
+		if err := b.codec.Respond(msg.ID, result); err != nil {
+			log.Printf("failed to relay scheduler result for %s: %v", msg.Method, err)
 		}
 	}
 }
