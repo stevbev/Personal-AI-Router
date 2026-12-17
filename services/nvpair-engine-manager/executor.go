@@ -223,6 +223,12 @@ type Executor struct {
 	modelAliasesMu       sync.Mutex
 	modelAliases         []noderec.ModelAlias
 	modelAliasesReported bool
+	// capacity is the last capacity sweep published by engineCapacity
+	// (enginestate.go); capacitySnapshot serves the copy without touching an
+	// engine. capacityMu is a leaf: it is never taken while holding an
+	// engine's opMu or mu, keeping the opMu → mu order untouched.
+	capacityMu sync.Mutex
+	capacity   map[string]engineCapacitySample
 	// StopAll is terminal for an Executor; the gate closes its start/snapshot race.
 	shuttingDown atomic.Bool
 	// stopAllOnce collapses the shutdown entry points into a single sweep.

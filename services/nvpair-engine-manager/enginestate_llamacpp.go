@@ -1,0 +1,211 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+// llama.cpp capacity reading for the pinned build b11146.
+//
+// PAIR starts llama-server without a model, and a llama-server with no model
+// is a ROUTER (server.cpp:138-141): it owns the port, serves one child
+// process per loaded model, and proxies the per-model surfaces. The shapes
+// this decoder reads were recorded from that tag's source:
+//
+//   - GET /models (router): {"data":[{"id",...,"status":{"value",...}}]}
+//     (server-models.cpp:2037-2110). status.value spellings: "loading",
+//     "loaded", "sleeping", "downloaded", "downloading", "unloaded"
+//     (server-models.h:52-62). Only loaded and sleeping children answer.
+//   - GET /slots?model=<name> (proxied to the child, server.cpp:237): a BARE
+//     ARRAY of rows (server-task.cpp:1513-1515), each at minimum
+//     {"id","n_ctx","speculative","is_processing"} (server-context.cpp:
+//     686-694). len(rows) is that model's slot pool; is_processing is the
+//     engine's own non-idle test, state != SLOT_STATE_IDLE
+//     (server-context.cpp:466-468) — R14 is already the engine's rule, and
+//     no string spelling exists to get wrong. Rows name no model: the
+//     per-model fan-out query is the attribution.
+//   - GET /props?model=<name>: the child's {"total_slots",
+//     "default_generation_settings":{"n_ctx"}} plus facts
+//     (server-context.cpp:4599-4644). Answered from cache while the model
+//     sleeps; GET /slots is not (its task queues until the child wakes),
+//     which is why a sleeping model is read through props only and never
+//     woken for a capacity read.
+//   - GET /metrics?model=<name>: Prometheus text with the "llamacpp:"
+//     prefix; "llamacpp:requests_deferred" is the deferred count
+//     (server-task.cpp:1568-1603). Per R13 this decoder reads nothing else
+//     from it: the ceiling and the in-use count are /slots row counts.
+//
+// No surface of this build reports a process-wide context pool or a
+// kv_unified flag, so engine-level ContextPool is always nil for llama.cpp
+// and the context fact is the per-slot figure, reported per model.
+
+package main
+
+import (
+	"context"
+	"log/slog"
+	"net/url"
+	"strconv"
+	"time"
+)
+
+// llamaMetricRequestsDeferred is the recorded gauge for the deferred count.
+const llamaMetricRequestsDeferred = "llamacpp:requests_deferred"
+
+// llamaRouterModelsDoc is the router's GET /models answer, to the extent this
+// reader trusts it: one id and one status spelling per row.
+type llamaRouterModelsDoc struct {
+	Data []struct {
+		ID     string `json:"id"`
+		Status struct {
+			Value string `json:"value"`
+		} `json:"status"`
+	} `json:"data"`
+}
+
+// llamaSlotRow is one row of the child's bare /slots array. Unknown task keys
+// on occupied rows are deliberately not modeled.
+type llamaSlotRow struct {
+	ID           int  `json:"id"`
+	Nctx         int  `json:"n_ctx"`
+	IsProcessing bool `json:"is_processing"`
+}
+
+// llamaChildProps is the child's /props, to the extent this reader trusts it.
+type llamaChildProps struct {
+	TotalSlots                int `json:"total_slots"`
+	DefaultGenerationSettings struct {
+		Nctx int `json:"n_ctx"`
+	} `json:"default_generation_settings"`
+}
+
+func (e *Executor) readLlamaCppCapacity(ctx context.Context, engine string, port int) (engineCapacitySample, error) {
+	sample := engineCapacitySample{ObservedAt: time.Now(), Models: map[string]modelCapacity{}}
+
+	var models llamaRouterModelsDoc
+	if err := e.readEngineState(ctx, port, "/models", &models); err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return sample, ctxErr
+		}
+		slog.Debug("llama.cpp capacity surface unreadable", "engine", engine, "error", err)
+		return sample, nil // an engine that answers nothing reports nothing
+	}
+
+	var pools, slotContexts []int
+	running, inUseReported, deferredReported := 0, 0, 0
+	inUse, deferred := 0, 0.0
+	for _, row := range models.Data {
+		sleeping := row.Status.Value == "sleeping"
+		if row.Status.Value != "loaded" && !sleeping {
+			continue // nothing about an unloaded model's slots is reportable
+		}
+		running++
+		query := "?" + url.Values{"model": []string{row.ID}}.Encode()
+		var entry modelCapacity
+		entry.Loaded = true
+
+		if sleeping {
+			// Cached props: the allocation without waking the model. Sleep
+			// is reached only through idleness (that is what
+			// --sleep-idle-seconds does), so the engine's own report implies
+			// zero in flight.
+			var props llamaChildProps
+			if err := e.readEngineState(ctx, port, "/props"+query, &props); err != nil {
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					return sample, ctxErr
+				}
+			} else {
+				entry.SlotsShare = intPtr(props.TotalSlots)
+				entry.ContextPerSlot = intPtr(props.DefaultGenerationSettings.Nctx)
+				entry.InFlightEngine = intPtr(0)
+				pools = append(pools, props.TotalSlots)
+				slotContexts = append(slotContexts, props.DefaultGenerationSettings.Nctx)
+				inUseReported++
+			}
+		} else {
+			var rows []llamaSlotRow
+			if err := e.readEngineState(ctx, port, "/slots"+query, &rows); err != nil {
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					return sample, ctxErr
+				}
+			} else {
+				busy := 0
+				for _, r := range rows {
+					if r.IsProcessing {
+						busy++
+					}
+				}
+				entry.SlotsShare = intPtr(len(rows))
+				entry.InFlightEngine = intPtr(busy)
+				if len(rows) > 0 {
+					// Every slot of a child is sized alike; the row carries
+					// that per-slot context.
+					entry.ContextPerSlot = intPtr(rows[0].Nctx)
+					slotContexts = append(slotContexts, rows[0].Nctx)
+				}
+				pools = append(pools, len(rows))
+				inUse += busy
+				inUseReported++
+			}
+		}
+
+		// The deferred count is the one fact /metrics contributes (R13), and
+		// get_metrics answers from cache while sleeping
+		// (server-context.cpp:4667-4689), so this never wakes anything.
+		if body, err := e.fetchEngine(ctx, port, "/metrics"+query); err == nil {
+			if value, ok := scanGauge(body, llamaMetricRequestsDeferred); ok {
+				deferred += value
+				deferredReported++
+			}
+		} else if ctxErr := ctx.Err(); ctxErr != nil {
+			return sample, ctxErr
+		}
+		sample.Models[row.ID] = entry
+	}
+
+	// Engine-level facts need unanimity. Children that disagree have no
+	// honest single ceiling, and a sum would be a merge done in the dark.
+	sample.SlotsTotal = unanimousValue(pools)
+	if len(pools) > 1 && sample.SlotsTotal == nil {
+		slog.Debug("llama.cpp slot ceilings disagree across models", "engine", engine, "slots_total_pools", pools)
+	}
+	if inUseReported == running {
+		sample.SlotsInUse = intPtr(inUse)
+	}
+	if running > 0 && deferredReported == running {
+		sample.QueueLength = intPtr(int(deferred))
+	}
+	sample.ContextPerSlot = unanimousValue(slotContexts)
+	// ContextPool deliberately stays nil: no b11146 surface reports a
+	// process-wide context pool (see the recording in this file's header),
+	// and a per-slot figure multiplied up into a pool would be our number,
+	// not the engine's.
+
+	// Corroboration only. The remembered argv answers --parallel when the
+	// process is PAIR's; whatever it says goes to SlotsTotalArgs and one
+	// debug line names both figures. Nothing downstream reads it.
+	if args, ok := e.launchArgsIfOurs(engine); ok {
+		if value, found := launchFlagValue(args, "--parallel"); found {
+			if fromArgs, err := strconv.Atoi(value); err == nil {
+				sample.SlotsTotalArgs = intPtr(fromArgs)
+				var reported any = "not reported"
+				if sample.SlotsTotal != nil {
+					reported = *sample.SlotsTotal
+				}
+				slog.Debug("llama.cpp slot ceiling read from engine and launch args",
+					"engine", engine, "slots_total", reported, "slots_total_args", fromArgs)
+			}
+		}
+	}
+	return sample, nil
+}
+
+// unanimousValue is the engine-level value of a per-model fact: nil unless at
+// least one model reported it and every reported value agrees.
+func unanimousValue(values []int) *int {
+	if len(values) == 0 {
+		return nil
+	}
+	for _, v := range values {
+		if v != values[0] {
+			return nil
+		}
+	}
+	return intPtr(values[0])
+}

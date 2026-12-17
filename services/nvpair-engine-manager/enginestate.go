@@ -1,0 +1,224 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+// Capacity reading: turning each running engine's own HTTP surfaces into
+// engineCapacitySample, the fact base the routing directory will publish.
+// Nothing here ranks or decides anything; it records what the engine said,
+// and leaves nil where the engine said nothing.
+
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log/slog"
+	"maps"
+	"net/http"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// modelCapacity is one model's capacity as the engine that serves it reports
+// it. Every counter is a pointer so nil means *not reported*, never 0.
+// SlotsShare is an allocation — the slot pool this model may use — never a
+// count of its busy slots; filling it from live usage would republish the
+// directory on every sweep.
+type modelCapacity struct {
+	Loaded         bool
+	SlotsShare     *int
+	ContextPerSlot *int
+	InFlightEngine *int
+}
+
+// engineCapacitySample is one engine process's capacity as that process
+// reported it during one sweep. The pointer rule is the same as in
+// modelCapacity: nil is "not reported", which downstream becomes "no
+// opinion", never zero. SlotsTotalArgs is corroboration only: PAIR's own
+// remembered --parallel, recorded so a disagreement with the engine's slot
+// rows is visible in a log line. It dies inside this module — nothing
+// downstream may read it.
+type engineCapacitySample struct {
+	SlotsTotal     *int
+	SlotsInUse     *int
+	QueueLength    *int
+	ContextPool    *int
+	ContextPerSlot *int
+	SlotsTotalArgs *int
+	Models         map[string]modelCapacity
+	ObservedAt     time.Time
+}
+
+// capacityResponseBounds reads are cheap but bounded; capacity bodies are tiny,
+// so this keeps the tight loopback limit rather than reusing the 8 MiB action
+// body limit from actions.go.
+const capacityResponseLimit = 1 << 20
+
+// fetchEngine GETs one engine path over loopback and returns the body. The
+// identity-probe header marks the read as PAIR's own probe so a PAIR proxy
+// fronting the port answers the engine behind it, and redirects are refused
+// for the same reason readRunningEngineVersion refuses them: a redirect could
+// move the read onto a different engine.
+func (e *Executor) fetchEngine(ctx context.Context, port int, path string) ([]byte, error) {
+	endpoint := fmt.Sprintf("http://127.0.0.1:%d%s", port, path)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set(engineIdentityProbeHeader, "1")
+	client := *e.client
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("GET %s: HTTP %d", path, resp.StatusCode)
+	}
+	return io.ReadAll(io.LimitReader(resp.Body, capacityResponseLimit))
+}
+
+// readEngineState is the shared JSON fetch every capacity decoder uses.
+func (e *Executor) readEngineState(ctx context.Context, port int, path string, out any) error {
+	body, err := e.fetchEngine(ctx, port, path)
+	if err != nil {
+		return err
+	}
+	return json.Unmarshal(body, out)
+}
+
+// readEngineCapacity reads one engine process's capacity. adopted is load-
+// bearing: an engine PAIR did not start was never PAIR's to interrogate, so
+// it reports no capacity surface and every counter stays nil — which is a
+// complete answer, not a failure. Engines whose surface this stage does not
+// read (Ollama, LM Studio, Strata) answer the same empty sample.
+func (e *Executor) readEngineCapacity(ctx context.Context, engine string, port int, adopted bool) (engineCapacitySample, error) {
+	if adopted {
+		slog.Debug("engine capacity not read", "engine", engine, "reason", "no capacity surface (adopted engine)")
+		return engineCapacitySample{ObservedAt: time.Now()}, nil
+	}
+	switch engine {
+	case "llamacpp":
+		return e.readLlamaCppCapacity(ctx, engine, port)
+	case "vllm":
+		return e.readVLLMCapacity(ctx, engine, port)
+	default:
+		slog.Debug("engine capacity not read", "engine", engine, "reason", "no capacity surface")
+		return engineCapacitySample{ObservedAt: time.Now()}, nil
+	}
+}
+
+// engineCapacity reads every installed engine, in registry order, and
+// publishes the result as this Executor's capacity cache. The returned error
+// is only for the sweep itself being canceled — the caller must answer 503
+// for that, because a timed-out sweep must not read as an authoritative
+// "nothing anywhere" (the modelsResult contract). An engine that answers
+// nothing simply samples as all-unknown with its entry present.
+func (e *Executor) engineCapacity(ctx context.Context) (map[string]engineCapacitySample, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	// Registry order keeps the sweep deterministic; engines unknown to the
+	// host (no state block) are skipped, and so are engines that are not
+	// installed — their absence from the map is the "not read" state.
+	samples := make(map[string]engineCapacitySample)
+	for _, name := range e.reg.Names() {
+		st, err := e.state(name)
+		if err != nil {
+			continue
+		}
+		st.mu.Lock()
+		installed, running, adopted, port := st.installed, st.running, st.adopted, st.port
+		st.mu.Unlock()
+		if !installed {
+			continue
+		}
+		if !running {
+			samples[name] = engineCapacitySample{ObservedAt: time.Now()}
+			continue
+		}
+		sample, err := e.readEngineCapacity(ctx, name, port, adopted)
+		if err != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return nil, ctxErr
+			}
+			slog.Debug("engine capacity read failed", "engine", name, "error", err)
+			sample.ObservedAt = time.Now()
+		}
+		samples[name] = sample
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	e.capacityMu.Lock()
+	e.capacity = samples
+	e.capacityMu.Unlock()
+	return samples, nil
+}
+
+// capacitySnapshot returns the last published sweep without touching any
+// engine. The copy is shallow: a published sample is never mutated.
+func (e *Executor) capacitySnapshot() map[string]engineCapacitySample {
+	e.capacityMu.Lock()
+	defer e.capacityMu.Unlock()
+	if e.capacity == nil {
+		return nil
+	}
+	return maps.Clone(e.capacity)
+}
+
+// scanGauge sums a Prometheus gauge/counter out of a /metrics text body.
+// Series carrying labels (vllm:num_requests_running{model_name="…"} 5.0) are
+// matched by their name with the label set stripped, and every matching
+// series counts. A body with no parseable match yields found=false, which
+// keeps the counter nil rather than 0.
+func scanGauge(body []byte, name string) (value float64, found bool) {
+	for line := range bytes.Lines(body) {
+		trimmed := strings.TrimSpace(string(line))
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		fields := strings.Fields(trimmed)
+		if len(fields) < 2 {
+			continue
+		}
+		metric := fields[0]
+		if brace := strings.IndexByte(metric, '{'); brace >= 0 {
+			metric = metric[:brace]
+		}
+		if metric != name {
+			continue
+		}
+		parsed, err := strconv.ParseFloat(fields[len(fields)-1], 64)
+		if err != nil {
+			continue
+		}
+		value += parsed
+		found = true
+	}
+	return value, found
+}
+
+// launchArgsIfOurs returns the remembered argv of PAIR's own launch of this
+// engine, if there is one. Only while st.proc != nil is that argv a record of
+// a command PAIR itself wrote, which is exactly when launch-flag
+// corroboration is honest.
+func (e *Executor) launchArgsIfOurs(engine string) ([]string, bool) {
+	st, err := e.state(engine)
+	if err != nil {
+		return nil, false
+	}
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if st.proc == nil {
+		return nil, false
+	}
+	return slices.Clone(st.proc.cmd.Args), true
+}
+
+func intPtr(v int) *int { return &v }

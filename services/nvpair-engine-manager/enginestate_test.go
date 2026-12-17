@@ -1,0 +1,664 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/url"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+)
+
+// The fixtures in this file are transcribed from the pinned llama.cpp build
+// b11146 (manifests/llamacpp.json), whose server source was read while writing
+// the reader, not invented:
+//
+//   - A llama-server started without a model — which is how PAIR launches it,
+//     since runtime.args carry no --model and models are loaded through the
+//     /models API — is a ROUTER (server.cpp:139). The router owns the port,
+//     and its /slots and /metrics routes are proxies that require a "model"
+//     query parameter (server.cpp:216,237,241 → server-models.cpp:1974-1986);
+//     without one they answer 400 "model name is missing from the request"
+//     (server-models.cpp:1876-1878). The running model set comes from the
+//     router's GET /models, whose rows carry status.value (server-models.cpp:
+//     2037-2110, spellings at server-models.h:52-62).
+//   - GET /slots?model=<name> answers with a BARE ARRAY of slot rows
+//     (server-task.cpp:1513-1515), each row {"id", "n_ctx", "speculative",
+//     "is_processing"} plus task keys while occupied (server-context.cpp:
+//     686-720). There is no "state" string and no "model" field on a row in
+//     this build: occupancy is the boolean is_processing, which is exactly
+//     "state != SLOT_STATE_IDLE" (server-context.cpp:466-468) — the engine's
+//     own spelling of "non-idle" (R14). A row names no model because in
+//     router mode a child process serves one model: the model attribution is
+//     the query.
+//   - The child's GET /props (reached as /props?model=<name>) reports
+//     "total_slots" and the per-slot context at
+//     default_generation_settings.n_ctx (server-context.cpp:4599-4644), and is
+//     answerable from cache while the model sleeps; GET /slots is not (the
+//     slot task queues until wake, unlike get_props and get_metrics which
+//     answer "during sleeping", server-context.cpp:4600,4658,4674). No
+//     surface of this build emits a process-wide context-pool key or a
+//     kv_unified flag, so ContextPool reads nil and per-slot context is a
+//     per-model fact.
+//   - Under --metrics the text body names gauges llamacpp:requests_processing
+//     and llamacpp:requests_deferred (server-task.cpp:1568-1603). By R13 the
+//     reader takes ONLY the deferred gauge from here; the ceiling and the
+//     in-use count are row counts of /slots, and a fixture below keeps a
+//     divergent requests_processing to prove the reader does not read it.
+
+const (
+	llamaQwen  = "qwen:7b"
+	llamaDeep  = "deepseek:r1"
+	llamaCache = "llama3.2:1b" // downloaded, never loaded
+)
+
+// modelsDoc builds the router's GET /models answer (server-models.cpp:2037-2110).
+func modelsDoc(models ...string) string {
+	var b strings.Builder
+	b.WriteString(`{"object":"list","data":[`)
+	for i, m := range models {
+		if i > 0 {
+			b.WriteString(",")
+		}
+		fmt.Fprintf(&b, `{"id":%q,"aliases":[],"tags":[],"object":"model","owned_by":"llamacpp","created":1765000000,"status":{"value":"loaded","args":["llama-server","--model","/models/%s.gguf"]},"source":"cache","can_remove":true}`, m, strings.ReplaceAll(m, ":", "-"))
+	}
+	b.WriteString("]}")
+	return b.String()
+}
+
+// modelsDocWithStatus is modelsDoc for a mix of runtimes: each model with the
+// status.value spelling the engine itself uses (server-models.h:52-62).
+func modelsDocWithStatus(statuses map[string]string, order ...string) string {
+	var b strings.Builder
+	b.WriteString(`{"object":"list","data":[`)
+	for i, m := range order {
+		if i > 0 {
+			b.WriteString(",")
+		}
+		fmt.Fprintf(&b, `{"id":%q,"aliases":[],"tags":[],"object":"model","owned_by":"llamacpp","created":1765000000,"status":{"value":%q,"args":["llama-server"]},"source":"cache","can_remove":true}`, m, statuses[m])
+	}
+	b.WriteString("]}")
+	return b.String()
+}
+
+// slotsJSON builds a bare slot array as the child of b11146 renders it
+// (server-context.cpp:686-720): occupied rows carry the task keys the real
+// rows carry, and no row names a model.
+func slotsJSON(pool, busy, nctx int) string {
+	var b strings.Builder
+	b.WriteString("[")
+	for id := range pool {
+		if id > 0 {
+			b.WriteString(",")
+		}
+		if id < busy {
+			fmt.Fprintf(&b, `{"id":%d,"n_ctx":%d,"speculative":false,"is_processing":true,"id_task":%d,"n_prompt_tokens":31,"params":{},"prompt":"hi","generated":""}`, id, nctx, 100+id)
+		} else {
+			fmt.Fprintf(&b, `{"id":%d,"n_ctx":%d,"speculative":false,"is_processing":false}`, id, nctx)
+		}
+	}
+	b.WriteString("]")
+	return b.String()
+}
+
+// childPropsJSON builds the child's GET /props document, answerable even while
+// sleeping (server-context.cpp:4599-4644, cached by server-context.cpp:4804-4814).
+func childPropsJSON(name string, totalSlots, slotCtx int, sleeping bool) string {
+	return fmt.Sprintf(`{"default_generation_settings":{"params":{},"n_ctx":%d},"total_slots":%d,"model_alias":%q,"model_path":"/models/%s.gguf","model_ftype":"Q4_K_M","modalities":{"vision":false,"video":false,"audio":false},"media_marker":"<__media__>","endpoint_slots":true,"endpoint_props":false,"endpoint_metrics":true,"ui":{},"ui_settings":{},"chat_template":"","bos_token":"<s>","eos_token":"</s>","build_info":"b11146","is_sleeping":%t,"cors_proxy_enabled":false}`, slotCtx, totalSlots, name, strings.ReplaceAll(name, ":", "-"), sleeping)
+}
+
+// metricsText builds the /metrics body with the recorded gauge names
+// (server-task.cpp:1568-1603). processing deliberately differs from the slot
+// fixture so a reader that took the in-use count from the metric fails.
+func metricsText(processing, deferred int) string {
+	return fmt.Sprintf("# HELP llamacpp:prompt_tokens_total Number of prompt tokens processed, excluding cached tokens\n"+
+		"# TYPE llamacpp:prompt_tokens_total counter\n"+
+		"llamacpp:prompt_tokens_total 1234\n"+
+		"# HELP llamacpp:requests_processing Number of requests processing\n"+
+		"# TYPE llamacpp:requests_processing gauge\n"+
+		"llamacpp:requests_processing %d\n"+
+		"# HELP llamacpp:requests_deferred Number of requests deferred\n"+
+		"# TYPE llamacpp:requests_deferred gauge\n"+
+		"llamacpp:requests_deferred %d\n", processing, deferred)
+}
+
+type capacityRoute struct {
+	status int
+	body   string
+}
+
+func ok(body string) capacityRoute { return capacityRoute{status: http.StatusOK, body: body} }
+
+func refused(status int, body string) capacityRoute {
+	return capacityRoute{status: status, body: body}
+}
+
+// capacityTransport answers loopback capacity reads from a route table. An
+// unlisted path answers 404, which is how an older engine answers a surface it
+// never served. hits records every request by path?query so a test can prove
+// the reader stayed off a surface — most importantly that it never asks a
+// sleeping model for its slots, because that request queues inside the child
+// until the model wakes.
+func capacityTransport(t *testing.T, routes map[string]capacityRoute, hits map[string]int) *http.Client {
+	t.Helper()
+	return &http.Client{Transport: healthProbeTransport(func(req *http.Request) (*http.Response, error) {
+		require.Equal(t, http.MethodGet, req.Method, "capacity reads are GETs")
+		require.Equal(t, "1", req.Header.Get(engineIdentityProbeHeader), "capacity read %s lost the identity-probe header", req.URL)
+		key := req.URL.Path
+		if q := req.URL.RawQuery; q != "" {
+			key += "?" + q
+		}
+		if hits != nil {
+			hits[key]++
+		}
+		route, found := routes[key]
+		if !found {
+			route = refused(http.StatusNotFound, `{"error":{"code":404,"message":"not found","type":"invalid_request"}}`)
+		}
+		return &http.Response{StatusCode: route.status, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(route.body))}, nil
+	})}
+}
+
+// q is the query suffix every routed capacity read carries: the router proxy
+// resolves the model name exactly as it receives it (server-models.cpp:1976).
+// Both the fixtures and the reader build it through url.Values, so the route
+// keys match whatever encoding that encoder chooses.
+func q(model string) string { return "?" + url.Values{"model": []string{model}}.Encode() }
+
+// llamaTestExecutor registers the bundled-shape manifest under a given engine
+// id with a manually managed running state, so readEngineCapacity sees what it
+// would see for a PAIR-started engine.
+func llamaTestExecutor(t *testing.T, engine string) *Executor {
+	t.Helper()
+	m := testEngineManifest(filepath.Join(t.TempDir(), "missing"+exeExt()))
+	m.Engine = engine
+	return newTestExecutor(t, m)
+}
+
+func markRunning(t *testing.T, ex *Executor, engine string, procArgs []string) {
+	t.Helper()
+	st, err := ex.state(engine)
+	require.NoError(t, err)
+	st.mu.Lock()
+	st.installed = true
+	st.running = true
+	st.healthy = true
+	st.port = 8123
+	if procArgs != nil {
+		st.proc = &managedProc{cmd: &exec.Cmd{Path: procArgs[0], Args: procArgs}}
+	}
+	st.mu.Unlock()
+}
+
+func requireReported(t *testing.T, name string, got *int, want int) {
+	t.Helper()
+	require.NotNil(t, got, "%s must be reported, not nil", name)
+	require.Equal(t, want, *got, name)
+}
+
+func requireUnknown(t *testing.T, name string, got *int) {
+	t.Helper()
+	require.Nil(t, got, "%s must stay nil (not reported), never a zero or a guess", name)
+}
+
+// engineStatusPort returns the live port of a running test engine.
+func engineStatusPort(t *testing.T, ex *Executor, engine string) EngineStatus {
+	t.Helper()
+	st, err := ex.Status(engine)
+	require.NoError(t, err, "status %s", engine)
+	require.True(t, st.Running, "%s should be running", engine)
+	return st
+}
+
+// fakeCapacityCalls reads the fake engine's per-model surface-hit counters, so
+// a test can prove which surfaces the reader touched.
+func fakeCapacityCalls(t *testing.T, ex *Executor, engine string) map[string]int {
+	t.Helper()
+	st := engineStatusPort(t, ex, engine)
+	resp, err := http.Get(fmt.Sprintf("http://127.0.0.1:%d/testctl/calls", st.Port))
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	require.Equal(t, http.StatusOK, resp.StatusCode, "GET /testctl/calls")
+	var doc struct {
+		Slots map[string]int `json:"slots"`
+		Props map[string]int `json:"props"`
+	}
+	require.NoError(t, json.NewDecoder(resp.Body).Decode(&doc))
+	out := map[string]int{}
+	for name, n := range doc.Slots {
+		out[name+" /slots"] = n
+	}
+	for name, n := range doc.Props {
+		out[name+" /props"] = n
+	}
+	return out
+}
+
+func TestReadEngineCapacity_TakesTheSlotCeilingAndUsageFromSlots(t *testing.T) {
+	ex := llamaTestExecutor(t, "llamacpp")
+	// One loaded model, 8 slot rows, 2 of them non-idle, plus a model the
+	// router lists but has not loaded: a slot read would answer 400 there,
+	// and the sweep must not ask at all. The metrics gauge says 99 requests
+	// are processing: /slots is the slot authority (R13), so the sample must
+	// read 2 from the rows, not 99 from the metric.
+	hits := map[string]int{}
+	ex.client = capacityTransport(t, map[string]capacityRoute{
+		"/models": ok(modelsDocWithStatus(map[string]string{
+			llamaQwen:  "loaded",
+			llamaCache: "downloaded",
+		}, llamaQwen, llamaCache)),
+		"/slots" + q(llamaQwen):   ok(slotsJSON(8, 2, 4096)),
+		"/metrics" + q(llamaQwen): ok(metricsText(99, 3)),
+	}, hits)
+	markRunning(t, ex, "llamacpp", nil)
+
+	sample, err := ex.readEngineCapacity(context.Background(), "llamacpp", 8123, false)
+	require.NoError(t, err)
+	require.Equal(t, 1, hits["/slots"+q(llamaQwen)], "the loaded model's slots are read once")
+	require.NotContains(t, hits, "/slots"+q(llamaCache), "a not-loaded model is not asked for slots")
+	requireReported(t, "SlotsTotal", sample.SlotsTotal, 8)
+	requireReported(t, "SlotsInUse", sample.SlotsInUse, 2)
+	requireReported(t, "QueueLength", sample.QueueLength, 3) // the only fact /metrics contributes (R13)
+
+	// No surface of b11146 reports a process-wide context pool, so the pool
+	// stays unknown while the per-slot figure is the reported 4096.
+	requireUnknown(t, "ContextPool", sample.ContextPool)
+	requireReported(t, "ContextPerSlot", sample.ContextPerSlot, 4096)
+	requireUnknown(t, "SlotsTotalArgs", sample.SlotsTotalArgs)
+
+	require.Len(t, sample.Models, 1)
+	m := sample.Models[llamaQwen]
+	require.True(t, m.Loaded)
+	requireReported(t, "Models[qwen:7b].SlotsShare", m.SlotsShare, 8)
+	requireReported(t, "Models[qwen:7b].ContextPerSlot", m.ContextPerSlot, 4096)
+	requireReported(t, "Models[qwen:7b].InFlightEngine", m.InFlightEngine, 2)
+
+	t.Run("engine facts need unanimity and never merge silently", func(t *testing.T) {
+		// Two models whose children disagree about the slot pool and about the
+		// per-slot context: the per-model facts stand, the engine-level
+		// ceiling and per-slot figure have no honest value and stay nil.
+		ex.client = capacityTransport(t, map[string]capacityRoute{
+			"/models":                 ok(modelsDoc(llamaQwen, llamaDeep)),
+			"/slots" + q(llamaQwen):   ok(slotsJSON(8, 2, 4096)),
+			"/slots" + q(llamaDeep):   ok(slotsJSON(6, 1, 2048)),
+			"/metrics" + q(llamaQwen): ok(metricsText(2, 0)),
+			"/metrics" + q(llamaDeep): ok(metricsText(1, 4)),
+		}, nil)
+		sample, err := ex.readEngineCapacity(context.Background(), "llamacpp", 8123, false)
+		require.NoError(t, err)
+		requireUnknown(t, "SlotsTotal (6 vs 8 disagree)", sample.SlotsTotal)
+		requireUnknown(t, "ContextPerSlot (2048 vs 4096 disagree)", sample.ContextPerSlot)
+		requireUnknown(t, "ContextPool", sample.ContextPool)
+		requireReported(t, "SlotsInUse", sample.SlotsInUse, 3)
+		requireReported(t, "QueueLength", sample.QueueLength, 4)
+		requireReported(t, "Models[qwen:7b].SlotsShare", sample.Models[llamaQwen].SlotsShare, 8)
+		requireReported(t, "Models[deepseek:r1].SlotsShare", sample.Models[llamaDeep].SlotsShare, 6)
+		requireReported(t, "Models[deepseek:r1].InFlightEngine", sample.Models[llamaDeep].InFlightEngine, 1)
+	})
+}
+
+func TestReadEngineCapacity_AttributesOccupiedSlotsToTheirModel(t *testing.T) {
+	ex := llamaTestExecutor(t, "llamacpp")
+	routes := map[string]capacityRoute{
+		"/models":                 ok(modelsDoc(llamaQwen, llamaDeep)),
+		"/slots" + q(llamaQwen):   ok(slotsJSON(8, 2, 4096)),
+		"/slots" + q(llamaDeep):   ok(slotsJSON(8, 1, 4096)),
+		"/metrics" + q(llamaQwen): ok(metricsText(2, 0)),
+		"/metrics" + q(llamaDeep): ok(metricsText(1, 0)),
+	}
+	ex.client = capacityTransport(t, routes, nil)
+	markRunning(t, ex, "llamacpp", nil)
+
+	first, err := ex.readEngineCapacity(context.Background(), "llamacpp", 8123, false)
+	require.NoError(t, err)
+	requireReported(t, "Models[qwen:7b].InFlightEngine", first.Models[llamaQwen].InFlightEngine, 2)
+	requireReported(t, "Models[deepseek:r1].InFlightEngine", first.Models[llamaDeep].InFlightEngine, 1)
+	requireReported(t, "SlotsInUse", first.SlotsInUse, 3)
+	// Rows carry no model field in this build; the fan-out query is what
+	// attributes each occupied row, so each model's own busy rows count only
+	// toward itself.
+	requireReported(t, "Models[qwen:7b].SlotsShare", first.Models[llamaQwen].SlotsShare, 8)
+
+	// R9: SlotsShare is an allocation. Only occupancy moves between the two
+	// reads; the model's slot share (and the engine's config facts) must not
+	// move with it, or every sweep would republish the directory.
+	routes["/slots"+q(llamaQwen)] = ok(slotsJSON(8, 5, 4096))
+	second, err := ex.readEngineCapacity(context.Background(), "llamacpp", 8123, false)
+	require.NoError(t, err)
+	requireReported(t, "Models[qwen:7b].InFlightEngine (occupancy moved)", second.Models[llamaQwen].InFlightEngine, 5)
+	requireReported(t, "SlotsInUse (occupancy moved)", second.SlotsInUse, 6)
+	requireReported(t, "Models[qwen:7b].SlotsShare (allocation is unchanged by occupancy)", second.Models[llamaQwen].SlotsShare, 8)
+	require.Equal(t, *first.SlotsTotal, *second.SlotsTotal, "SlotsTotal is config and is unchanged by occupancy")
+}
+
+func TestReadEngineCapacity_KeepsDeferredCountersSeparateFromSlotUsage(t *testing.T) {
+	ex := llamaTestExecutor(t, "llamacpp")
+	routes := map[string]capacityRoute{
+		"/models":               ok(modelsDoc(llamaQwen)),
+		"/slots" + q(llamaQwen): ok(slotsJSON(8, 2, 4096)),
+	}
+	ex.client = capacityTransport(t, routes, nil)
+	markRunning(t, ex, "llamacpp", nil)
+
+	// No /metrics at all (HTTP 404): an engine started without --metrics.
+	// The queue stays unknown while every /slots fact is still reported.
+	sample, err := ex.readEngineCapacity(context.Background(), "llamacpp", 8123, false)
+	require.NoError(t, err)
+	requireUnknown(t, "QueueLength", sample.QueueLength)
+	requireReported(t, "SlotsTotal", sample.SlotsTotal, 8)
+	requireReported(t, "SlotsInUse", sample.SlotsInUse, 2)
+	requireReported(t, "Models[qwen:7b].InFlightEngine", sample.Models[llamaQwen].InFlightEngine, 2)
+
+	// The refusal b11146 answers with while started without --metrics:
+	// "This server does not support metrics endpoint. Start it with
+	// `--metrics`" (server-context.cpp:4669-4671) — same unknown, no opinion.
+	routes["/metrics"+q(llamaQwen)] = refused(http.StatusBadRequest, `{"error":{"code":400,"message":"This server does not support metrics endpoint. Start it with `+"`--metrics`"+`","type":"not_supported"}}`)
+	sample, err = ex.readEngineCapacity(context.Background(), "llamacpp", 8123, false)
+	require.NoError(t, err)
+	requireUnknown(t, "QueueLength", sample.QueueLength)
+	requireReported(t, "SlotsInUse", sample.SlotsInUse, 2)
+
+	// /metrics answers but names none of the recorded gauges: a body nothing
+	// decodes must not become a zero.
+	routes["/metrics"+q(llamaQwen)] = ok("# a metrics body from some other engine\nother_gauge{kind=\"none\"} 5\n")
+	sample, err = ex.readEngineCapacity(context.Background(), "llamacpp", 8123, false)
+	require.NoError(t, err)
+	requireUnknown(t, "QueueLength", sample.QueueLength)
+	requireReported(t, "SlotsInUse", sample.SlotsInUse, 2)
+}
+
+func TestReadEngineCapacity_LeavesAllCapacityUnknownForAnAdoptedOllama(t *testing.T) {
+	ex := llamaTestExecutor(t, "ollama")
+	hits := map[string]int{}
+	ex.client = capacityTransport(t, nil, hits)
+
+	sample, err := ex.readEngineCapacity(context.Background(), "ollama", 11434, true)
+	require.NoError(t, err, "unknown is a valid answer, not a failure")
+	requireUnknown(t, "SlotsTotal", sample.SlotsTotal)
+	requireUnknown(t, "SlotsInUse", sample.SlotsInUse)
+	requireUnknown(t, "QueueLength", sample.QueueLength)
+	requireUnknown(t, "ContextPool", sample.ContextPool)
+	requireUnknown(t, "ContextPerSlot", sample.ContextPerSlot)
+	requireUnknown(t, "SlotsTotalArgs", sample.SlotsTotalArgs)
+	require.Empty(t, sample.Models)
+	require.False(t, sample.ObservedAt.IsZero())
+	require.Empty(t, hits, "an adopted engine is nobody's to interrogate: no capacity read is attempted at all")
+
+	// Not adopted either: Ollama has no capacity surface, so the answer is
+	// the same empty sample and it still is not an error.
+	sample, err = ex.readEngineCapacity(context.Background(), "ollama", 11434, false)
+	require.NoError(t, err)
+	requireUnknown(t, "SlotsTotal", sample.SlotsTotal)
+	require.Empty(t, sample.Models)
+	require.Empty(t, hits, "no capacity read is attempted for an engine with no capacity surface")
+}
+
+// captureDebug collects Debug records so a test can require the corroboration
+// log exists and names both sources.
+type captureDebug struct {
+	mu   sync.Mutex
+	recs []string
+}
+
+func (c *captureDebug) Enabled(context.Context, slog.Level) bool { return true }
+
+func (c *captureDebug) Handle(_ context.Context, r slog.Record) error {
+	var b strings.Builder
+	b.WriteString(r.Message)
+	r.Attrs(func(a slog.Attr) bool {
+		fmt.Fprintf(&b, " %s=%s", a.Key, a.Value)
+		return true
+	})
+	c.mu.Lock()
+	c.recs = append(c.recs, b.String())
+	c.mu.Unlock()
+	return nil
+}
+
+func (c *captureDebug) WithAttrs([]slog.Attr) slog.Handler { return c }
+func (c *captureDebug) WithGroup(string) slog.Handler      { return c }
+
+func (c *captureDebug) matching(parts ...string) []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var out []string
+	for _, rec := range c.recs {
+		all := true
+		for _, p := range parts {
+			if !strings.Contains(rec, p) {
+				all = false
+				break
+			}
+		}
+		if all {
+			out = append(out, rec)
+		}
+	}
+	return out
+}
+
+func TestReadEngineCapacity_CorrobatesTheSlotCeilingFromLaunchArgsWhenTheProcessIsOurs(t *testing.T) {
+	ex := llamaTestExecutor(t, "llamacpp")
+	// PAIR's own remembered argv says --parallel 4; the engine's rows say 8.
+	// Neither merges into the other: argv lands in SlotsTotalArgs, /slots in
+	// SlotsTotal, and one slog.Debug names both.
+	markRunning(t, ex, "llamacpp", []string{"/opt/llama-server", "--sleep-idle-seconds", "300", "--metrics", "--host", "127.0.0.1", "--port", "8123", "--cors-origins", "", "--parallel", "4"})
+	ex.client = capacityTransport(t, map[string]capacityRoute{
+		"/models":                 ok(modelsDoc(llamaQwen)),
+		"/slots" + q(llamaQwen):   ok(slotsJSON(8, 2, 4096)),
+		"/metrics" + q(llamaQwen): ok(metricsText(2, 1)),
+	}, nil)
+
+	captured := &captureDebug{}
+	previousLogger := slog.Default()
+	slog.SetDefault(slog.New(captured))
+	t.Cleanup(func() { slog.SetDefault(previousLogger) })
+
+	sample, err := ex.readEngineCapacity(context.Background(), "llamacpp", 8123, false)
+	require.NoError(t, err)
+	requireReported(t, "SlotsTotal (from /slots rows)", sample.SlotsTotal, 8)
+	requireReported(t, "SlotsTotalArgs (from remembered argv)", sample.SlotsTotalArgs, 4)
+	require.Len(t, captured.matching("slots_total", "8", "slots_total_args", "4"), 1,
+		"exactly one debug record must name both ceilings, got: %v", captured.recs)
+
+	// When the process is not PAIR's, argv is nobody's claim: the ceiling
+	// stays uncorroborated rather than borrowed from an unknown source.
+	st, err := ex.state("llamacpp")
+	require.NoError(t, err)
+	st.mu.Lock()
+	st.proc = nil
+	st.mu.Unlock()
+	sample, err = ex.readEngineCapacity(context.Background(), "llamacpp", 8123, false)
+	require.NoError(t, err)
+	requireReported(t, "SlotsTotal", sample.SlotsTotal, 8)
+	requireUnknown(t, "SlotsTotalArgs (the process is not ours)", sample.SlotsTotalArgs)
+}
+
+func TestEngineCapacity_DoesNotReportZeroWhenAnEngineReadFails(t *testing.T) {
+	ex := llamaTestExecutor(t, "llamacpp")
+	markRunning(t, ex, "llamacpp", nil)
+	ex.client = capacityTransport(t, nil, nil) // every read answers 404
+
+	samples, err := ex.engineCapacity(context.Background())
+	require.NoError(t, err, "an engine that answers nothing is an unknown answer, not a failed sweep")
+	sample, found := samples["llamacpp"]
+	require.True(t, found, "an installed engine keeps its entry; absence would mean not-read")
+	requireUnknown(t, "SlotsTotal", sample.SlotsTotal)
+	requireUnknown(t, "SlotsInUse", sample.SlotsInUse)
+	requireUnknown(t, "QueueLength", sample.QueueLength)
+	requireUnknown(t, "ContextPool", sample.ContextPool)
+	requireUnknown(t, "ContextPerSlot", sample.ContextPerSlot)
+	requireUnknown(t, "SlotsTotalArgs", sample.SlotsTotalArgs)
+	for name, m := range sample.Models {
+		requireUnknown(t, "Models["+name+"].SlotsShare", m.SlotsShare)
+		requireUnknown(t, "Models["+name+"].ContextPerSlot", m.ContextPerSlot)
+		requireUnknown(t, "Models["+name+"].InFlightEngine", m.InFlightEngine)
+	}
+
+	// The cached copy serves what the last successful sweep found, and the
+	// sweep's cancellation is an error the handler answers 503 with rather
+	// than an authoritative empty.
+	require.Len(t, ex.capacitySnapshot(), 1)
+	canceled, cancel := context.WithCancel(context.Background())
+	cancel()
+	samples, err = ex.engineCapacity(canceled)
+	require.Error(t, err, "a canceled sweep is a failed sweep")
+	require.Nil(t, samples, "a canceled sweep publishes nothing")
+	require.Len(t, ex.capacitySnapshot(), 1, "the cache keeps the last completed sweep")
+}
+
+func TestReadEngineCapacity_TakesVLLMUsageFromMetricsAndTheCeilingFromLaunchArgs(t *testing.T) {
+	ex := llamaTestExecutor(t, "vllm")
+	// The honest asymmetry: for vLLM the ceiling is PAIR's own claim (only
+	// ever known when PAIR wrote --max-num-seqs itself) while the usage is
+	// the engine's. vLLM publishes no /slots.
+	markRunning(t, ex, "vllm", []string{"/opt/venv/bin/vllm", "serve", "--model", "/models/qwen", "--max-num-seqs", "256"})
+	ex.client = capacityTransport(t, map[string]capacityRoute{
+		"/metrics": ok("# TYPE vllm:num_requests_running gauge\n" +
+			"vllm:num_requests_running{model_name=\"qwen\"} 5.0\n" +
+			"# TYPE vllm:num_requests_waiting gauge\n" +
+			"vllm:num_requests_waiting 2.0\n" +
+			"# TYPE vllm:gpu_cache_usage_perc gauge\n" +
+			"vllm:gpu_cache_usage_perc{model_name=\"qwen\"} 0.73\n"),
+	}, nil)
+
+	sample, err := ex.readEngineCapacity(context.Background(), "vllm", 8000, false)
+	require.NoError(t, err)
+	requireReported(t, "SlotsTotal (PAIR's own launch claim)", sample.SlotsTotal, 256)
+	requireReported(t, "SlotsInUse (the engine's)", sample.SlotsInUse, 5)
+	requireReported(t, "QueueLength", sample.QueueLength, 2)
+	requireUnknown(t, "SlotsTotalArgs (argv is the ceiling's only source here, not a corroboration)", sample.SlotsTotalArgs)
+	requireUnknown(t, "ContextPool (VRAM occupancy never ranks)", sample.ContextPool)
+	requireUnknown(t, "ContextPerSlot", sample.ContextPerSlot)
+	require.Empty(t, sample.Models, "the vLLM sweep reads no model inventory")
+}
+
+func TestReadEngineCapacity_LeavesVLLMCeilingUnknownWhenTheProcessIsNotOurs(t *testing.T) {
+	ex := llamaTestExecutor(t, "vllm")
+	markRunning(t, ex, "vllm", nil) // running, but no process handle: not PAIR's launch
+	ex.client = capacityTransport(t, map[string]capacityRoute{
+		"/metrics": ok("vllm:num_requests_running{model_name=\"qwen\"} 5.0\nvllm:num_requests_waiting 2.0\n"),
+	}, nil)
+
+	sample, err := ex.readEngineCapacity(context.Background(), "vllm", 8000, false)
+	require.NoError(t, err)
+	requireUnknown(t, "SlotsTotal (PAIR never wrote a ceiling for someone else's process)", sample.SlotsTotal)
+	requireReported(t, "SlotsInUse (the engine still answers)", sample.SlotsInUse, 5)
+	requireReported(t, "QueueLength (the engine still answers)", sample.QueueLength, 2)
+}
+
+// TestReadEngineCapacity_ReadsTheFakeEngineServingItsRecordedRouterShape drives
+// the reader against the fake engine process itself, now rewritten to answer
+// in the shapes recorded from b11146. It is the end-to-end proof that reader
+// and fake agree with the engine, not merely with each other, and it pins that
+// a capacity sweep never asks a sleeping model for slots — that request
+// queues in the real child until the model wakes, which would defeat
+// --sleep-idle-seconds.
+func TestReadEngineCapacity_ReadsTheFakeEngineServingItsRecordedRouterShape(t *testing.T) {
+	m := testEngineManifest(fakeEngineBin)
+	m.Engine = "llamacpp"
+	ex := newTestExecutor(t, m)
+	t.Cleanup(func() { _ = ex.Stop("llamacpp") })
+	require.NoError(t, ex.Start(context.Background(), "llamacpp"), "start")
+	setEngineState(t, ex, "llamacpp", map[string]any{
+		"known":   true,
+		"metrics": true,
+		"models": []map[string]any{
+			{"name": llamaQwen, "status": "loaded", "slots": 8, "busy": 2, "n_ctx": 4096, "deferred": 3},
+			{"name": llamaDeep, "status": "sleeping", "slots": 8, "busy": 0, "n_ctx": 2048, "deferred": 0},
+			{"name": llamaCache, "status": "downloaded", "slots": 0, "busy": 0, "n_ctx": 0, "deferred": 0},
+		},
+	})
+	st := engineStatusPort(t, ex, "llamacpp")
+
+	sample, err := ex.readEngineCapacity(context.Background(), "llamacpp", st.Port, false)
+	require.NoError(t, err)
+	requireReported(t, "SlotsTotal", sample.SlotsTotal, 8)
+	requireReported(t, "SlotsInUse", sample.SlotsInUse, 2)
+	requireReported(t, "QueueLength", sample.QueueLength, 3)
+	requireUnknown(t, "ContextPool", sample.ContextPool)
+	requireUnknown(t, "ContextPerSlot", sample.ContextPerSlot) // 4096 vs 2048, no honest engine value
+	requireReported(t, "Models[qwen:7b].SlotsShare", sample.Models[llamaQwen].SlotsShare, 8)
+	requireReported(t, "Models[qwen:7b].InFlightEngine", sample.Models[llamaQwen].InFlightEngine, 2)
+	requireReported(t, "Models[qwen:7b].ContextPerSlot", sample.Models[llamaQwen].ContextPerSlot, 4096)
+	// The sleeping model answers from its cached props without being woken,
+	// states its allocation, and reports its in-flight count as the zero the
+	// sleep itself implies (sleep is reached only while idle).
+	requireReported(t, "Models[deepseek:r1].SlotsShare", sample.Models[llamaDeep].SlotsShare, 8)
+	requireReported(t, "Models[deepseek:r1].ContextPerSlot", sample.Models[llamaDeep].ContextPerSlot, 2048)
+	requireReported(t, "Models[deepseek:r1].InFlightEngine (sleeping is reported idle)", sample.Models[llamaDeep].InFlightEngine, 0)
+	require.NotContains(t, sample.Models, llamaCache, "a downloaded-but-never-loaded model has no reported capacity")
+
+	calls := fakeCapacityCalls(t, ex, "llamacpp")
+	require.Equal(t, 1, calls["qwen:7b /slots"], "the loaded model's slots are read")
+	require.NotContains(t, calls, "deepseek:r1 /slots", "the sleeping model is never asked for slots: that request would queue until it wakes")
+	require.Equal(t, 1, calls["deepseek:r1 /props"], "the sleeping model's cached props are read instead")
+}
+
+func TestReadEngineCapacity_TreatsAMissingMetricsEndpointAsNoOpinion(t *testing.T) {
+	// Confirmed against the process rather than a fixture: the fake answers
+	// the recorded refusal while metrics are off, exactly as a llama.cpp
+	// started without --metrics does.
+	m := testEngineManifest(fakeEngineBin)
+	m.Engine = "llamacpp"
+	ex := newTestExecutor(t, m)
+	t.Cleanup(func() { _ = ex.Stop("llamacpp") })
+	require.NoError(t, ex.Start(context.Background(), "llamacpp"), "start")
+	setEngineState(t, ex, "llamacpp", map[string]any{
+		"known":   true,
+		"metrics": false,
+		"models":  []map[string]any{{"name": llamaQwen, "status": "loaded", "slots": 4, "busy": 1, "n_ctx": 2048, "deferred": 9}},
+	})
+	st := engineStatusPort(t, ex, "llamacpp")
+
+	sample, err := ex.readEngineCapacity(context.Background(), "llamacpp", st.Port, false)
+	require.NoError(t, err)
+	requireUnknown(t, "QueueLength", sample.QueueLength)
+	requireReported(t, "SlotsTotal", sample.SlotsTotal, 4)
+	requireReported(t, "SlotsInUse", sample.SlotsInUse, 1)
+}
+
+// TestLlamaCppLaunchArgs_IncludeTheMetricsFlagPAIRCannotAskTheUserToRemove
+// pins the accepted trade for the deferred-request depth: --metrics is part
+// of the assembled launch of every PAIR-started llama.cpp (and inherited by
+// every model child, since the router seeds each child's preset from the
+// router's own argv — server-models.cpp:585,726), it is fixed so the operator
+// cannot remove it, and it is invisible in the editable launch text so the
+// launch box does not display a flag they cannot remove.
+func TestLlamaCppLaunchArgs_IncludeTheMetricsFlagPAIRCannotAskTheUserToRemove(t *testing.T) {
+	reg := loadWithOverrides(t, t.TempDir())
+	manifest, ok := reg.Get("llamacpp")
+	require.True(t, ok, "missing bundled llama.cpp manifest")
+	platform, ok := manifest.HostPlatform()
+	require.True(t, ok, "llama.cpp must support the host platform")
+	require.NotNil(t, platform.Runtime.EditableLaunch)
+	require.Equal(t, []string{"--sleep-idle-seconds", "300", "--metrics"}, platform.Runtime.EditableLaunch.FixedArgs,
+		"--metrics must be fixed so the operator cannot remove the surface the queue length is read from")
+
+	vars := map[string]string{"host": "127.0.0.1", "port": "12345", "install_dir": "/test path", "models_dir": "/test models"}
+	bin, err := resolvePlaceholders(platform.Runtime.Bin, vars)
+	require.NoError(t, err)
+	launch, err := resolveProcessLaunch(platform.Runtime, bin, vars, false)
+	require.NoError(t, err)
+	require.Contains(t, launch.Args, "--metrics", "assembled args of a managed llama.cpp must carry --metrics: %v", launch.Args)
+
+	// The operator-visible editable text is the assembled args minus the
+	// fixed prefix: --metrics must not appear there, while the editable
+	// facts must.
+	text, err := launch.argumentText(platform.Runtime.EditableLaunch)
+	require.NoError(t, err)
+	require.NotContains(t, text, "--metrics", "the editable launch box must not show a flag the operator cannot remove: %s", text)
+	require.NotContains(t, text, "--sleep-idle-seconds", "idle policy stays hidden as before: %s", text)
+	require.Contains(t, text, "--host 127.0.0.1", "editable facts stay visible: %s", text)
+}

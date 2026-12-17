@@ -119,10 +119,16 @@ loading is provided by the PAIR proxy endpoint.
   `GET /api/ps`, LM Studio filters nonempty `loaded_instances` from
   `GET /api/v1/models`, and llama.cpp matches nested `status.value == loaded`
   records from `GET /models`.
-- The bundled llama.cpp launch fixes `--sleep-idle-seconds 300`: after five
+- The bundled llama.cpp launch fixes `--sleep-idle-seconds 300` and
+  `--metrics`: after five
   minutes without inference work, a loaded model releases its model and
   KV-cache memory and wakes on the next request. The router child remains alive
-  and can retain a residual backend GPU context. Its readiness probe requires
+  and can retain a residual backend GPU context. `--metrics` is fixed because
+  each model's `llamacpp:requests_deferred` gauge is the only source of the
+  deferred-request count; it is inherited by every router child (the router
+  seeds each child's preset from its own argv) and reaches it only through the
+  per-model `/metrics?model=<name>` proxy. Neither fixed flag appears in the
+  operator-editable launch text. Its readiness probe requires
   `/props` to report `role:"router"`; a single-model listener is incompatible
   and must not be started or adopted because its `/models` contract does not
   expose router residency state.
