@@ -711,6 +711,21 @@ a transient blip reject a real owner and answer `502` with zero upstream dials).
 subtests, and pin the blip case explicitly: a node whose capacity record has `Models: null` must still be
 dispatched to on the strength of `EngineModels`.
 
+**Ruling R40 — Task 9 must attribute capacity by host UUID when it reads the relay directory, because that
+directory can hold two entries for one host.** Found by Task 8's review while it traced precedence. When a
+cloned peer claim of this host's own UUID is refused, the store slot (keyed by UUID) keeps one record, but
+`relay.Directory` is keyed by `DiscoveryRecordID` and ends up holding a second entry whose `HostUUID` is this
+host's and whose capacity map is the carried-through local answer. The client store cannot express that twin;
+the relay can, and **the proxy consumes the relay**. So once Task 9 makes the owner gate read capacity, the
+clone's record would present this host's capacity at the clone's address — attributed to a machine that never
+reported it. Pre-existing for name and IP, which nothing acts on; new for capacity, which is exactly what the
+gate acts on. Requirements: decide deliberately how the overlay dedupes or attributes when two relay entries
+share a `HostUUID` (prefer the record whose identity is `Local`/`Pinned` for this host, or drop the duplicate —
+state which and why), and pin it with a test that puts both entries in front of the gate and asserts the model
+is owned by one address, not two. Do not solve this by making Task 8 refuse the whole clone record: the review
+established that refusing only capacity is correct, because every other field on that record is legitimately
+the peer's own update path.
+
 **Ruling R38 — Task 9's proxy overlay must store every received capacity record and use `EqualConfig` only to
 decide whether to *act*, never whether to *keep*.** This is R36 wearing a different hat, and the plan's own
 Task 9 interface line invites the bug: "`nodeEqual` compares `Capacity.EqualConfig`". `EqualConfig` ignores
