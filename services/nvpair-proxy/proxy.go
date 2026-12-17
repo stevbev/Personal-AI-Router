@@ -2656,51 +2656,6 @@ func capacityRows(n Node) []noderec.ModelEntry {
 	return n.Capacity.Models
 }
 
-// nodeSlotCeiling reports how many requests this node's engine admits for one
-// model, when it reports a ceiling at all. Spec §6.2: the ceiling is stated at two
-// scopes at once and the smaller binds — llama.cpp and vLLM size one pool for the
-// whole process (-np, --max-num-seqs) and hand each model that whole pool as its
-// share, while Ollama and LM Studio size each model on its own. Taking only the
-// per-model share over-admits: one llama.cpp process with -np 4 serving two models
-// would look like it had four free slots each, PAIR would put eight requests
-// against four slots, and the engine would defer the surplus silently.
-//
-// The bool is the absence rule the rest of this stage keeps: false means the engine
-// gave no ceiling, which is "unbounded, no opinion", never zero. A reported zero
-// would travel as a reported zero — this helper relays what the engine stated and
-// repairs nothing, so a producer that ever states a nonsense count is fixed at the
-// producer rather than quietly overwritten here.
-//
-// Not yet wired into placement: saturation is a later task, and until it is, no
-// routing decision reads a ceiling.
-func nodeSlotCeiling(p engineProfile, n Node, model string) (int, bool) {
-	if n.Capacity == nil {
-		return 0, false
-	}
-	requested := p.normalizeModel(model)
-	if requested == "" {
-		return 0, false
-	}
-	ceiling := 0
-	stated := false
-	if total := n.Capacity.SlotsTotal; total != nil {
-		ceiling, stated = *total, true
-	}
-	for _, entry := range n.Capacity.Models {
-		if p.normalizeModel(entry.Name) != requested {
-			continue
-		}
-		if share := entry.SlotsShare; share != nil && (!stated || *share < ceiling) {
-			ceiling, stated = *share, true
-		}
-		break
-	}
-	if !stated {
-		return 0, false
-	}
-	return ceiling, true
-}
-
 // isSelfTarget reports whether u points back at this proxy's own listener.
 // nodeURL has already rewritten local-interface addresses to 127.0.0.1, so a
 // loopback host on our own port is us.
