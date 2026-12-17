@@ -32,6 +32,21 @@ func (inv modelInventory) applyTo(node *noderec.DirectoryNode) {
 	node.Aliases = inv.aliases
 }
 
+// capacitySample carries one engine-manager capacity document and, for remote
+// responses, the certificate that answered, so the authenticated peer path can
+// recheck the pin before the directory write — the same carrier shape
+// modelInventory uses for the same reason. byEngine is exactly what the decoder
+// produced from the {"engines":{…}} body: absent keys mean engines nobody
+// read, nil model lists mean inventories not read, and nothing here fills
+// either in. Turning a nil into an empty list would rewrite "no opinion, keep
+// what you knew" into the authoritative "this engine serves nothing", and an
+// owner gate that believed it would answer every request for a model this node
+// does own with a local 502.
+type capacitySample struct {
+	byEngine    map[string]noderec.EngineCapacity
+	certificate *x509.Certificate
+}
+
 // hostKey identifies address memory for one record and service. Node-info uses
 // discovery record IDs to keep candidates separate from verified peers; model
 // reads use the canonical host UUID. Each service remembers its own working IP.

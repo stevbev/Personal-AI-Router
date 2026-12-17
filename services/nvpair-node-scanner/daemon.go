@@ -139,6 +139,11 @@ type daemon struct {
 	// record, including after its UUID changes. Guarded by peerMu. Remote models
 	// stay in the directory.
 	localModels modelInventory
+	// localCapacity preserves this host's own engine-manager capacity records
+	// when publication rebuilds the local record, on the same peerMu-guarded
+	// cache-after-apply contract as localModels. Remote capacity stays in the
+	// directory.
+	localCapacity map[string]noderec.EngineCapacity
 
 	// activityMu guards lastActivityAt, when each peer was last seen returning
 	// inference response bytes to one of this node's proxies (keyed by hostUuid,
@@ -163,6 +168,13 @@ type daemon struct {
 	// memory so unauthenticated endpoints cannot delay verified telemetry.
 	previewRetries telemetryRetryGate
 	previewHosts   hostMemory
+	// The engine-manager capacity fetch rides the telemetry loop's tick but owns
+	// its retry gate and address memory, independent of the telemetry and models
+	// gates for exactly the reason that existing pair is independent: a slow or
+	// failing capacity endpoint must not back off node-info telemetry, and vice
+	// versa, and each remembers the address that worked for its own reads.
+	capacityRetries telemetryRetryGate
+	capacityHosts   hostMemory
 
 	// observedMu guards observed, this host's own addresses that remote peers
 	// have actually connected to. nvpair-node-info sees those connections and the
@@ -1135,6 +1147,16 @@ func (d *daemon) publishSelfLocked() {
 	defer d.peerMu.Unlock()
 	if node.HasService(noderec.ServiceEngineManager) {
 		d.localModels.applyTo(&node)
+		// Publication rebuilds this record wholesale, so the capacity the 2 s
+		// loop fetched must be folded back on the same cached-answer contract
+		// as the models — otherwise a service registration blanks this host's
+		// own capacity until the next fetch, and the owner gate downstream
+		// reads that blank as "no record". A nil cache means no fetch has been
+		// accepted since this record was rebuilt, which is stated by leaving
+		// the field nil, not by inventing an empty map.
+		if d.localCapacity != nil {
+			node.CapacityByEngine = d.localCapacity
+		}
 	}
 
 	method := noderec.NotifyNodeUpdated
@@ -1381,9 +1403,10 @@ func telemetryIntervalForNode(hostUUID string) time.Duration {
 	return telemetryRefreshInterval + time.Duration(offsetMillis)*time.Millisecond
 }
 
-// runTelemetryLoop dispatches compact scheduler telemetry on a fixed cadence.
-// Requests may span ticks, but telemetryRetries excludes another request for
-// the same node and the loop-owned semaphore bounds total active work. Shutdown
+// runTelemetryLoop dispatches compact scheduler telemetry and engine-manager
+// capacity reads on a fixed cadence. Requests may span ticks, but
+// telemetryRetries and capacityRetries each exclude another request for the
+// same node and the loop-owned semaphore bounds total active work. Shutdown
 // cancels and drains every worker before returning.
 func (d *daemon) runTelemetryLoop(ctx context.Context, interval time.Duration) {
 	ticker := time.NewTicker(interval)
@@ -1396,7 +1419,11 @@ func (d *daemon) runTelemetryLoop(ctx context.Context, interval time.Duration) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			d.dispatchTelemetry(ctx, time.Now(), sem, &workers)
+			now := time.Now()
+			d.dispatchTelemetry(ctx, now, sem, &workers)
+			// Capacity rides the same jittered 2 s tick and the same bounded,
+			// drainable workers, but claims itself through its own gate.
+			d.dispatchCapacity(ctx, now, sem, &workers)
 		}
 	}
 }
@@ -1574,12 +1601,14 @@ func (d *daemon) refreshNodeModels(target noderec.DirectoryNode) bool {
 // re-discovery re-probes from scratch rather than resurrecting stale metrics.
 func (d *daemon) forget(hostUUID string) {
 	d.telemetryRetries.forget(hostUUID)
+	d.capacityRetries.forget(hostUUID)
 	if d.dir != nil {
 		if node, present := d.dir.get(hostUUID); present {
 			d.enrichHosts.forget(hostKey{recordKey: node.DiscoveryRecordID, service: noderec.ServiceNodeInfo})
 		}
 	}
 	d.enrichHosts.forget(hostKey{recordKey: hostUUID, service: noderec.ServiceEngineManager})
+	d.capacityHosts.forget(hostKey{recordKey: hostUUID, service: noderec.ServiceEngineManager})
 	d.infoMu.Lock()
 	delete(d.nodeInfoStatus, hostUUID)
 	d.infoMu.Unlock()

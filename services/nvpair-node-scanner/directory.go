@@ -115,9 +115,9 @@ func directoryKey(n noderec.DirectoryNode) string {
 }
 
 // promote atomically replaces the authenticated discovery with its peer record.
-// Model and alias fields survive only while their authenticated source remains
-// unchanged: they arrived on the same engine-manager fetch, so they enter and
-// age together.
+// Model, alias, and capacity fields survive only while their authenticated
+// source remains unchanged: they all come from the same engine-manager
+// endpoint, so they enter and age together.
 func (d *directory) promote(candidateID string, n noderec.DirectoryNode) (removed noderec.DirectoryNode, discovered, changed bool) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -129,6 +129,15 @@ func (d *directory) promote(candidateID string, n noderec.DirectoryNode) (remove
 			n.Models, n.ModelsByEngine, n.LoadedByEngine = old.Models, old.ModelsByEngine, old.LoadedByEngine
 			n.DownloadedByEngine = old.DownloadedByEngine
 			n.Aliases = old.Aliases
+			// Capacity arrives from that same endpoint on its own 2 s fetch,
+			// and promote runs on every verified peer-info sample: a record
+			// that did not carry the field forward would erase the capacity
+			// the last fetch wrote seconds ago, so the scheduler would watch
+			// an engine report capacity, then not, over and over — worse than
+			// never having it. It drops with the inventories when the source
+			// changed, because one endpoint's answer does not describe a
+			// different port.
+			n.CapacityByEngine = old.CapacityByEngine
 		}
 		n.LastSeen = old.LastSeen
 	}
@@ -256,6 +265,44 @@ func (d *directory) applyModels(hostUUID, ip string, emPort int, inventory model
 	inventory.applyTo(&n)
 	d.nodes[hostUUID] = n
 	return n, true, true
+}
+
+// applyCapacity atomically replaces one node's whole per-engine capacity map
+// from a completed /v1/engine-state fetch, under the same guard as applyModels:
+// the node must still exist AND still advertise the same engine-manager ip+port
+// the fetch targeted, so an in-flight result can never resurrect a removed node
+// or overwrite one that has since been re-addressed. The capacity fetch is the
+// only writer of the field, so the map replaces wholesale — a record is always
+// one sweep's answer, never a merge — and every state the decoder produced
+// travels untouched: an absent engine key, a nil model list, and an empty one
+// all keep meaning different things on the other side.
+//
+// changed reports whether the directory must republish: it compares the stored
+// and updated records with DirectoryNode.Equals, which compares capacity
+// records by EngineCapacity.EqualConfig, so a slot-ceiling or per-row
+// allocation change fires and queue or slot-usage drift — including the
+// receipt stamp every fetch advances — stays silent.
+//
+// ok == false means the result is stale (node gone or re-addressed) and the
+// caller must not cache or emit it.
+func (d *directory) applyCapacity(hostUUID, ip string, emPort int, samples map[string]noderec.EngineCapacity) (node noderec.DirectoryNode, changed, ok bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	n, present := d.nodes[hostUUID]
+	if !present {
+		return noderec.DirectoryNode{}, false, false
+	}
+	em, has := n.Services[noderec.ServiceEngineManager]
+	if !has || n.IP != ip || em.Port != emPort {
+		return n, false, false
+	}
+	updated := n
+	updated.CapacityByEngine = samples
+	if n.Equals(updated) {
+		return n, false, true
+	}
+	d.nodes[hostUUID] = updated
+	return updated, true, true
 }
 
 // sameByEngine reports whether two per-engine model maps are semantically equal:
