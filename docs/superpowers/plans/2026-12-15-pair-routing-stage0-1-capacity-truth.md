@@ -504,6 +504,39 @@ git commit -s -m "feat(shared): carry per-engine capacity on the directory node"
 
 ## Task 7: Fetch a Peer's Capacity on the Scanner's Two-Second Loop
 
+**Two defects found by the controller reading `cc250186` (rulings R36 and R37) — both from mirroring
+`applyModels`/`dispatchTelemetry`'s *shape* while their *meaning* differs. Both bind this task's fix round.**
+
+`applyModels` may skip the store when nothing changed, because every field it writes is a config fact — if
+nothing differs there is nothing to store. Capacity is different: its counters are the payload. Gating the
+**store** on `DirectoryNode.Equals` (which delegates capacity to the config-only `EqualConfig`) therefore
+discards every counter-only update: `slotsInUse`, `queueLength`, `inFlightEngine` and `observedAtUnix` freeze
+at the last config change. Publication silence and storage are two different decisions, and only one comparator
+is qualified to make each.
+
+**Ruling R36 — store always; publish on any capacity difference including `observedAtUnix`; leave
+`DirectoryNode.Equals` counter-blind.** `applyCapacity` writes the fetched map on every valid sweep and
+returns `changed` for the publication decision only, computed from a comparison that includes the counters and
+the sample's timestamp. `DirectoryNode.Equals` keeps ignoring utilization-class values, because it also serves
+announcement dedup, `promote`, and change detection where load must not churn. Two comparisons, two names, two
+purposes — deliberate, like R27's opposite retention modes. The timestamp is *not* noise: there is no periodic
+directory resync (the broker pushes `discovery:nodes-changed` only on events, `broker.go:1281`, `:2511`), so
+publication cadence is the only freshness mechanism, and a consumer's 10 s window is checked against
+`observedAtUnix`. Publishing it every sweep is what makes a frozen producer **detectable** at the consumer —
+which is exactly the failure mode this defect created. Excluding it would remove the one signal that catches a
+stalled capacity path.
+
+**Ruling R37 — the retry gate's `ok` means "the fetch worked", never "the directory changed".**
+`refreshNodeTelemetryCandidates` returns true on a successful read; `refreshNodeCapacityOnce` returned
+`changed`. Since `finish(ok=false)` increments `consecutiveFailures` and sets `retryAt = now +
+telemetryRetryDelay(n)`, a healthy busy node whose only movement is counters was scored a failure and driven
+into exponential backoff **because the cluster was working** — fetches back off to the maximum delay and
+effectively stop. Return validity, not change.
+
+Cost of R36, accepted and measured later: every capacity-bearing node republishes every 2 s while its
+engine answers, so the broker fans a full snapshot out on that cadence. Task 14 must report directory
+notification volume; Task 12's desktop merge must treat a capacity-only update as non-rendering churn.
+
 **`promote()` will silently destroy everything this task writes (ruling R33, found by reading `directory.go`
 before dispatch).** `directory.promote` replaces the stored record wholesale and preserves the fetched
 inventories by naming them **one at a time**, gated on `sameModelSource(old, n)`:
