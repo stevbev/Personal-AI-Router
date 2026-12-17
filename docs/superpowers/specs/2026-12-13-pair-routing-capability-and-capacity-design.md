@@ -394,7 +394,9 @@ matches `role: "router"`. Two consequences bind every reader:
    /models` and then read `/slots?model=X` and `/metrics?model=X` per model. A `/slots` row is
    `{"id","n_ctx","speculative","is_processing"}` plus task keys when occupied — a **bare array**, no
    `{"slots": …}` envelope, no `state` string and no `model` field, so attribution comes from the
-   query you sent, never from the row.
+   query you sent, never from the row. Note that the "this endpoint can be accessed during sleeping"
+   comment at `server-context.cpp:4658` belongs to `/health`, not to `/slots` — `/slots` is the one
+   capacity surface that is *not* sleeping-safe (consequence 2 below).
 2. **Reading capacity must never wake a sleeping model.** A sleeping model still counts as running
    (`server_model_meta::is_running()`, `server-models.h:94`, corroborated by the comment "child is
    sleeping but still running" at `server-models.cpp:1460`), so the router does not refuse a
