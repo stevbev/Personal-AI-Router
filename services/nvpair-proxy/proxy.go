@@ -136,8 +136,16 @@ type RequestStartedEvent struct {
 // which for streaming Ollama responses is dominated by token
 // generation time and so doesn't really reflect latency at all.
 type RequestEvent struct {
-	ID       string `json:"id"`
-	NodeID   string `json:"node_id,omitempty"`
+	ID     string `json:"id"`
+	NodeID string `json:"node_id,omitempty"`
+	// Model is the model the request named, relayed verbatim from the one
+	// body probe that already exists (bufferBodyAndModel). Absent when the
+	// request's route names no model — never guessed from the path, the
+	// chosen node, or anything else, because a fabricated value would
+	// populate a (node, model) table that never existed. This field is
+	// what makes per-(node, model) TTFB and dispatch splits possible from
+	// the log feed.
+	Model    string `json:"model,omitempty"`
 	Method   string `json:"method"`
 	Path     string `json:"path"`
 	Target   string `json:"target"`
@@ -383,6 +391,11 @@ type Proxy struct {
 	// response bytes back through us (see reportActivity).
 	activity *nodeactivity.Reporter
 
+	// snapshot coalesces the periodic routing snapshot debug line raised from
+	// the routing path (see logRoutingSnapshotIfDue). Same coalesced-interval
+	// shape as activity above: the routing path asks, no dedicated timer.
+	snapshot *routingSnapshotReporter
+
 	// priorityMu guards the scheduler's authoritative baseline and the
 	// optimistic reservations made since that snapshot arrived. resolveCandidates
 	// reads priority to form the failover list; reserveCandidate atomically adds
@@ -393,6 +406,26 @@ type Proxy struct {
 	priorityPending      map[string]int
 	priorityGPUPressure  map[string]int
 	priorityReservations map[string]int
+
+	// pairInFlight counts this proxy's in-flight dispatches per
+	// (engine, node, model). It is incremented and decremented at the exact
+	// sites where a reservation is taken and released (see
+	// notePairDispatchLocked and clearPairDispatchLocked), never derived
+	// elsewhere, so it cannot drift from what was actually dispatched.
+	//
+	// observedPeakPair is the highest simultaneous pairInFlight count seen
+	// per (engine, node, model). This is a measurement, not a ceiling: it is
+	// a floor on what that engine demonstrably handled, and it is the number
+	// stage 2 uses when an engine reports no ceiling at all. Only a proxy
+	// restart resets it — a priority snapshot clears the live counts along
+	// with the reservations, never the observations.
+	pairInFlight     map[dispatchPair]int
+	observedPeakPair map[dispatchPair]int
+
+	// appliedPriorityAt is when appliedPriorityGeneration was applied, so a
+	// reader can tell a stale dump from a fresh one. Written and read under
+	// priorityMu.
+	appliedPriorityAt time.Time
 
 	// appliedPriorityGeneration is the newest snapshot generation applied, so a
 	// redelivered or superseded one cannot clear reservations twice. See
@@ -440,6 +473,7 @@ func NewProxy(codec *Codec) *Proxy {
 		codec:    codec,
 		runID:    newRunID(),
 		activity: nodeactivity.NewReporter(activityReportInterval),
+		snapshot: newRoutingSnapshotReporter(routingSnapshotInterval),
 	}
 }
 
@@ -1272,7 +1306,7 @@ func (f *facade) handleHTTP(w http.ResponseWriter, r *http.Request) {
 		held  reservation
 	)
 	if isInf && model != "" {
-		candidates, held = p.reserveCandidate(f, candidates)
+		candidates, held = p.reserveCandidate(f, model, candidates)
 	}
 	// Released exactly once, whichever way the request ends: normal unwind,
 	// client disconnect, or an early return below. Without this a node stays
@@ -1524,6 +1558,7 @@ func (f *facade) handleHTTP(w http.ResponseWriter, r *http.Request) {
 		_ = f.notify("proxy/request", RequestEvent{
 			ID:       reqID,
 			NodeID:   servedNodeID,
+			Model:    model,
 			Method:   r.Method,
 			Path:     r.URL.Path,
 			Target:   servedTarget,
@@ -1622,7 +1657,7 @@ func (f *facade) handleHTTP(w http.ResponseWriter, r *http.Request) {
 		defer resMu.Unlock()
 		p.releaseReservation(held)
 		var out []candidate
-		out, held = p.reserveCandidate(f, cands)
+		out, held = p.reserveCandidate(f, model, cands)
 		return out
 	}
 
@@ -2198,8 +2233,24 @@ func (f *facade) resolveCandidates(model string) []candidate {
 	out = demoteCooling(out, p.coolingSet(time.Now()))
 
 	slog.Debug("resolveCandidates resolved",
-		"selected", id, "priority", len(priority), "candidates", len(out),
-		"eligible", len(nodes), "known", known)
+		"selected", id, "model", model, "priority", len(priority), "candidates", len(out),
+		"candidate_ids", candidateIDList(out), "eligible", len(nodes), "known", known)
+	// The coalesced routing snapshot rides the same path because this is
+	// where decisions are made: whatever the snapshot needs to make proxy
+	// placement readable has to have just been read or shaped here.
+	p.logRoutingSnapshotIfDue()
+	return out
+}
+
+// candidateIDList names the candidates in dispatch order. The resolved debug
+// line printed counts only, and counts cannot be tabulated against the
+// reservation ledger and the snapshot line; node IDs are operational
+// metadata and carry no request content.
+func candidateIDList(candidates []candidate) []string {
+	out := make([]string, 0, len(candidates))
+	for _, cand := range candidates {
+		out = append(out, cand.id)
+	}
 	return out
 }
 
@@ -2215,6 +2266,11 @@ func (f *facade) resolveCandidates(model string) []candidate {
 type reservation struct {
 	nodeID     string
 	generation uint64
+	// engine and model name the (engine, node, model) bucket this dispatch
+	// was counted in, so release and move can decrement the paired
+	// in-flight ledger beside the reservation itself.
+	engine string
+	model  string
 	// held distinguishes "no reservation was taken" from "a reservation on the
 	// zero-value node", so release on the paths that never reserved is a no-op.
 	held bool
@@ -2237,7 +2293,11 @@ type reservation struct {
 // this stays a host method and takes the facade whose request it is serving.
 // Process-wide is the point: two facades bursting at once are competing for the
 // same GPU, so a dispatch through either has to be visible to the other.
-func (p *Proxy) reserveCandidate(f *facade, candidates []candidate) ([]candidate, reservation) {
+//
+// model names the request's model for the paired per-(engine, node, model)
+// in-flight ledger. Every production caller has already checked it non-empty;
+// it travels no further than this ledger and the reservation that reports it.
+func (p *Proxy) reserveCandidate(f *facade, model string, candidates []candidate) ([]candidate, reservation) {
 	if len(candidates) == 0 {
 		return candidates, reservation{}
 	}
@@ -2305,6 +2365,7 @@ func (p *Proxy) reserveCandidate(f *facade, candidates []candidate) ([]candidate
 
 	chosen := candidates[bestIndex]
 	p.priorityReservations[chosen.id]++
+	p.notePairDispatchLocked(f.profile.Name, chosen.id, model)
 	if bestIndex > 0 {
 		copy(candidates[1:bestIndex+1], candidates[:bestIndex])
 		candidates[0] = chosen
@@ -2312,6 +2373,8 @@ func (p *Proxy) reserveCandidate(f *facade, candidates []candidate) ([]candidate
 	return candidates, reservation{
 		nodeID:     chosen.id,
 		generation: p.appliedPriorityGeneration,
+		engine:     f.profile.Name,
+		model:      model,
 		held:       true,
 	}
 }
@@ -2412,6 +2475,10 @@ func (p *Proxy) releaseReservation(r reservation) {
 	if r.generation != p.appliedPriorityGeneration {
 		return
 	}
+	// Paired with the increment in reserveCandidate: the same generation rule
+	// guards both, so a release from before the current snapshot retires
+	// neither the reservation nor the per-(engine, node, model) count.
+	p.clearPairDispatchLocked(r.engine, r.nodeID, r.model)
 	if p.priorityReservations[r.nodeID] <= 1 {
 		// Deleted rather than left at zero so the map does not accumulate an
 		// entry per node ever dispatched to.
@@ -2441,16 +2508,65 @@ func (p *Proxy) moveReservation(r reservation, nodeID string) reservation {
 		} else {
 			p.priorityReservations[r.nodeID]--
 		}
+		p.clearPairDispatchLocked(r.engine, r.nodeID, r.model)
 	}
 	if p.priorityReservations == nil {
 		p.priorityReservations = make(map[string]int)
 	}
 	p.priorityReservations[nodeID]++
+	p.notePairDispatchLocked(r.engine, nodeID, r.model)
 	return reservation{
 		nodeID:     nodeID,
 		generation: p.appliedPriorityGeneration,
+		engine:     r.engine,
+		model:      r.model,
 		held:       true,
 	}
+}
+
+// dispatchPair is the key of the per-(engine, node, model) concurrency ledger.
+type dispatchPair struct {
+	engine string
+	nodeID string
+	model  string
+}
+
+// notePairDispatchLocked records one in-flight dispatch on (engine, nodeID,
+// model) and raises that pair's observed peak when the live count exceeds it.
+// Caller holds priorityMu.
+//
+// It is called at the exact sites where a reservation is incremented
+// (reserveCandidate and moveReservation) rather than from the dispatch loop
+// itself: the ledger measures what this proxy actually claimed to dispatch,
+// so a second counter elsewhere could drift from it — the same defect class
+// as reading a truth a sibling already records. The peak it maintains is a
+// measurement, not a ceiling.
+func (p *Proxy) notePairDispatchLocked(engine, nodeID, model string) {
+	if p.pairInFlight == nil {
+		p.pairInFlight = make(map[dispatchPair]int)
+	}
+	if p.observedPeakPair == nil {
+		p.observedPeakPair = make(map[dispatchPair]int)
+	}
+	key := dispatchPair{engine: engine, nodeID: nodeID, model: model}
+	p.pairInFlight[key]++
+	if p.pairInFlight[key] > p.observedPeakPair[key] {
+		p.observedPeakPair[key] = p.pairInFlight[key]
+	}
+}
+
+// clearPairDispatchLocked retires one in-flight dispatch. Caller holds
+// priorityMu, and every caller pairs it with a reservation decrement —
+// including the generation check in front of it, so a release superseded by
+// a snapshot retires neither the reservation nor this count.
+func (p *Proxy) clearPairDispatchLocked(engine, nodeID, model string) {
+	key := dispatchPair{engine: engine, nodeID: nodeID, model: model}
+	if p.pairInFlight[key] <= 1 {
+		// Deleted rather than left at zero, matching priorityReservations.
+		delete(p.pairInFlight, key)
+		return
+	}
+	p.pairInFlight[key]--
 }
 
 // nodeAdvertisesModel reports whether a node's advertised inventory contains
@@ -2855,6 +2971,12 @@ func (p *Proxy) setPriorityLocked(priority schedulerwire.Priority) int {
 	p.priorityPending = pending
 	p.priorityGPUPressure = gpuPressure
 	p.priorityReservations = make(map[string]int)
+	// The live per-(engine, node, model) counts follow the reservations they
+	// sit beside: a snapshot has already counted that work in its pending
+	// numbers. The observed peaks never reset here — only a proxy restart
+	// does that.
+	p.pairInFlight = make(map[dispatchPair]int)
+	p.appliedPriorityAt = time.Now()
 	return len(cleaned)
 }
 
@@ -3070,6 +3192,16 @@ func (p *Proxy) handleMessage(msg *Message) {
 		nodes := f.discovery.Nodes()
 		if err := p.codec.Respond(msg.ID, NodesResult{Nodes: nodes}); err != nil {
 			log.Printf("failed to respond to nodes/list: %v", err)
+		}
+
+	case "routing/diagnostics":
+		// Read-only by construction: this reads this process's own applied
+		// state — no fetch, no mutation. It deliberately does not go through
+		// requireFacade, because the snapshot reports every facade regardless
+		// of which address asked, and a diagnostic is most useful exactly
+		// when the addressed engine's facade is the broken part.
+		if err := p.codec.Respond(msg.ID, p.routingDiagnostics(time.Now())); err != nil {
+			log.Printf("failed to respond to routing/diagnostics: %v", err)
 		}
 
 	case "node/select":

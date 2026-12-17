@@ -128,6 +128,85 @@ func ollamaFacadeForTest(t *testing.T) *facade {
 	return testProxy(profile, NewDiscovery(), profile.StandalonePort).soleFacade()
 }
 
+// requestEventParams decodes every proxy/request notification the codec
+// captured, addressed or not, so a test can assert on the event's JSON shape
+// rather than on the Go struct's.
+func requestEventParams(t *testing.T, rec *recRW) []map[string]any {
+	t.Helper()
+	var events []map[string]any
+	for _, line := range strings.Split(strings.TrimSpace(rec.String()), "\n") {
+		if line == "" {
+			continue
+		}
+		var frame struct {
+			Method string         `json:"method"`
+			Params map[string]any `json:"params"`
+		}
+		require.NoError(t, json.Unmarshal([]byte(line), &frame), "decode frame %q", line)
+		if strings.HasSuffix(frame.Method, ":proxy/request") || frame.Method == "proxy/request" {
+			events = append(events, frame.Params)
+		}
+	}
+	return events
+}
+
+// The per-(node, model) splits stage 1's cluster measurement is built from
+// need a model on every routed request's completion event. It is the model
+// the request named, taken from the one parse path that already exists.
+func TestRequestEvent_CarriesTheRequestedModelForEveryRoutedRequest(t *testing.T) {
+	forEachEngine(t, func(t *testing.T, tc engineCase) {
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusOK)
+			_, err := io.WriteString(w, `{"done":true}`)
+			assert.NoError(t, err, "write upstream response")
+		}))
+		defer upstream.Close()
+
+		disc := NewDiscovery()
+		disc.AddManual(nodeForModel(t, "owner", upstream.URL, tc.advertisedModel))
+		events := &recRW{}
+		p := newTestProxy(tc.profile, NewCodec(events), disc, tc.profile.FacadePort)
+
+		rec := httptest.NewRecorder()
+		p.soleFacade().handleHTTP(rec, tc.inferenceRequest())
+
+		require.Equal(t, http.StatusOK, rec.Code, "status")
+		completions := requestEventParams(t, events)
+		require.Len(t, completions, 1, "proxy/request events for one routed request")
+		assert.Equal(t, tc.requestedModel, completions[0]["model"],
+			"the model the request named, in the client's own spelling")
+	})
+}
+
+// A route that names no model must not gain one by guesswork: neither the
+// path, the chosen node, nor any other field may be dressed up as a model,
+// because a fabricated value would split a (node, model) table that never
+// existed.
+func TestRequestEvent_OmitsModelForAModellessRouteInsteadOfGuessing(t *testing.T) {
+	forEachEngine(t, func(t *testing.T, tc engineCase) {
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusOK)
+			_, err := io.WriteString(w, `{"ok":true}`)
+			assert.NoError(t, err, "write upstream response")
+		}))
+		defer upstream.Close()
+
+		disc := NewDiscovery()
+		disc.AddManual(nodeForModel(t, "engine", upstream.URL, tc.advertisedModel))
+		events := &recRW{}
+		p := newTestProxy(tc.profile, NewCodec(events), disc, tc.profile.FacadePort)
+
+		rec := httptest.NewRecorder()
+		p.soleFacade().handleHTTP(rec, httptest.NewRequest(http.MethodGet, tc.nonInferencePath, nil))
+
+		require.Equal(t, http.StatusOK, rec.Code, "status")
+		completions := requestEventParams(t, events)
+		require.Len(t, completions, 1, "proxy/request events for one routed request")
+		assert.NotContains(t, completions[0], "model",
+			"a request that named no model must serialize no model key")
+	})
+}
+
 // handleHTTP buffers the whole request body so every failover attempt can
 // replay it. Without a cap, any loopback client could grow the proxy until it
 // ran out of memory.
