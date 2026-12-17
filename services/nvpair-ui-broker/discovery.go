@@ -78,6 +78,12 @@ type EnrichedNode struct {
 	// engine-manager /v1/models downloadedByEngine field. Carried through to
 	// AvailableNode so a remote node's model manager keeps its rows.
 	DownloadedByEngine map[string][]string `json:"downloadedByEngine,omitempty"`
+	// CapacityByEngine is this node's per-engine capacity as the scanner's 2 s
+	// engine-manager sweep last reported it, shared noderec type and all — the
+	// absent-key / nil-Models / empty-Models states are wire states and must
+	// reach AvailableNode unaltered, not re-encoded. Carried through to
+	// AvailableNode; the scheduler reads capacity off the same projection.
+	CapacityByEngine map[string]noderec.EngineCapacity `json:"capacityByEngine,omitempty"`
 }
 
 // directoryToEnriched preserves scanner provenance in the client-facing store.
@@ -113,6 +119,7 @@ func directoryToEnriched(n noderec.DirectoryNode) EnrichedNode {
 		ModelsByEngine:       n.ModelsByEngine,
 		LoadedByEngine:       n.LoadedByEngine,
 		DownloadedByEngine:   n.DownloadedByEngine,
+		CapacityByEngine:     n.CapacityByEngine,
 	}
 }
 
@@ -458,6 +465,7 @@ func (sn storedNode) toAvailable(includeHardware bool) AvailableNode {
 		ModelsByEngine:       n.ModelsByEngine,
 		LoadedByEngine:       n.LoadedByEngine,
 		DownloadedByEngine:   n.DownloadedByEngine,
+		CapacityByEngine:     n.CapacityByEngine,
 		Info:                 info,
 	}
 }
@@ -776,6 +784,34 @@ func (s *scannerProcess) handleNotify(method string, params json.RawMessage) {
 		if s.store != nil {
 			previous, hadPrevious = s.store.sourceNode(key, sourceScanner)
 		}
+		// Local answers win. A peer-sourced record claiming this host's own
+		// UUID — a pinned machine cloned from this one's config directory is
+		// the realistic shape — shares the store slot and every client view
+		// keyed by that UUID, and only this host's own loopback sweep may
+		// state its capacity. So a peer claim landing on this host's local
+		// record keeps the stored capacity map whole: never merged per engine
+		// or per field, because a capacity map is one sweep's answer and
+		// blending two endpoints' counters or rows would state a sample no
+		// engine ever reported — receipt stamp included, which is what every
+		// consumer's freshness window is measured against. A peer also cannot
+		// erase the local answer by silence, so absence is carried the same
+		// way. The rule fires only when the stored scanner record under the
+		// claim's own store key is this host's local record; peers key to
+		// their own UUIDs and unverified claims to their discovery records,
+		// so neither is touched. Everything else on the record keeps the
+		// update path it always had, and both folds below store
+		// unconditionally — this decides whose map travels, not whether
+		// anything is kept.
+		node := ev.Node
+		if method != noderec.NotifyNodeRemoved && hadPrevious &&
+			previous.IdentityVerification == noderec.IdentityLocal &&
+			incoming.IdentityVerification != noderec.IdentityLocal {
+			node.CapacityByEngine = previous.CapacityByEngine
+			incoming.CapacityByEngine = previous.CapacityByEngine
+			slog.Debug("refused peer-sourced engine capacity for this host's UUID",
+				"hostUuid", ev.Node.HostUUID, "recordId", incoming.DiscoveryRecordID,
+				"identity", incoming.IdentityVerification)
+		}
 		if method != noderec.NotifyNodeRemoved && s.onLocalNode != nil {
 			s.onLocalNode(ev.Node)
 		}
@@ -790,7 +826,7 @@ func (s *scannerProcess) handleNotify(method string, params json.RawMessage) {
 					HostUUID: previous.HostUUID, DiscoveryRecordID: previous.DiscoveryRecordID,
 				})
 			}
-			s.relayDir.Apply(method, ev.Node)
+			s.relayDir.Apply(method, node)
 		}
 		if method == noderec.NotifyNodeRemoved && hadPrevious && previous.DiscoveryRecordID != ev.Node.DiscoveryRecordID {
 			// Retire a delayed removal's relay entry while preserving the current

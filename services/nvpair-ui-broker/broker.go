@@ -126,6 +126,16 @@ type AvailableNode struct {
 	// inventory was read and is empty; a missing key means it was not read.
 	// Omitted when no engine reports one.
 	DownloadedByEngine map[string][]string `json:"downloadedByEngine,omitempty"`
+	// CapacityByEngine carries each engine's live capacity — slot ceiling, live
+	// counters, and per-model rows — exactly as the scanner's 2 s engine-manager
+	// sweep reported it into the directory. It reuses the shared noderec type
+	// rather than mirroring it, as this struct already does for
+	// IdentityVerification and Info: the states capacity.go documents (absent
+	// engine key = not read, present record with nil Models = inventory not
+	// read, empty Models = read and serving nothing) are a wire contract, and a
+	// second struct would only be a second place to keep them in step. Omitted
+	// when no sweep has reported this node's engines.
+	CapacityByEngine map[string]noderec.EngineCapacity `json:"capacityByEngine,omitempty"`
 	// Info is the latest hardware observation for this record. Unverified
 	// records carry display-only public previews, never scheduling evidence.
 	Info *noderec.NodeInfo `json:"info,omitempty"`

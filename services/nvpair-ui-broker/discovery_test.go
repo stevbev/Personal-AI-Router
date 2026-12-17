@@ -4,7 +4,9 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
+	"log/slog"
 	"sync"
 	"testing"
 	"time"
@@ -1048,4 +1050,187 @@ func TestDiscoveryStore_SnapshotPreservesScannerIdentityFields(t *testing.T) {
 	require.NoError(t, json.Unmarshal(wire, &got))
 	assert.Equal(t, "observation:candidate-a", got.DiscoveryRecordID)
 	assert.Equal(t, "unverified", got.IdentityVerification)
+}
+
+// capacitySlots builds the reported-ceiling pointer an EngineCapacity record
+// needs; a nil pointer means "not reported", so a test stating a ceiling has to
+// name the value through a pointer.
+func capacitySlots(v int) *int { return &v }
+
+// A pinned peer record claiming this host's own UUID — the shape a machine
+// cloned from this one's config directory announces — must not be able to
+// overwrite this host's capacity. The store keys verified records by host UUID,
+// so the peer's update would otherwise replace the whole slot, and the owner
+// gate downstream would read another machine's engine pool as this host's
+// opinion of itself. Only the capacity is refused: everything else the peer
+// claims keeps its existing update path, and a real local sweep may still
+// overwrite the stored map afterwards because it arrives as a local record.
+func TestHandleNotify_KeepsLocalCapacityWhenAPeerReportsTheSameHostUUID(t *testing.T) {
+	var logs bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+
+	const selfUUID = "self"
+	store := newDiscoveryStore()
+	store.Upsert(EnrichedNode{
+		HostUUID: selfUUID, DiscoveryRecordID: "local:self",
+		IdentityVerification: noderec.IdentityLocal,
+		CapacityByEngine: map[string]noderec.EngineCapacity{
+			"ollama": {Engine: "ollama", SlotsTotal: capacitySlots(8), Models: []noderec.ModelEntry{}},
+		},
+	}, sourceScanner)
+	relayDir := relay.NewDirectory()
+	relayDir.Apply(noderec.NotifyNodeUpdated, noderec.DirectoryNode{
+		HostUUID: selfUUID, DiscoveryRecordID: "local:self",
+		IdentityVerification: noderec.IdentityLocal,
+		CapacityByEngine: map[string]noderec.EngineCapacity{
+			"ollama": {Engine: "ollama", SlotsTotal: capacitySlots(8), Models: []noderec.ModelEntry{}},
+		},
+	})
+	scanner := &scannerProcess{store: store, relayDir: relayDir, stateMu: &sync.Mutex{}}
+
+	params, err := json.Marshal(noderec.NodeEvent{Node: noderec.DirectoryNode{
+		HostUUID: selfUUID, DiscoveryRecordID: "peer:clone", Name: "clone",
+		IP: "192.0.2.77", IdentityVerification: noderec.IdentityPinned, Trusted: true,
+		CapacityByEngine: map[string]noderec.EngineCapacity{
+			"ollama": {Engine: "ollama", SlotsTotal: capacitySlots(1), Models: []noderec.ModelEntry{}},
+		},
+	}})
+	require.NoError(t, err)
+
+	scanner.handleNotify(noderec.NotifyNodeUpdated, params)
+
+	stored, present := store.sourceNode(selfUUID, sourceScanner)
+	require.True(t, present)
+	require.Len(t, stored.CapacityByEngine, 1, "the local capacity map must still be the stored one")
+	require.NotNil(t, stored.CapacityByEngine["ollama"].SlotsTotal)
+	assert.Equal(t, 8, *stored.CapacityByEngine["ollama"].SlotsTotal,
+		"a peer-sourced slotsTotal for this host's UUID must not replace the local answer")
+	assert.Equal(t, "peer:clone", stored.DiscoveryRecordID,
+		"only the capacity is refused; the peer record's own fields keep updating as before")
+
+	// No record leaving the fold — the client projection or either relay
+	// record — states the peer's 1 for this host's UUID.
+	wire := store.Snapshot()
+	require.Len(t, wire, 1)
+	require.NotNil(t, wire[0].CapacityByEngine["ollama"].SlotsTotal)
+	assert.Equal(t, 8, *wire[0].CapacityByEngine["ollama"].SlotsTotal)
+	for _, record := range relayDir.Snapshot("") {
+		if record.HostUUID != selfUUID {
+			continue
+		}
+		require.NotNil(t, record.CapacityByEngine["ollama"], "record %s lost the local map", record.DiscoveryRecordID)
+		require.NotNil(t, record.CapacityByEngine["ollama"].SlotsTotal)
+		assert.Equal(t, 8, *record.CapacityByEngine["ollama"].SlotsTotal,
+			"the relay view of this host's UUID states only this host's answer")
+	}
+	assert.Contains(t, logs.String(), "refused peer-sourced engine capacity",
+		"the refusal must be visible in the debug log with why")
+	assert.Contains(t, logs.String(), selfUUID)
+}
+
+// Task 8 widens the AvailableNode projection, which is the payload of both
+// discovery:get-nodes and the nodes-changed feed the scheduler already
+// subscribes to — that is the whole transport for capacity, and capacity must
+// not leak into anything else. Projecting a capacity-bearing record must leave
+// the telemetry cache exactly as it was: capacity arriving at the client is not
+// a telemetry observation, and no node gains a telemetry entry from it.
+func TestToAvailable_ProjectsCapacityWithoutCopyingTelemetryToAClient(t *testing.T) {
+	const selfUUID, peerUUID = "self", "peer"
+	b := newManualTestBroker()
+	capacity := map[string]noderec.EngineCapacity{
+		"llamacpp": {Engine: "llamacpp", SlotsTotal: capacitySlots(4), SlotsInUse: capacitySlots(2),
+			Models: []noderec.ModelEntry{{Name: "qwen", Loaded: true}}},
+		"ollama": {Engine: "ollama", Models: nil},
+	}
+	b.store.Upsert(EnrichedNode{
+		HostUUID: selfUUID, DiscoveryRecordID: "local:self",
+		IdentityVerification: noderec.IdentityLocal,
+		CapacityByEngine:     capacity,
+	}, sourceScanner)
+	b.store.Upsert(EnrichedNode{
+		HostUUID: peerUUID, DiscoveryRecordID: "pin:peer",
+		IdentityVerification: noderec.IdentityPinned, Trusted: true,
+	}, sourceScanner)
+	b.ingestTelemetry(sourceScanner, noderec.NodeTelemetry{HostUUID: peerUUID, TelemetryValid: true, GPUUtilizationPct: 42})
+
+	nodes := b.store.Snapshot()
+	require.Len(t, nodes, 2)
+	var self AvailableNode
+	for _, n := range nodes {
+		if n.HostUUID == selfUUID {
+			self = n
+		}
+	}
+	require.NotNil(t, self.CapacityByEngine, "the node projection must carry capacityByEngine")
+	require.NotNil(t, self.CapacityByEngine["llamacpp"].SlotsTotal)
+	assert.Equal(t, 4, *self.CapacityByEngine["llamacpp"].SlotsTotal)
+	require.NotNil(t, self.CapacityByEngine["ollama"], "a present record whose Models list is nil is a distinct state and must survive")
+	assert.Nil(t, self.CapacityByEngine["ollama"].Models)
+
+	// The scheduler's feed is the same projection filtered by node, not by
+	// field — both eligible nodes appear, each carrying capacity — which is
+	// what lets capacity reach the notification the scheduler already
+	// subscribes to without a new frame.
+	scheduling := b.store.SchedulingSnapshot()
+	require.Len(t, scheduling, 2)
+	var scheduledSelf AvailableNode
+	for _, n := range scheduling {
+		if n.HostUUID == selfUUID {
+			scheduledSelf = n
+		}
+	}
+	require.NotNil(t, scheduledSelf.CapacityByEngine)
+	assert.Equal(t, self.CapacityByEngine, scheduledSelf.CapacityByEngine)
+	assert.Nil(t, scheduledSelf.Info, "the scheduling mode still strips hardware")
+
+	// And the telemetry cache is untouched: exactly the one seeded entry, and
+	// no telemetry entry for the capacity-bearing node.
+	telemetry := b.telemetry.Snapshot(time.Now())
+	require.Len(t, telemetry, 1)
+	assert.Equal(t, peerUUID, telemetry[0].HostUUID)
+}
+
+// The relay directory stores whole DirectoryNodes and delivers whole filtered
+// snapshots, so capacity rides the existing fan-out with no relay change —
+// through to the JSON a client actually receives. This round-trips
+// GetNodesResult and compares, keeping capacity.go's three wire states
+// distinct: an absent map omitted, "serves nothing" as [], "not read" as null.
+func TestRelayDirectory_PreservesCapacityThroughAFullSnapshot(t *testing.T) {
+	capacity := map[string]noderec.EngineCapacity{
+		"llamacpp": {Engine: "llamacpp", SlotsTotal: capacitySlots(4), SlotsInUse: capacitySlots(1), QueueLength: capacitySlots(7),
+			ObservedAtUnix: 1766500000, Models: []noderec.ModelEntry{{Name: "qwen", Loaded: true, SlotsShare: capacitySlots(4)}}},
+		"vllm":   {Engine: "vllm", SlotsTotal: capacitySlots(2), Models: []noderec.ModelEntry{}},
+		"ollama": {Engine: "ollama", Models: nil},
+	}
+	relayDir := relay.NewDirectory()
+	relayDir.Apply(noderec.NotifyNodeDiscovered, noderec.DirectoryNode{
+		HostUUID: "peer-C", DiscoveryRecordID: "pin:peer-C", Name: "peer-C",
+		IdentityVerification: noderec.IdentityPinned,
+		Services:             map[noderec.ServiceKey]noderec.ServiceStatus{noderec.ServiceEngineManager: {Port: 14322}},
+		CapacityByEngine:     capacity,
+	})
+
+	snap := relayDir.Snapshot("")
+	require.Len(t, snap, 1)
+	assert.Equal(t, capacity, snap[0].CapacityByEngine,
+		"the relay stores the incoming node whole, so every capacity state survives it")
+
+	store := newDiscoveryStore()
+	store.Upsert(directoryToEnriched(snap[0]), sourceScanner)
+	wire, err := json.Marshal(GetNodesResult{Nodes: store.Snapshot()})
+	require.NoError(t, err)
+	var decoded GetNodesResult
+	require.NoError(t, json.Unmarshal(wire, &decoded))
+	require.Len(t, decoded.Nodes, 1)
+	assert.Equal(t, capacity, decoded.Nodes[0].CapacityByEngine,
+		"the GetNodesResult round trip must not collapse any capacity state")
+
+	// omitempty: a node no sweep has read carries no capacityByEngine key.
+	store2 := newDiscoveryStore()
+	store2.Upsert(EnrichedNode{HostUUID: "peer-D", DiscoveryRecordID: "pin:peer-D", IdentityVerification: noderec.IdentityPinned}, sourceScanner)
+	wire, err = json.Marshal(GetNodesResult{Nodes: store2.Snapshot()})
+	require.NoError(t, err)
+	assert.NotContains(t, string(wire), "capacityByEngine")
 }
