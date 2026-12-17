@@ -202,6 +202,17 @@ func TestNodeDetail_ResidencyComesFromCapacityEntriesNotTheNameLists(t *testing.
 		assert.Equal(t, map[string]string{"resident.gguf": "no", "idle.gguf": "yes"}, modelRowStates(d),
 			"a withdrawn capacity map states nothing about residency")
 	})
+
+	t.Run("a record read as serving nothing lists nothing", func(t *testing.T) {
+		// The 502-cell of the gate's decision table: an empty list is the
+		// engine's own read statement, and treating it as silence would keep
+		// the stale name-list rows alive.
+		d.node.capacityByEngine = map[string]noderec.EngineCapacity{
+			engine: {Engine: engine, Models: []noderec.ModelEntry{}},
+		}
+		d.refreshModels()
+		assert.Empty(t, modelRowStates(d), "an empty inventory is authoritative, not silence")
+	})
 }
 
 // Ejecting a vLLM model stops the engine, so it advertises nothing. Its
