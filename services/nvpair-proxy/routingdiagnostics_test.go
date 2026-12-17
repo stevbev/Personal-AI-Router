@@ -347,6 +347,12 @@ func TestRoutingDiagnostics_NeverIncludesPromptMessageOrBodyContent(t *testing.T
 	line := logs.String()
 	require.Contains(t, line, "proxy routing snapshot", "the 30 s snapshot line did not run on this path")
 	require.Contains(t, line, "canary-model", "the snapshot line must still carry model names")
+	// The per-decision line gained model + ordered candidate IDs in this task;
+	// without this assertion those two fields could silently stop being written
+	// and only the diagnostics RPC would stay provably readable.
+	require.Contains(t, line, "resolveCandidates resolved", "the per-decision line did not run for a routed request")
+	require.Contains(t, line, "model=canary-model", "the per-decision line must name the requested model")
+	require.Contains(t, line, "candidate_ids=", "the per-decision line must list ordered candidate IDs, not just counts")
 	assert.NotContains(t, line, marker, "the 30 s log line carries request content")
 
 	// And nothing the proxy writes to the broker, response frames
