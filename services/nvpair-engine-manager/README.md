@@ -413,12 +413,14 @@ recorded, without reading an engine for the request:
 | --- | --- |
 | engine key absent | the record was not read: the engine is not installed, or has no state block on this host |
 | `"models": []` | the inventory was read and the engine serves **nothing** |
-| `"models": null` | the inventory was **not** read (Ollama, LM Studio, an adopted process, a stopped engine) |
+| `"models": null` | the inventory was **not** read (Ollama, LM Studio, an adopted process, a stopped engine, or a running engine whose inventory read just failed) |
 | counter absent | the engine did not report it — never 0, and never this node's guess |
 | `downloaded` absent | **this reader does not report download state.** It is not evidence the model is off disk: `downloadedByEngine` on `engine:models` is the disk inventory. Today no row on this endpoint ever carries the key, because the capacity reader only sees resident models and has nothing honest to say |
 
 A present `slotsTotal` is not always the engine's own answer. For llama.cpp it is
-the child's `total_slots`, read from the engine; for vLLM it is **PAIR's own
+read from the engine — the `/slots` row count of an awake model's child, or that
+child's `total_slots` while it sleeps, and only when every model's child agrees
+(one figure or no figure) — for vLLM it is **PAIR's own
 `--max-num-seqs` launch claim**, because that engine publishes no slot ceiling —
 a consumer that must not act on this node's own assertion (a routing gate
 confirming capacity with the engine, say) has to know which engine is speaking.

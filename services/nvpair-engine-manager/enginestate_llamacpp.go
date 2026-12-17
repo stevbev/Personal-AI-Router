@@ -93,16 +93,24 @@ type llamaChildProps struct {
 }
 
 func (e *Executor) readLlamaCppCapacity(ctx context.Context, engine string, port int) (engineCapacitySample, error) {
-	sample := engineCapacitySample{ObservedAt: time.Now(), Models: map[string]modelCapacity{}}
+	// Models starts nil and is allocated only once /models has answered: an
+	// empty non-nil map is the claim "the inventory was read and this engine
+	// serves nothing", which a failing read has no right to make. Publishing []
+	// on a transport blip would make a real owner of a model look like it serves
+	// nothing to anything gating on that record.
+	sample := engineCapacitySample{ObservedAt: time.Now()}
 
 	var models llamaRouterModelsDoc
 	if err := e.readEngineState(ctx, port, "/models", &models); err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
-			return sample, ctxErr
+			return sample, ctxErr // the sweep fails and publishes nothing
 		}
 		slog.Debug("llama.cpp capacity surface unreadable", "engine", engine, "error", err)
-		return sample, nil // an engine that answers nothing reports nothing
+		// An engine that answers nothing reports nothing — and "nothing" here is
+		// the unread state (nil Models), not an empty inventory.
+		return sample, nil
 	}
+	sample.Models = map[string]modelCapacity{}
 
 	var pools, slotContexts []int
 	running, inUseReported, deferredReported := 0, 0, 0

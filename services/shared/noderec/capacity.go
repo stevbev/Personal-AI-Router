@@ -8,11 +8,17 @@ import (
 	"strings"
 )
 
-// ModelEntry is one model's row inside an engine's capacity record. Loaded and
-// Downloaded deliberately duplicate what loadedByEngine and downloadedByEngine
-// say today: EngineCapacity is the eventual home of those three inventories, so
-// the fields travel here before anything reads them. A nil pointer means the
-// engine did not report that fact — never zero.
+// ModelEntry is one model's row inside an engine's capacity record. What the
+// fields carry today: Name and Loaded are read from the engine by
+// engine-manager's capacity reader (Loaded is true for its loaded and sleeping
+// rows alike); SlotsShare, ContextPerSlot and InFlightEngine are the counters
+// that reader takes from /slots, /props and /metrics, nil where the engine
+// reported nothing. Downloaded is declared but written by no producer yet — the
+// capacity reader cannot state it (see its comment), and the sibling
+// loadedByEngine / downloadedByEngine inventories remain what they say today, so
+// nothing on the capacity path fills or reads this field until a reader that
+// sees a downloaded-but-not-loaded model arrives. A nil pointer means the engine
+// did not report that fact — never zero.
 type ModelEntry struct {
 	Name   string `json:"name"`
 	Loaded bool   `json:"loaded"`

@@ -254,8 +254,12 @@ func TestGatedSurface_KeepsEveryRegisteredRouteBehindBothGates(t *testing.T) {
 				"this node's own scanner was refused at %s", path)
 		})
 
-		// No client certificate at all: whatever this node's membership is, an
-		// unauthenticated caller must meet the pin gate on every route.
+		// No client certificate at all, against this node's unclustered mesh
+		// (meshes above): the unauthenticated caller must meet the pin gate on
+		// every route. The gate has no membership branch (httpserver.go's
+		// requirePinnedCaller), and the clustered state of the same request is
+		// covered by requirePinnedPeerForEveryClusterRequest's "unclustered"
+		// and "clustered" subtests above.
 		t.Run("cluster "+path, func(t *testing.T) {
 			code, body := serve(cluster, path, "127.0.0.1:51234")
 			require.Equal(t, http.StatusForbidden, code,

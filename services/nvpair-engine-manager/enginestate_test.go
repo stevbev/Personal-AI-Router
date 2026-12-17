@@ -463,6 +463,7 @@ func TestReadEngineCapacity_ReportsNoEngineUsageForAnEmptyModelList(t *testing.T
 	requireUnknown(t, "SlotsInUse (no running models to sum)", sample.SlotsInUse)
 	requireUnknown(t, "QueueLength", sample.QueueLength)
 	requireUnknown(t, "SlotsTotal", sample.SlotsTotal)
+	require.NotNil(t, sample.Models, "the inventory was read, so an empty list must stay [] and not become unread")
 	require.Empty(t, sample.Models, "an empty list invents no entries")
 }
 
@@ -473,6 +474,7 @@ func TestReadEngineCapacity_LeavesAllCapacityUnknownForAnAdoptedOllama(t *testin
 
 	sample, err := ex.readEngineCapacity(context.Background(), "ollama", 11434, true)
 	require.NoError(t, err, "unknown is a valid answer, not a failure")
+	require.Nil(t, sample.Models, "an engine whose inventory was never read is unread, not empty")
 	requireUnknown(t, "SlotsTotal", sample.SlotsTotal)
 	requireUnknown(t, "SlotsInUse", sample.SlotsInUse)
 	requireUnknown(t, "QueueLength", sample.QueueLength)
@@ -488,7 +490,7 @@ func TestReadEngineCapacity_LeavesAllCapacityUnknownForAnAdoptedOllama(t *testin
 	sample, err = ex.readEngineCapacity(context.Background(), "ollama", 11434, false)
 	require.NoError(t, err)
 	requireUnknown(t, "SlotsTotal", sample.SlotsTotal)
-	require.Empty(t, sample.Models)
+	require.Nil(t, sample.Models, "no capacity surface means no inventory was read, never an empty one")
 	require.Empty(t, hits, "no capacity read is attempted for an engine with no capacity surface")
 }
 
@@ -588,6 +590,7 @@ func TestEngineCapacity_DoesNotReportZeroWhenAnEngineReadFails(t *testing.T) {
 	requireUnknown(t, "ContextPool", sample.ContextPool)
 	requireUnknown(t, "ContextPerSlot", sample.ContextPerSlot)
 	requireUnknown(t, "SlotsTotalArgs", sample.SlotsTotalArgs)
+	require.Nil(t, sample.Models, "a failed /models read must not publish the empty list that means serves-nothing")
 	for name, m := range sample.Models {
 		requireUnknown(t, "Models["+name+"].SlotsShare", m.SlotsShare)
 		requireUnknown(t, "Models["+name+"].ContextPerSlot", m.ContextPerSlot)

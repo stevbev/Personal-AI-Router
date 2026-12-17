@@ -449,6 +449,33 @@ func TestEngineCapacityHandler_OmitsUnreportedCountersInsteadOfSendingZero(t *te
 	})
 }
 
+// TestEngineCapacityHandler_ReportsAnUnreadInventoryWhenTheEngineStopsAnswering
+// keeps a transient read failure away from the authoritative empty list. "This
+// engine serves nothing" is a claim a router acts on — Task 9's owner gate will
+// refuse a node it believes does not own a model — so a /models read that fails
+// at the transport level must publish "not read", which is what "models":null
+// says, and never the [] that a successful empty read owns.
+func TestEngineCapacityHandler_ReportsAnUnreadInventoryWhenTheEngineStopsAnswering(t *testing.T) {
+	ex := llamaTestExecutor(t, "llamacpp")
+	ex.client = capacityTransport(t, nil, nil) // /models answers 404: the read failed, it did not answer empty
+	markRunning(t, ex, "llamacpp", nil)
+	_, err := ex.engineCapacity(context.Background())
+	require.NoError(t, err, "an engine that answers nothing is an unknown answer, not a failed sweep")
+
+	code, body := serveEngineCapacity(t, ex)
+	require.Equal(t, http.StatusOK, code)
+	t.Logf("wire: %s", body)
+	require.Contains(t, body, `"engines":{"llamacpp":`,
+		"the installed engine keeps its key; only its inventory is unknown")
+	require.Contains(t, body, `"models":null`,
+		"a failed inventory read is 'not read', never the [] that means 'read, serves nothing'")
+	require.NotContains(t, body, `"models":[]`)
+	for _, counter := range []string{"slotsTotal", "slotsInUse", "queueLength", "contextPool"} {
+		require.NotContains(t, body, `"`+counter+`"`, "a failed read reports no counters")
+	}
+	require.Contains(t, body, `"observedAtUnix":`, "the record still says when the attempt was made")
+}
+
 func TestModelsHandler_AnnouncesAnEmptyDocumentAsAnEmptyList(t *testing.T) {
 	ex := newTestExecutor(t, testEngineManifest(filepath.Join(t.TempDir(), "missing"+exeExt())))
 	// The broker reads a settings service that answered "no aliases" and pushes
