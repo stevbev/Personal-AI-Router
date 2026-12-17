@@ -363,7 +363,7 @@ git commit -s -m "feat(engine-manager): keep a per-engine capacity sample beside
 
 **Interfaces:**
 - Consumes: `e.capacitySnapshot()` (Task 3/4), `noderec.EngineCapacity` (**Task 6 — do it first**), `loopbackOnly` (`httpserver.go:114-124`), `requirePinnedPeer(mesh, h)` (`:155-159`).
-- Produces: `const engineCapacityPath = "/v1/engine-state"`; `engineCapacityHandler(exec)` registered on **both** muxes exactly as `modelsPath` is (`:55` plain+loopback, `:57` TLS+pinned). Wire shape is the exported view of the sample — `{"engines":{"<engine>":{"slotsTotal":8,"slotsInUse":3,"queueLength":1,"contextPool":32768,"contextPerSlot":4096,"models":[{"name":"…","loaded":true,"slotsShare":8,"contextPerSlot":4096}],"observedAtUnix":N}}}` with every absent pointer **omitted**, never `0`.
+- Produces: `const engineCapacityPath = "/v1/engine-state"`; `engineCapacityHandler(exec)` registered on **both** muxes exactly as `modelsPath` is (`:55` plain+loopback, `:57` TLS+pinned). Wire shape is the exported view of the sample, marshalled as `{"engines": map[string]noderec.EngineCapacity}` with every absent pointer **omitted**, never `0`. Per the merged type (`services/shared/noderec/capacity.go`) an engine record carries `engine`, `slotsTotal?`, `slotsInUse?`, `queueLength?`, `contextPool?`, `observedAtUnix` and `models` — there is **no** engine-level `contextPerSlot`; the per-slot window lives on each `models[]` row (ruling R31, correcting the shape this step previously showed, which was written before Task 6 merged).
 
 - [ ] **Step 1: Write the failing tests**
 
@@ -822,6 +822,20 @@ git commit -s -m "refactor(tui,desktop): read model state from engine capacity r
 ## Task 13: Delete the Four Name Inventories
 
 The one-canonical-path gate. After this task, exactly one record describes "what this engine serves here".
+
+**Do not delete `DownloadedByEngine` blind (ruling R30, raised at Task 5).** `noderec`'s own note on
+`ModelEntry` calls `EngineCapacity` "the eventual home" of the three per-engine inventories, and that is what
+makes this deletion look safe. It is not, as stage 1 stands: the capacity reader deliberately publishes **no
+row** for a model that is downloaded but not loaded (there are no slot facts to report — Task 3's presence
+ruling), so `capacity.models[]` cannot currently express the one state `downloadedByEngine` uniquely carries,
+"on disk, not resident". Deleting the field before that state has a home loses a fact the routing plan needs
+(a cold load is cheap for an on-disk model and expensive for one that must be pulled, and the spec lets VRAM
+gate exactly that decision). Before deleting anything here, either (a) emit a row for downloaded-but-not-loaded
+models — representable today, since every counter on the row is a pointer, so it carries `loaded: false` with
+nil slot facts — or (b) keep `downloadedByEngine` and delete only the other three. Decide by checking
+consumers, and record the choice: `ModelEntry.Downloaded` is being **removed** from the wire in Task 5 for
+carrying no information (R29), so re-adding it belongs here, together with the rows that would make it mean
+something.
 
 **Files:**
 - Modify: `services/shared/noderec/noderec.go` (delete `Models`, `ModelsByEngine`, `LoadedByEngine`, `DownloadedByEngine` and rewrite `Equals`, `EngineModels`), `services/nvpair-engine-manager/models.go` + `loadedwatch.go` (emit capacity instead of the maps), `services/nvpair-node-scanner/{directory.go,enrich_hosts.go,daemon.go}`, `services/nvpair-ui-broker/{discovery.go,manualnodes.go,modelrequest.go}`, `services/nvpair-proxy/{proxy.go,discovery.go,modelrequest.go}`, `services/nvpair-manual-nodes/manager.go`, `services/nvpair-tui/ui/{nodeswire.go,nodesmodel.go,nodedetail.go}`, `desktop/src/electron/service-bridge/modular-state.ts`, and every test file named in the inventories.
