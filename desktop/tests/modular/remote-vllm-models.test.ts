@@ -98,4 +98,71 @@ describe('remote vLLM model rows', () => {
             .models.find(models => models.nodeId === nodeId && models.engineType === 'ollama')
         expect(ollama?.inventoryKnown).toBe(true)
     })
+
+    // The capacity records become the source the moment they arrive: rows for
+    // every model the engine lists, residency straight from the rows, and no
+    // name list needed anywhere in the snapshot.
+    it('capacity by engine drives loaded rows when the name lists are absent', () => {
+        const models = remoteModels(
+            'remote-vllm-capacity-rows',
+            {
+                capacityByEngine: {
+                    vllm: {
+                        engine: 'vllm',
+                        slotsTotal: 8,
+                        slotsInUse: 1,
+                        queueLength: 0,
+                        contextPool: 32768,
+                        observedAtUnix: 1766000000,
+                        models: [
+                            {
+                                name: 'Qwen/Qwen3.5-4B',
+                                loaded: true,
+                                slotsShare: 8,
+                                inFlightEngine: 1
+                            },
+                            {
+                                name: 'mistralai/Ministral-3-3B-Instruct-2512',
+                                loaded: false,
+                                downloaded: false
+                            }
+                        ]
+                    }
+                }
+            },
+            'vllm'
+        )
+
+        // Rows read means the inventory is known even with no downloaded key.
+        expect(models?.inventoryKnown).toBe(true)
+        expect(models?.models).toEqual([
+            expect.objectContaining({ name: 'Qwen/Qwen3.5-4B', status: 'loaded' }),
+            expect.objectContaining({
+                name: 'mistralai/Ministral-3-3B-Instruct-2512',
+                status: 'idle'
+            })
+        ])
+    })
+
+    // The dominant path: Ollama, LM Studio, and vLLM peers carry no per-model
+    // rows, and a peer that predates the capacity map keeps being read from
+    // its name lists exactly as before. Absence of the field is "not read",
+    // never "serves nothing".
+    it('a peer that predates capacity keeps showing its name lists', () => {
+        const models = remoteModels(
+            'remote-vllm-predates-capacity',
+            {
+                models: ['qwen-api'],
+                modelsByEngine: { vllm: ['qwen-api'] },
+                loadedByEngine: { vllm: ['Qwen/Qwen3.5-4B'] },
+                downloadedByEngine: { vllm: ['Qwen/Qwen3.5-4B'] }
+            },
+            'vllm'
+        )
+
+        expect(models?.inventoryKnown).toBe(true)
+        expect(models?.models).toEqual([
+            expect.objectContaining({ name: 'Qwen/Qwen3.5-4B', status: 'loaded' })
+        ])
+    })
 })

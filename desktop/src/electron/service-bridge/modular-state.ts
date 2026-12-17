@@ -149,6 +149,45 @@ interface NodeHardware {
     inferenceHardwareIds?: string[]
 }
 
+/**
+ * One model's row inside an engine's capacity record, exactly as
+ * `nvpair-engine-manager`'s capacity reader publishes it through the scanner
+ * and `noderec.ModelEntry` carries it. `loaded` is residency in memory (a
+ * sleeping model counts); `downloaded` is a stated disk fact, and `null`
+ * means this reader says nothing about download — never "off disk". The
+ * counters keep the same rule: `null` is "the engine did not report it",
+ * never zero.
+ */
+interface ModelEntry {
+    name: string
+    loaded: boolean
+    downloaded: boolean | null
+    slotsShare: number | null
+    contextPerSlot: number | null
+    inFlightEngine: number | null
+}
+
+/**
+ * One engine's capacity record from `AvailableNode.capacityByEngine`,
+ * mirroring `noderec.EngineCapacity`. The states its Go counterpart documents
+ * are deliberately preserved here: an engine key absent from the parsed map
+ * means the record was not read; `models: null` means the inventory was not
+ * read; `models: []` means the inventory was read and the engine serves
+ * nothing — the wire omits `omitempty` on `models` precisely so that
+ * distinction survives the hop. Only `models` and the config counters drive
+ * the UI today; the live counters and the receipt stamp ride along so the
+ * mirror never freezes a stale sweep, and stay unrendered until stage 4.
+ */
+interface EngineCapacity {
+    engine: string
+    slotsTotal: number | null
+    slotsInUse: number | null
+    queueLength: number | null
+    contextPool: number | null
+    observedAtUnix: number
+    models: ModelEntry[] | null
+}
+
 interface ModularNode extends NodeHardware {
     discoveryRecordId?: string
     identityVerification?: NodeIdentityVerification
@@ -218,6 +257,18 @@ interface ModularNode extends NodeHardware {
     // a missing key means it was not read. Mirrors
     // noderec.DirectoryNode.DownloadedByEngine.
     downloadedByEngine: Record<string, string[]>
+    // Per-engine capacity records from `AvailableNode.capacityByEngine`, keyed by
+    // engine-manager engine name ("ollama", "lmstudio", "llamacpp", "vllm"). When
+    // an engine's record states its inventory (its `models` are non-null) the
+    // ladder in {@link ModularBridgeState.modelsForEngine} and
+    // {@link loadedNamesForEngine} reads that engine entirely from the records —
+    // they ride the scanner's ~2 s capacity sweep while the name lists above ride
+    // the ~15 s model sweep, and a blended answer can call one model resident and
+    // idle inside one render. An engine with no record (Ollama and LM Studio
+    // permanently, every engine on a pre-capacity peer) keeps being read from the
+    // name lists — the dominant path. Mirrors
+    // noderec.DirectoryNode.CapacityByEngine.
+    capacityByEngine: Record<string, EngineCapacity>
     engines: Record<ProxyEngine, EnginePresence>
     lastSeen: number
 }
@@ -355,6 +406,73 @@ function nullableStringValue(value: JsonValue | undefined): string | null {
 
 function nullableNumberValue(value: JsonValue | undefined): number | null {
     return typeof value === 'number' ? value : null
+}
+
+/**
+ * A reported boolean fact, keeping "not reported" (null) distinct from a
+ * reported false — the same rule {@link nullableNumberValue} states for
+ * numbers, which is what lets a capacity row that says nothing about
+ * download sit apart from one that says the model is on disk and one that
+ * says it is not.
+ */
+function nullableBooleanValue(value: JsonValue | undefined): boolean | null {
+    return typeof value === 'boolean' ? value : null
+}
+
+/**
+ * One row of a capacity record. A row without a usable object shape is
+ * dropped by {@link parseCapacityByEngine} rather than guessed at; a row
+ * whose counters are absent parses them as null, the wire's own "not
+ * reported", never zero.
+ */
+function parseCapacityModel(value: JsonValue): ModelEntry | null {
+    const obj = objectValue(value)
+    if (!obj) return null
+    return {
+        name: stringValue(obj.name),
+        loaded: booleanValue(obj.loaded),
+        downloaded: nullableBooleanValue(obj.downloaded),
+        slotsShare: nullableNumberValue(obj.slotsShare),
+        contextPerSlot: nullableNumberValue(obj.contextPerSlot),
+        inFlightEngine: nullableNumberValue(obj.inFlightEngine)
+    }
+}
+
+/**
+ * Parse the broker `AvailableNode.capacityByEngine` map (engine name ->
+ * capacity record). A missing or malformed field yields `{}` — no engine has
+ * a record, which every consumer below reads as "not read" and defers to the
+ * name lists. Within a record, `models` keeps the three-state distinction the
+ * Go side exists to express: absent or `null` parses to null (the inventory
+ * was not read), `[]` stays an empty array (read, and the engine serves
+ * nothing), and rows parse entry for entry. The map key is the authority for
+ * the engine name on the way in — the producer names each record from its
+ * key — so a malformed engine entry is dropped as "no record for it" and the
+ * parsed record follows the key, never a payload field.
+ */
+function parseCapacityByEngine(value: JsonValue | undefined): Record<string, EngineCapacity> {
+    const obj = objectValue(value)
+    if (!obj) return {}
+    const out: Record<string, EngineCapacity> = {}
+    for (const [engine, entry] of Object.entries(obj)) {
+        const record = objectValue(entry)
+        if (!record) continue
+        const models = Array.isArray(record.models)
+            ? record.models
+                  .map(parseCapacityModel)
+                  .filter((model): model is ModelEntry => model !== null)
+            : null
+        out[engine] = {
+            engine,
+            slotsTotal: nullableNumberValue(record.slotsTotal),
+            slotsInUse: nullableNumberValue(record.slotsInUse),
+            queueLength: nullableNumberValue(record.queueLength),
+            contextPool: nullableNumberValue(record.contextPool),
+            observedAtUnix: numberValue(record.observedAtUnix),
+            models
+        }
+    }
+    return out
 }
 
 function serviceErrorSeverity(value: JsonValue | undefined): ServiceErrorSeverity | undefined {
@@ -496,12 +614,24 @@ function pendingEngineOpIdleTimeoutMs(status: EngineProcessStatus): number {
 }
 
 /**
- * The set of models a node reports loaded in memory for an engine, read from
- * `ModularNode.loadedByEngine` (enriched from the backend's per-engine
- * `loadedByEngine`), whose keys use the engine-manager's spelling.
+ * The set of models a node reports loaded in memory for an engine. When the
+ * engine's capacity records state their inventory (`models` non-null), the
+ * residency comes from the rows' `loaded` flag alone and the name lists are
+ * not consulted — the ladder is exclusive so the same model can never be
+ * called resident and idle inside one render. Otherwise the
+ * `ModularNode.loadedByEngine` name list (enriched from the backend's
+ * per-engine `loadedByEngine`, whose keys use the engine-manager's spelling)
+ * answers — which is the dominant path, since Ollama and LM Studio have no
+ * rows at all.
  */
 function loadedNamesForEngine(node: ModularNode | undefined, engineType: EngineType): Set<string> {
-    return new Set(node?.loadedByEngine[engineManagerName(engineType)] ?? [])
+    if (!node) return new Set()
+    const managerEngine = engineManagerName(engineType)
+    const capacity = node.capacityByEngine[managerEngine]
+    if (capacity !== undefined && capacity.models !== null) {
+        return new Set(capacity.models.filter(model => model.loaded).map(model => model.name))
+    }
+    return new Set(node.loadedByEngine[managerEngine] ?? [])
 }
 
 function sameStringList(left: string[], right: string[]): boolean {
@@ -804,6 +934,9 @@ function parseProxyNode(params: JsonValue | undefined, engine: ProxyEngine): Mod
         // broker-enriched value is preserved across the proxy merge (see mergeNode).
         loadedByEngine: {},
         downloadedByEngine: {},
+        // The proxy feed never measures capacity; the broker merge preserves
+        // whatever records it last reported (see mergeNode).
+        capacityByEngine: {},
         nodeInfoPort: 0,
         nodeInfoUp: false,
         // A proxy `node/*` event carries no broker ranking; its `Addresses` are
@@ -909,6 +1042,11 @@ function parseBrokerNode(params: JsonValue | undefined): ModularNode | null {
         // Broker `AvailableNode.downloadedByEngine`: what a vLLM peer has
         // downloaded, reported even while it is stopped. `omitempty` on the wire.
         downloadedByEngine: parseModelsByEngine(obj.downloadedByEngine),
+        // Broker `AvailableNode.capacityByEngine`: each engine's live capacity
+        // record from the scanner's sweep. `omitempty` on the wire — absent for
+        // a peer that has never been swept, which is "not read" and defers to
+        // the name lists above, never "serves nothing".
+        capacityByEngine: parseCapacityByEngine(obj.capacityByEngine),
         engines: emptyEngines(),
         lastSeen: normalizeLastSeen(numberValue(obj.lastSeen) || numberValue(obj.last_seen))
     }
@@ -963,6 +1101,11 @@ function sameNode(left: ModularNode, right: ModularNode): boolean {
         // unchanged) must still count as a node change so the loaded dot updates.
         sameModelsByEngine(left.loadedByEngine, right.loadedByEngine) &&
         sameModelsByEngine(left.downloadedByEngine, right.downloadedByEngine) &&
+        // Capacity records gate on config facts only. A residency flip or an
+        // inventory arriving or leaving must reach the renderer; the ~2 s
+        // counter and receipt-stamp refreshes must not, or the bridge notifies
+        // every busy node twice a second (rulings R36/R38).
+        sameCapacityByEngine(left.capacityByEngine, right.capacityByEngine) &&
         sameEngines(left.engines, right.engines)
     )
 }
@@ -981,6 +1124,87 @@ function sameModelsByEngine(
     if (leftKeys.length !== Object.keys(right).length) return false
     for (const key of leftKeys) {
         if (!(key in right) || !sameStringList(left[key], right[key])) return false
+    }
+    return true
+}
+
+/**
+ * Compare two capacity rows by the config facts `EngineCapacity.EqualConfig`
+ * compares: name, residency, download (presence-sensitive — "not reported"
+ * is not false), slot share, and per-slot context. The live in-flight
+ * counter is deliberately absent, so a model merely gaining a request never
+ * looks like a changed node.
+ */
+function sameCapacityModelConfig(left: ModelEntry, right: ModelEntry): boolean {
+    return (
+        left.name === right.name &&
+        left.loaded === right.loaded &&
+        left.downloaded === right.downloaded &&
+        left.slotsShare === right.slotsShare &&
+        left.contextPerSlot === right.contextPerSlot
+    )
+}
+
+/**
+ * Compare two capacity model lists the way Go's EqualConfig does: rows
+ * identified by name so a peer that reorders its list is not a change —
+ * {@link sameStringSet} on the names, never {@link sameStringList}, which is
+ * the mistake {@link sameModelsByEngine} still makes for the name lists and
+ * which must not be carried into the capacity comparison — and the
+ * nil-versus-empty distinction preserved ("not read" is not "serves
+ * nothing").
+ */
+function sameCapacityModels(left: ModelEntry[] | null, right: ModelEntry[] | null): boolean {
+    if ((left === null) !== (right === null)) return false
+    if (left === null || right === null) return true
+    if (
+        !sameStringSet(
+            left.map(model => model.name),
+            right.map(model => model.name)
+        )
+    ) {
+        return false
+    }
+    const rightByName = new Map(right.map(model => [model.name, model]))
+    for (const model of left) {
+        const other = rightByName.get(model.name)
+        if (other === undefined || !sameCapacityModelConfig(model, other)) return false
+    }
+    return true
+}
+
+/**
+ * Compare one engine's capacity records by config facts only — the TypeScript
+ * reading of `EngineCapacity.EqualConfig`: engine, slot ceiling, context
+ * pool, and per model its name, residency, download, slot share, and
+ * per-slot context. SlotsInUse, QueueLength, InFlightEngine and
+ * observedAtUnix are deliberately absent: capacity-bearing nodes republish
+ * every ~2 s with those advanced (ruling R36), so a gate that counted them
+ * would churn the renderer on every sweep. This decides only whether to
+ * *act* (notify); the mirror stores every record received regardless of its
+ * answer (ruling R38).
+ */
+function sameCapacityConfig(left: EngineCapacity, right: EngineCapacity): boolean {
+    return (
+        left.engine === right.engine &&
+        left.slotsTotal === right.slotsTotal &&
+        left.contextPool === right.contextPool &&
+        sameCapacityModels(left.models, right.models)
+    )
+}
+
+/** Compare two per-engine capacity maps: same engine keys, each pair equal
+ * by config facts. A key arriving or leaving is a config change; reordering
+ * rows within a record is not. */
+function sameCapacityByEngine(
+    left: Record<string, EngineCapacity>,
+    right: Record<string, EngineCapacity>
+): boolean {
+    const leftKeys = Object.keys(left)
+    if (leftKeys.length !== Object.keys(right).length) return false
+    for (const key of leftKeys) {
+        const other = right[key]
+        if (other === undefined || !sameCapacityConfig(left[key], other)) return false
     }
     return true
 }
@@ -2157,22 +2381,35 @@ class ModularBridgeState {
     }
 
     /**
-     * Attribute a node's model list to one proxy engine. The backend's per-engine
-     * breakdown (`AvailableNode.modelsByEngine`) is authoritative when present,
-     * so a dual-engine node attributes each model to the engine that serves it.
-     * A pre-attribution peer sends no map, so the flat `AvailableNode.models`
+     * Attribute a node's model list to one proxy engine. An engine whose
+     * capacity record states its inventory is read entirely from the rows —
+     * that is the whole precedence of the gate's decision table (ruling R35):
+     * a record with rows is authoritative, `models: null` means not read and
+     * defers, and an empty list is the engine's stated "serves nothing". With
+     * no stated inventory, the backend's per-engine breakdown
+     * (`AvailableNode.modelsByEngine`) is authoritative when present, so a
+     * dual-engine node attributes each model to the engine that serves it. A
+     * pre-attribution peer sends no map, so the flat `AvailableNode.models`
      * union is attributed only when exactly one proxy engine is active (never
-     * cross-attributed when multiple run). Mirrors
-     * noderec.DirectoryNode.EngineModels.
+     * cross-attributed when multiple run). The ladder is **exclusive**:
+     * capacity residency is ~2 s fresh and the name lists ~15 s, so a blended
+     * answer could report one model served and not served inside one render.
+     * Mirrors the precedence `noderec.DirectoryNode.EngineModels` documents
+     * with the capacity records in front.
      */
     private modelsForEngine(node: ModularNode, engine: ProxyEngine): string[] {
+        const managerEngine = engineManagerName(engine)
+        const capacity = node.capacityByEngine[managerEngine]
+        if (capacity !== undefined && capacity.models !== null) {
+            return capacity.models.map(model => model.name)
+        }
         // An engine with a separate disk inventory (vLLM) reports
         // its downloaded inventory apart: that is the list to manage, plus
         // anything loaded that is not in it, such as a model served from a local
         // path. Its advertised entry includes models loadable on request.
-        const downloaded = node.downloadedByEngine[engineManagerName(engine)]
+        const downloaded = node.downloadedByEngine[managerEngine]
         if (downloaded !== undefined) {
-            const loaded = node.loadedByEngine[engineManagerName(engine)] ?? []
+            const loaded = node.loadedByEngine[managerEngine] ?? []
             return [...downloaded, ...loaded.filter(name => !downloaded.includes(name))]
         }
         // Per-engine attribution is authoritative when the node carries any:
@@ -2181,7 +2418,7 @@ class ModularBridgeState {
         // engine serves none (NOT the cross-engine union). Mirrors
         // noderec.DirectoryNode.EngineModels.
         if (Object.keys(node.modelsByEngine).length > 0) {
-            return node.modelsByEngine[engineManagerName(engine)] ?? []
+            return node.modelsByEngine[managerEngine] ?? []
         }
         // Fallback for a pre-attribution peer: the flat union is unattributed, so
         // attribute it only when exactly one proxy engine is active on the node,
@@ -2194,6 +2431,8 @@ class ModularBridgeState {
 
     private toEngineModels(node: ModularNode, engine: ProxyEngine): EngineModels {
         const loaded = loadedNamesForEngine(node, engine)
+        const managerEngine = engineManagerName(engine)
+        const capacity = node.capacityByEngine[managerEngine]
         return {
             engineType: engine,
             nodeId: node.id,
@@ -2203,10 +2442,15 @@ class ModularBridgeState {
             // An engine whose list is read from disk is listed while stopped, so
             // an empty list reads as "nothing downloaded". That is true only when
             // its inventory was actually read; a peer that could not be read, or
-            // whose list never arrived, is unknown.
+            // whose list never arrived, is unknown. A capacity record whose
+            // models are non-null is a read too — rows present or an empty
+            // inventory both state it, `null` does not — and an engine outside
+            // the stopped-listing set has always been known by its advertised
+            // list.
             inventoryKnown:
                 !EnginesListingModelsWhenStopped.includes(engine) ||
-                engineManagerName(engine) in node.downloadedByEngine
+                managerEngine in node.downloadedByEngine ||
+                (capacity !== undefined && capacity.models !== null)
         }
     }
 
@@ -2900,6 +3144,11 @@ class ModularBridgeState {
             modelsByEngine: existing.modelsByEngine,
             loadedByEngine: existing.loadedByEngine,
             downloadedByEngine: existing.downloadedByEngine,
+            // Capacity is likewise broker-owned: the proxy feed measures only
+            // presence, and blanking the records here would freeze residency
+            // displays at the next sweep against a name list the node may not
+            // even send. Every received broker record is kept as it arrived.
+            capacityByEngine: existing.capacityByEngine,
             engines: setEngine(existing.engines, engine, next.engines[engine]),
             lastSeen: Math.max(existing.lastSeen, next.lastSeen)
         }
