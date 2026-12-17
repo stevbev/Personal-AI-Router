@@ -881,6 +881,18 @@ Say in the commit body and the `pair-release-intent:v1` block that this changes 
 
 The stage's deliverable is a measurement, not only a build (§7 stage 1: "Ship, and *measure the cluster* before any policy change").
 
+**One observation to make deliberately (ruling R28, the only stage-2 item this task can settle):** the
+capacity reader decides whether a model may be probed from a `GET /models` **snapshot**, so a model whose
+`--sleep-idle-seconds` elapses between that snapshot and its `/slots?model=X` gets woken by the observation
+itself. The window is one round-trip wide, so it is rare — and Task 4's Warn escalation makes the aggregate
+case visible, since a router that is woken repeatedly shows up as slow-but-failing sweeps. During the
+baseline run, with `--sleep-idle-seconds 300` at its shipped value, watch for models that never appear to
+sleep: pick a quiet engine, load one model, let it idle past the sleep interval, and confirm `GET /models`
+still reports `status.value == "sleeping"` after several sweeps (OBL-6). If it does not, that is the race
+firing at a rate that matters, and the stage-2 fix is a bounded **per-request** timeout on the proxied
+`/slots` read — not a second status check, which only narrows the same window. Record the answer either way;
+a clean negative is a result too, and it is the only evidence stage 2 will have that the race is theoretical.
+
 **Files:**
 - Create: `docs/superpowers/plans/2026-12-15-stage1-cluster-baseline.md` (the filled-in record, not a template)
 

@@ -413,6 +413,17 @@ matches `role: "router"`. Two consequences bind every reader:
    (`server-context.cpp:4624-4626`), so a reader can learn whether metrics are enabled instead of
    probing with a request; PAIR does not need that today, and the recorded 400 remains the authority.
 
+**Known gap in the sleeping-model rule (recorded 2026-12-16, stage-2).** The reader enforces rule 2 from a
+**snapshot**: it reads `GET /models`, sees `status.value == "loaded"`, and only then issues
+`/slots?model=X`. A model whose `--sleep-idle-seconds` fires *inside* the reader's own budget — after the
+status read, before the proxied `/slots` lands — is then woken by what was meant to be a pure observation.
+The window is one round-trip wide per model and bounded by `capacitySweepTimeout`, so it is rare, but it is
+real and it is the one outcome rule 2 exists to prevent. Closing it needs a bounded **per-request** timeout
+on the proxied read, so a queued `/slots` aborts rather than waking — not a second status check, which only
+narrows the same window. Accepted for stage 1: the failure mode is one model sleeping later than it would
+have, never a wrong capacity number, and `Loaded` is unaffected. It is a measurement obligation on the
+stage-1 baseline, not a correctness gate.
+
 A side effect worth recording: the router merges its own argv into every model child and
 `unset_reserved_args` (`server-models.cpp:469-485,726`) does not strip `--metrics` or `--parallel`,
 which is what makes `/metrics?model=X` answer at all once PAIR passes the flag.
