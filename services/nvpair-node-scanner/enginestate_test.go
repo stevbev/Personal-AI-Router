@@ -198,10 +198,16 @@ func TestApplyCapacity_KeepsThePreviousSampleWhenAPeerFails(t *testing.T) {
 // and slot drift with an unchanged ceiling both reaches the record and
 // republishes the node — the counters are what this loop exists to carry, there
 // is no periodic directory resync behind it, and a consumer's freshness window
-// is measured against the stamp publication is what delivers. Config changes
-// publish for the reason they always did. This test asserted the opposite before
-// R36, and passed only because the store was gated on the counter-blind
-// comparator.
+// is measured against the stamp publication is what delivers. The config-change
+// segments below predate R36 and no longer discriminate a config change from a
+// steady one: because the receipt stamp advances every sweep, every sweep
+// republishes now. What they prove is that a config difference reaches the
+// stored record and travels on the sweep that saw it; the comparison that
+// really separates config from counters is pinned at comparator level in
+// services/shared/noderec/noderec_test.go:275 and :329-335, which fix exactly
+// the fields EqualConfig — the capacity comparator inside DirectoryNode.Equals —
+// does and does not read. This test asserted the opposite before R36, and
+// passed only because the store was gated on the counter-blind comparator.
 func TestApplyCapacity_FiresNodeUpdatedForEveryDifferenceIncludingQueueDrift(t *testing.T) {
 	d := newRefreshTestDaemon()
 	var output bytes.Buffer
@@ -236,11 +242,15 @@ func TestApplyCapacity_FiresNodeUpdatedForEveryDifferenceIncludingQueueDrift(t *
 	require.NotNil(t, record.SlotsInUse)
 	assert.Equal(t, 3, *record.SlotsInUse, "the drifted slot usage must be what is stored")
 
-	// The slot ceiling 8→4 is a config change and must publish exactly once.
+	// The slot ceiling 8→4: the new ceiling must reach the stored record and
+	// reach subscribers on the sweep that saw it. That sweep publishes like
+	// every other one now — the receipt stamp advances regardless of what
+	// changed — so this pins the stored value and its delivery, not a
+	// publication only a config change could trigger.
 	stub.set(http.StatusOK, body(4, 0, 0, 8192))
-	require.True(t, d.refreshNodeCapacityOnce(t.Context(), target), "a ceiling change is a change")
+	require.True(t, d.refreshNodeCapacityOnce(t.Context(), target), "a sweep reporting a new ceiling succeeds")
 	assert.Equal(t, []string{noderec.NotifyNodeUpdated}, readNotifyMethods(t, &output),
-		"a slot-ceiling change must fire discovery:node-updated")
+		"the sweep that saw the new ceiling publishes, like every sweep")
 	got, present := d.dir.get("peer-A")
 	require.True(t, present)
 	record, ok = got.EngineCapacity("ollama")
@@ -248,12 +258,20 @@ func TestApplyCapacity_FiresNodeUpdatedForEveryDifferenceIncludingQueueDrift(t *
 	require.NotNil(t, record.SlotsTotal)
 	assert.Equal(t, 4, *record.SlotsTotal, "the published record carries the new ceiling")
 
-	// A per-row allocation change is config too — slotsShare and
-	// contextPerSlot describe how the pool is divided, not how busy it is.
+	// A per-row allocation change — slotsShare and contextPerSlot describe
+	// how the pool is divided, not how busy it is — pins the same pair of
+	// facts: stored, and delivered on the sweep that saw it.
 	stub.set(http.StatusOK, body(4, 0, 0, 4096))
-	require.True(t, d.refreshNodeCapacityOnce(t.Context(), target), "a per-row context change is a change")
+	require.True(t, d.refreshNodeCapacityOnce(t.Context(), target), "a sweep reporting new per-row allocation succeeds")
 	assert.Equal(t, []string{noderec.NotifyNodeUpdated}, readNotifyMethods(t, &output),
-		"a per-row allocation change must fire discovery:node-updated")
+		"the sweep that saw the new allocation publishes, like every sweep")
+	got, present = d.dir.get("peer-A")
+	require.True(t, present)
+	record, ok = got.EngineCapacity("ollama")
+	require.True(t, ok)
+	require.Len(t, record.Models, 1)
+	require.NotNil(t, record.Models[0].ContextPerSlot)
+	assert.Equal(t, 4096, *record.Models[0].ContextPerSlot, "the new per-row allocation is what is stored")
 }
 
 // The guarded apply mirrors applyModels: a result may only land on a record
@@ -506,4 +524,99 @@ func TestPublishSelf_RetainsLocalCapacityWithoutWaitingForHTTP(t *testing.T) {
 	require.True(t, ok, "re-publication must not blank the local capacity")
 	require.NotNil(t, record.SlotsTotal)
 	assert.Equal(t, 8, *record.SlotsTotal)
+}
+
+// R39 pin: the fold above means the cache must not outlive the service it
+// describes. An engine-manager that unregisters and re-registers — the
+// unregister's usual sequel, on the same port or another — is a different
+// endpoint, and the old numbers describe a service that is no longer there.
+// localModels has the same gap and is deliberately NOT the precedent: a
+// models list is replaced wholesale by the next 15 s sweep, whereas capacity
+// publishes every 2 s, so a stale fold is actively propagated instead of
+// sitting quietly until something asks. The whole map drops, so the record
+// reads "not read" — the state every consumer already treats as no opinion —
+// until a fresh loopback fetch lands.
+func TestPublishSelf_DropsCachedLocalCapacityWhenTheEngineManagerServiceGoesAway(t *testing.T) {
+	d := newRefreshTestDaemon()
+	_, port := startCapacityStub(t, http.StatusOK,
+		`{"engines":{"ollama":{"slotsTotal":8,"models":[{"name":"llama3:8b","loaded":true}]}}}`)
+	d.reg.register(noderec.RegisterParams{Service: noderec.ServiceEngineManager, Port: port})
+	d.publishSelf()
+	target, present := d.dir.get("self-node-uuid")
+	require.True(t, present)
+	require.True(t, d.refreshNodeCapacityOnce(t.Context(), target), "the loopback capacity fetch should land")
+
+	// The owned engine-manager unregisters. The rebuilt local record must
+	// read "not read" rather than carry the departed endpoint's numbers.
+	d.reg.unregister(noderec.ServiceEngineManager)
+	d.publishSelf()
+	got, present := d.dir.get("self-node-uuid")
+	require.True(t, present)
+	assert.False(t, got.HasService(noderec.ServiceEngineManager), "the service really left the local record")
+	assert.Nil(t, got.CapacityByEngine, "a local record without the engine-manager service must not carry capacity")
+
+	// A re-registration must not resurrect the old endpoint's answer. This
+	// is the case the fold makes dangerous: with the service advertised
+	// again, the cached map would ride every 2 s publication as if the new
+	// endpoint had reported it.
+	d.reg.register(noderec.RegisterParams{Service: noderec.ServiceEngineManager, Port: port + 1})
+	d.publishSelf()
+
+	got, present = d.dir.get("self-node-uuid")
+	require.True(t, present)
+	require.True(t, got.HasService(noderec.ServiceEngineManager), "the re-registration itself landed")
+	assert.Nil(t, got.CapacityByEngine,
+		"a re-registered engine-manager starts unread; the dead endpoint's capacity must not be folded back")
+}
+
+// sameCapacity's outer nil guard — (a == nil) == (b == nil) — is what keeps
+// "no sweep has reported this node" (nil) distinct from "every sweep read
+// every engine and none is queryable" (empty map), and that difference is
+// exactly the owner gate's line between no opinion and an authoritative
+// nothing. maps.EqualFunc collapses the two, so without the guard a
+// nil↔empty transition publishes nothing and the consumer keeps the shape
+// the last sweep did NOT report. Drive both directions through the real
+// fetch — `{"engines":null}` decodes to nil, `{"engines":{}}` to an empty
+// map — and assert exactly one publication each way plus the stored shape.
+func TestApplyCapacity_PublishesNilAndEmptyCapacityTransitionsInBothDirections(t *testing.T) {
+	d := newRefreshTestDaemon()
+	var output bytes.Buffer
+	d.codec = NewCodec(&output)
+	stub, port := startCapacityStub(t, http.StatusOK,
+		`{"engines":{"ollama":{"slotsTotal":8,"models":[]}}}`)
+	target := seedEMNode(d, "peer-G", "127.0.0.1", port)
+
+	require.True(t, d.refreshNodeCapacityOnce(t.Context(), target), "initial populate is a valid fetch")
+	require.Equal(t, []string{noderec.NotifyNodeUpdated}, readNotifyMethods(t, &output),
+		"acquiring capacity for the first time must publish the node")
+
+	// Live map → "engines":null: the producer answered and read no engine
+	// this sweep. That replaces the map with nil and republishes.
+	stub.set(http.StatusOK, `{"engines":null}`)
+	require.True(t, d.refreshNodeCapacityOnce(t.Context(), target), "an all-unknown sweep is a successful fetch")
+	require.Equal(t, []string{noderec.NotifyNodeUpdated}, readNotifyMethods(t, &output))
+	got, present := d.dir.get("peer-G")
+	require.True(t, present)
+	assert.Nil(t, got.CapacityByEngine, `the null sweep stores nil ("no opinion"), not an empty map`)
+
+	// null → {} is a change in the other direction, and the one that only
+	// the guard can see: exactly one publication, and the record shows a
+	// non-nil empty map.
+	stub.set(http.StatusOK, `{"engines":{}}`)
+	require.True(t, d.refreshNodeCapacityOnce(t.Context(), target))
+	require.Equal(t, []string{noderec.NotifyNodeUpdated}, readNotifyMethods(t, &output),
+		"nil to empty must publish: no opinion and authoritative nothing are different states")
+	got, present = d.dir.get("peer-G")
+	require.True(t, present)
+	require.NotNil(t, got.CapacityByEngine, `the empty sweep stores a non-nil map ("read, nothing")`)
+	assert.Empty(t, got.CapacityByEngine)
+
+	// And back the other way, once more exactly one publication.
+	stub.set(http.StatusOK, `{"engines":null}`)
+	require.True(t, d.refreshNodeCapacityOnce(t.Context(), target))
+	require.Equal(t, []string{noderec.NotifyNodeUpdated}, readNotifyMethods(t, &output),
+		"empty to nil must publish in the other direction")
+	got, present = d.dir.get("peer-G")
+	require.True(t, present)
+	assert.Nil(t, got.CapacityByEngine, "and the record reads no opinion again")
 }

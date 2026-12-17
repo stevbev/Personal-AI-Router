@@ -241,9 +241,9 @@ const modelsRefreshConcurrency = 16
 // telemetryRefreshConcurrency limits simultaneous enrichment GETs across every
 // telemetry tick. One pool of permits now funds two request families, since
 // dispatchTelemetry's node-info GETs and dispatchCapacity's engine-manager
-// capacity GETs share it (ruling D4 — deliberately one bounded, drainable pool
-// rather than two, so total in-flight work stays a single number regardless of
-// which loop is dispatching). The families have different budgets, node-info up
+// capacity GETs share it. One bounded, drainable pool rather than two is
+// deliberate: total in-flight work stays a single number regardless of which
+// loop is dispatching. The families have different budgets, node-info up
 // to nodeInfoFetchTimeout and capacity up to capacityFetchTimeout, and the order
 // they ask is deliberate: capacity is dispatched second, so when the pool is
 // saturated a capacity worker queues behind the node-info workers that asked
@@ -1168,6 +1168,19 @@ func (d *daemon) publishSelfLocked() {
 		if d.localCapacity != nil {
 			node.CapacityByEngine = d.localCapacity
 		}
+	} else {
+		// But the cache must not outlive the service it describes: a folded
+		// answer is only this host's own if it came from the endpoint that is
+		// still there. Unregister the owned engine-manager — or re-register
+		// it, the unregister's usual sequel, same port or another — and the
+		// cached map belongs to a service that is gone. localModels above has
+		// the same gap and is deliberately not the precedent: its list is
+		// replaced wholesale by the next 15 s sweep, whereas this field now
+		// publishes every 2 s, so a stale fold is actively propagated rather
+		// than sitting quietly. Drop the whole map — the field reads "not
+		// read", the one state every consumer already treats as no opinion —
+		// until a fresh loopback sweep replaces it.
+		d.localCapacity = nil
 	}
 
 	method := noderec.NotifyNodeUpdated

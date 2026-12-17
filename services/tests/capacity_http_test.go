@@ -6,11 +6,12 @@
 // answering only /v1/engine-state), pulls its capacity on the 2 s loop, and
 // carries the document out in discovery:node-* for the local record. Nothing
 // at compile time ties the scanner's engineCapacityPath string to
-// engine-manager's engineCapacityPath constant, and the broker does not yet
-// relay capacity on its own projection, so this test speaks to the scanner's
-// stdio directly: the stub answers only that path, and the assertions are the
-// full noderec.DirectoryNode the scanner publishes. A renamed path, a
-// decoder that collapses "models":[] into null or vice versa, or a fetch that
+// engine-manager's engineCapacityPath constant, and this is the scanner↔
+// engine-manager half of that contract — the broker's own projection is not
+// under test here — so the test speaks to the scanner's stdio directly: the
+// stub answers only that path, and the assertions are the full
+// noderec.DirectoryNode the scanner publishes. A renamed path, a decoder that
+// collapses "models":[] into null or vice versa, or a fetch that
 // never lands all fail here instead of reporting nothing forever.
 package tests
 
