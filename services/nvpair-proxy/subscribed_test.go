@@ -5,6 +5,7 @@ package main
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -291,7 +292,10 @@ func TestReplaceSubscribed_StoresEveryCapacitySampleAndAnnouncesOnlyConfigChange
 	rec := &recRW{}
 	f := newTestProxy(profile, NewCodec(rec), NewDiscovery(), profile.FacadePort).soleFacade()
 
-	snapshot := func(slotsInUse, queueLength int, observedAt int64, rows []noderec.ModelEntry) json.RawMessage {
+	// frame is one discovery:nodes document for this one node, with the capacity
+	// map left to the caller: a nil map here is the arrival in which the node
+	// states no capacity at all, which the sample helper below always does.
+	frame := func(capacity map[string]noderec.EngineCapacity) json.RawMessage {
 		out, err := json.Marshal(noderec.GetNodesResult{Nodes: []noderec.DirectoryNode{{
 			DiscoveryRecordID:    "record-a",
 			IdentityVerification: noderec.IdentityLocal,
@@ -299,20 +303,30 @@ func TestReplaceSubscribed_StoresEveryCapacitySampleAndAnnouncesOnlyConfigChange
 			Name:                 "host-a",
 			IP:                   "192.0.2.41",
 			Services:             map[noderec.ServiceKey]noderec.ServiceStatus{profile.DiscoveryService: {Port: profile.FacadePort}},
-			CapacityByEngine: map[string]noderec.EngineCapacity{
-				profile.Name: {
-					Engine:         profile.Name,
-					SlotsTotal:     capacityInt(4),
-					SlotsInUse:     capacityInt(slotsInUse),
-					QueueLength:    capacityInt(queueLength),
-					ObservedAtUnix: observedAt,
-					Models:         rows,
-				},
-			},
+			CapacityByEngine:     capacity,
 		}}})
 		require.NoError(t, err, "marshal snapshot")
 		return out
 	}
+
+	snapshot := func(slotsInUse, queueLength int, observedAt int64, rows []noderec.ModelEntry) json.RawMessage {
+		return frame(map[string]noderec.EngineCapacity{
+			profile.Name: {
+				Engine:         profile.Name,
+				SlotsTotal:     capacityInt(4),
+				SlotsInUse:     capacityInt(slotsInUse),
+				QueueLength:    capacityInt(queueLength),
+				ObservedAtUnix: observedAt,
+				Models:         rows,
+			},
+		})
+	}
+
+	// updateCount counts announced node/updated notifications so a later assert
+	// cannot pass on one fired by an earlier snapshot: rec.String() accumulates
+	// everything this facade has written. The method is engine-namespaced on the
+	// wire, hence the unquoted suffix.
+	updateCount := func() int { return strings.Count(rec.String(), "node/updated") }
 
 	storedCapacity := func() noderec.EngineCapacity {
 		nodes := f.discovery.Nodes()
@@ -339,6 +353,30 @@ func TestReplaceSubscribed_StoresEveryCapacitySampleAndAnnouncesOnlyConfigChange
 	f.replaceSubscribed(snapshot(3, 7, 1700000004, moved))
 	assert.Contains(t, rec.String(), "node/updated", "a changed ceiling is a node change to announce")
 	require.Equal(t, 2, *storedCapacity().Models[0].SlotsShare, "the changed config must be stored too")
+
+	// The claim itself disappearing, then appearing again. Nothing else moves:
+	// same identity, same name inventory, and the record that comes back carries
+	// the same config facts as the one that left. So the announce below can only
+	// come from capacityEqual treating "no record" and "a record" as the
+	// different statements they are — unknown→known and known→unknown are
+	// different statements to a consumer that renders or routes on the record.
+	// These are ordinary arrivals: a peer upgrading to a capacity-carrying build,
+	// an R40 contested identity resolving the map it withheld, an engine becoming
+	// queryable or uninstalled.
+	beforeGone := updateCount()
+	f.replaceSubscribed(frame(nil))
+	assert.Equal(t, beforeGone+1, updateCount(),
+		"a capacity claim disappearing is a node change to announce")
+	stored := f.discovery.Nodes()
+	require.Len(t, stored, 1)
+	assert.Nil(t, stored[0].Capacity,
+		"the store keeps what it was given: a withheld snapshot replaces the record, it does not keep last-good")
+
+	beforeBack := updateCount()
+	f.replaceSubscribed(snapshot(3, 7, 1700000006, moved))
+	assert.Equal(t, beforeBack+1, updateCount(),
+		"the same claim appearing again is a node change to announce, even with unchanged config")
+	require.NotNil(t, storedCapacity().Models[0].SlotsShare, "the reappearing record must be stored")
 }
 
 // The stable host UUID keeps routing and scheduling independent of PC renames
