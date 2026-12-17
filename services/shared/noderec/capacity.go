@@ -106,8 +106,11 @@ func (a EngineCapacity) EqualConfig(b EngineCapacity) bool {
 }
 
 // Equal reports whether two records are identical in every field, counters and
-// observation time included. It exists for tests, which need to assert exact
-// decoded values; directory comparison uses EqualConfig.
+// observation time included. Tests use it to assert exact decoded values, and
+// the node-scanner's capacity fetch uses it to decide whether a sweep has to
+// republish the directory, because that comparison must see the live counters
+// and the receipt stamp. DirectoryNode.Equals — announcement dedup, promote, and
+// every other change detection that load must not churn — uses EqualConfig.
 func (a EngineCapacity) Equal(b EngineCapacity) bool {
 	if a.Engine != b.Engine ||
 		a.ObservedAtUnix != b.ObservedAtUnix ||
