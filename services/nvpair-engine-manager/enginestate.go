@@ -207,9 +207,13 @@ func (s engineCapacitySample) toWire(engine string) noderec.EngineCapacity {
 	if s.Models != nil {
 		record.Models = make([]noderec.ModelEntry, 0, len(s.Models))
 		for name, model := range s.Models {
-			// Downloaded stays false: the capacity reader records residency,
-			// not download state, and the shared field is a bool with no
-			// "not reported" spelling.
+			// Downloaded is left nil on purpose. Every row this reader emits
+			// names a resident model — its engine's /models surface lists only
+			// loaded and sleeping models — so false would assert the opposite
+			// of what is true and true would be this serializer inventing a
+			// fact instead of relaying one. Nil means what it says: this reader
+			// does not report download state, and DirectoryNode.DownloadedByEngine
+			// is the disk inventory.
 			record.Models = append(record.Models, noderec.ModelEntry{
 				Name:           name,
 				Loaded:         model.Loaded,

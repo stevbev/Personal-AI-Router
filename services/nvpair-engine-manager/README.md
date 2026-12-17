@@ -404,17 +404,27 @@ recorded, without reading an engine for the request:
 
 ```json
 {"engines":{"llamacpp":{"engine":"llamacpp","slotsTotal":8,"slotsInUse":3,
-  "queueLength":1,"models":[{"name":"qwen:7b","loaded":true,"downloaded":false,
+  "queueLength":1,"models":[{"name":"qwen:7b","loaded":true,
   "slotsShare":8,"contextPerSlot":4096,"inFlightEngine":3}],
   "observedAtUnix":1765000000}}}
 ```
 
 | On the wire | Meaning |
 | --- | --- |
-| engine key absent | this host does not have that engine installed, or a sweep has not completed |
+| engine key absent | the record was not read: the engine is not installed, or has no state block on this host |
 | `"models": []` | the inventory was read and the engine serves **nothing** |
 | `"models": null` | the inventory was **not** read (Ollama, LM Studio, an adopted process, a stopped engine) |
 | counter absent | the engine did not report it — never 0, and never this node's guess |
+| `downloaded` absent | **this reader does not report download state.** It is not evidence the model is off disk: `downloadedByEngine` on `engine:models` is the disk inventory. Today no row on this endpoint ever carries the key, because the capacity reader only sees resident models and has nothing honest to say |
+
+A present `slotsTotal` is not always the engine's own answer. For llama.cpp it is
+the child's `total_slots`, read from the engine; for vLLM it is **PAIR's own
+`--max-num-seqs` launch claim**, because that engine publishes no slot ceiling —
+a consumer that must not act on this node's own assertion (a routing gate
+confirming capacity with the engine, say) has to know which engine is speaking.
+A per-engine read failure does not drop the engine's key: the sweep publishes a
+present record whose counters are all unreported, which is a different claim from
+"not read".
 
 `observedAtUnix` is when the engine was read, not when the request arrived, and
 it is the only freshness signal on the document: a refresh that fails keeps the

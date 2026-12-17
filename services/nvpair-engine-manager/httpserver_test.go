@@ -308,33 +308,44 @@ func TestEngineCapacityHandler_ReportsTheCachedSampleWithoutSweepingTheEngine(t 
 	}, record.Models[0])
 }
 
-// TestEngineCapacityHandler_ListsEachEnginesModelsInNameOrder pins that the
-// model rows are ordered: they come from a map, so toWire's sort is the only
-// thing making the document deterministic. A reordered list is not a state
-// change (EqualConfig sorts before comparing), but a reader diffing bytes would
-// see one on every fetch.
+// TestEngineCapacityHandler_ListsEachEnginesModelsInNameOrder pins that repeated
+// fetches of an unchanged sweep are byte-identical, which is the stated reason
+// the rows are sorted: they come out of a Go map, so an unsorted toWire would
+// answer the same question differently on each request. Byte-equality across
+// calls is the assertion that cannot be faked — one call that happens to come
+// out in name order proves nothing, because map order is randomized per iteration.
 func TestEngineCapacityHandler_ListsEachEnginesModelsInNameOrder(t *testing.T) {
+	resident := []string{llamaQwen, llamaDeep, "alpha:y", "zephyr:x"}
+	routes := map[string]capacityRoute{"/models": ok(modelsDoc(resident...))}
+	for _, model := range resident {
+		routes["/slots"+q(model)] = ok(slotsJSON(8, 1, 4096))
+		routes["/metrics"+q(model)] = ok(metricsText(1, 0))
+	}
 	ex := llamaTestExecutor(t, "llamacpp")
-	ex.client = capacityTransport(t, map[string]capacityRoute{
-		"/models":                 ok(modelsDoc(llamaQwen, llamaDeep)),
-		"/slots" + q(llamaQwen):   ok(slotsJSON(8, 2, 4096)),
-		"/slots" + q(llamaDeep):   ok(slotsJSON(8, 1, 4096)),
-		"/metrics" + q(llamaQwen): ok(metricsText(2, 0)),
-		"/metrics" + q(llamaDeep): ok(metricsText(1, 0)),
-	}, nil)
+	ex.client = capacityTransport(t, routes, nil)
 	markRunning(t, ex, "llamacpp", nil)
 	_, err := ex.engineCapacity(context.Background())
 	require.NoError(t, err)
 
-	code, body := serveEngineCapacity(t, ex)
-	require.Equal(t, http.StatusOK, code)
+	first := ""
+	for fetch := range 6 {
+		code, body := serveEngineCapacity(t, ex)
+		require.Equal(t, http.StatusOK, code)
+		if fetch == 0 {
+			first = body
+			continue
+		}
+		require.Equal(t, first, body,
+			"fetch %d of an unchanged sweep differed; the first fetch was %s", fetch, first)
+	}
+
 	var doc capacityWireDoc
-	require.NoError(t, json.Unmarshal([]byte(body), &doc))
+	require.NoError(t, json.Unmarshal([]byte(first), &doc))
 	names := make([]string, 0, len(doc.Engines["llamacpp"].Models))
 	for _, entry := range doc.Engines["llamacpp"].Models {
 		names = append(names, entry.Name)
 	}
-	require.Equal(t, []string{llamaDeep, llamaQwen}, names)
+	require.Equal(t, []string{"alpha:y", llamaDeep, llamaQwen, "zephyr:x"}, names)
 }
 
 // TestEngineCapacityHandler_AnswersServiceUnavailableWhenNoSampleHasBeenTaken

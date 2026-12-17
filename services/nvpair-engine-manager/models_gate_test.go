@@ -7,7 +7,9 @@
 // node's own scanner keeps reading them over loopback in plaintext in every
 // membership state (that is what makes a standalone machine still show its own
 // models and its own engines). Every route serveHTTP registers comes from
-// gatedSurfaces in httpserver.go, and both gate checks below walk that list.
+// gatedSurfaces in httpserver.go; the canned checks below walk that list's
+// paths, and TestGatedSurface_KeepsEveryRegisteredRouteBehindBothGates drives
+// the muxes themselves.
 package main
 
 import (
@@ -92,9 +94,12 @@ func okHandler(t *testing.T) http.Handler {
 	})
 }
 
-// Both checks below walk gatedSurfacePaths() (httpserver.go), the paths of the
-// same list serveHTTP registers both muxes from, so a route that reaches a mux
-// is a route both gates have already run against.
+// The two checks below take a path so they can be run for every route in
+// gatedSurfaces, but note what that walk does and does not prove: each check
+// wraps a canned okHandler and never touches a mux, so it proves the gate itself
+// refuses the right callers at that path, not that the route was registered
+// behind the gate. TestGatedSurface_KeepsEveryRegisteredRouteBehindBothGates
+// drives the real muxes for that second half.
 
 // requirePlaintextServesOnlyLoopback is the plaintext personality's contract for
 // one route: this node's own scanner is served, every other caller is refused.
@@ -174,13 +179,14 @@ func requirePinnedPeerForEveryClusterRequest(t *testing.T, path string) {
 	test("unclustered", false)
 }
 
-// TestModelSurface_LoopbackOnlyForPlaintext: the plaintext personality serves this
-// node's own scanner and nothing else. It must keep working while unclustered —
-// a standalone machine reads its own inventory this way — and must refuse a LAN
-// caller, which is the leak this gate closes.
+// TestModelSurface_RestrictsPlaintextToLoopback: the plaintext personality serves
+// this node's own scanner and nothing else. It must keep working while
+// unclustered — a standalone machine reads its own inventory this way — and must
+// refuse a LAN caller, which is the leak this gate closes. It runs for every
+// gated route so the gate's contract is checked at each path; that the routes are
+// actually behind the gate is
+// TestGatedSurface_KeepsEveryRegisteredRouteBehindBothGates' job.
 func TestModelSurface_RestrictsPlaintextToLoopback(t *testing.T) {
-	// The table, not just this route: every gated path is walked here so a new
-	// endpoint cannot be registered on the plaintext mux without the gate.
 	for _, path := range gatedSurfacePaths() {
 		t.Run("path "+path, func(t *testing.T) {
 			requirePlaintextServesOnlyLoopback(t, path)
@@ -196,7 +202,8 @@ func TestCapacitySurface_RestrictsPlaintextToLoopback(t *testing.T) {
 	requirePlaintextServesOnlyLoopback(t, engineCapacityPath)
 }
 
-// TestModelSurface_PinGateIsUnconditional: the mTLS personality admits a pinned
+// TestModelSurface_RequiresPinnedPeerForEveryClusterRequest: the mTLS personality
+// admits a pinned
 // cluster peer and nobody else — including while this node belongs to no cluster,
 // where it must admit no one at all rather than falling open.
 func TestModelSurface_RequiresPinnedPeerForEveryClusterRequest(t *testing.T) {
@@ -213,4 +220,47 @@ func TestModelSurface_RequiresPinnedPeerForEveryClusterRequest(t *testing.T) {
 // a certificate this node pins.
 func TestCapacitySurface_RequiresPinnedPeerForEveryClusterRequest(t *testing.T) {
 	requirePinnedPeerForEveryClusterRequest(t, engineCapacityPath)
+}
+
+// TestGatedSurface_KeepsEveryRegisteredRouteBehindBothGates drives the muxes
+// serveHTTP actually serves, rather than a gate wrapped around a canned handler.
+// The canned checks above cannot fail for an unregistered or ungated path; this
+// one can: a route reaching either mux without its gate answers something other
+// than the gate's refusal. What the loopback and pinned-peer cases assert is only
+// that the gate did not refuse, since the real handlers answer 200 or 503
+// depending on cached state that is not this test's subject.
+func TestGatedSurface_KeepsEveryRegisteredRouteBehindBothGates(t *testing.T) {
+	exec := newTestExecutor(t, testEngineManifest(filepath.Join(t.TempDir(), "missing"+exeExt())))
+	unclustered := clustertrust.Open(t.TempDir())
+	plain, cluster := gatedMuxes(exec, unclustered)
+
+	serve := func(h http.Handler, path, remote string) (int, string) {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req.RemoteAddr = remote
+		h.ServeHTTP(rec, req)
+		return rec.Code, rec.Body.String()
+	}
+
+	for _, path := range gatedSurfacePaths() {
+		t.Run("plaintext "+path, func(t *testing.T) {
+			code, body := serve(plain, path, "192.168.1.42:51234")
+			require.Equal(t, http.StatusForbidden, code,
+				"a LAN caller reached %s in cleartext: it is not behind loopbackOnly (body %q)", path, body)
+			require.Contains(t, body, "plaintext")
+
+			code, _ = serve(plain, path, "127.0.0.1:51234")
+			require.NotEqual(t, http.StatusForbidden, code,
+				"this node's own scanner was refused at %s", path)
+		})
+
+		// No client certificate at all: whatever this node's membership is, an
+		// unauthenticated caller must meet the pin gate on every route.
+		t.Run("cluster "+path, func(t *testing.T) {
+			code, body := serve(cluster, path, "127.0.0.1:51234")
+			require.Equal(t, http.StatusForbidden, code,
+				"an unauthenticated caller reached %s: it is not behind requirePinnedPeer (body %q)", path, body)
+			require.Contains(t, body, "pinned cluster peer")
+		})
+	}
 }

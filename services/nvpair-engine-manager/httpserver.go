@@ -40,12 +40,31 @@ type gatedSurface struct {
 	handler func(*Executor) http.Handler
 }
 
-// gatedSurfaces is every LAN route this service serves. serveHTTP registers both
-// muxes from this list, and the gate tests in models_gate_test.go walk the same
-// list's paths, so a route added here is covered by both gates automatically.
+// gatedSurfaces is every LAN route this service serves, and gatedMuxes
+// registers both personalities from this one list. That is the real guarantee:
+// a route cannot reach a mux without both gates wrapped around it, because there
+// is no other way onto these muxes. What it does NOT buy is test coverage of the
+// gated *handlers*: the gate checks in models_gate_test.go wrap a canned
+// okHandler, so they prove the gates, not that a given route is behind them.
+// TestGatedSurface_KeepsEveryRegisteredRouteBehindBothGates closes that gap by
+// driving these muxes.
 var gatedSurfaces = []gatedSurface{
 	{modelsPath, func(exec *Executor) http.Handler { return modelsHandler(exec) }},
 	{engineCapacityPath, func(exec *Executor) http.Handler { return engineCapacityHandler(exec) }},
+}
+
+// gatedMuxes builds the two personalities: the plaintext mux, whose every route
+// is restricted to loopback, and the cluster mux, whose every route is restricted
+// to pinned peers.
+func gatedMuxes(exec *Executor, mesh *clustertrust.Mesh) (plain, cluster *http.ServeMux) {
+	plain = http.NewServeMux()
+	cluster = http.NewServeMux()
+	for _, surface := range gatedSurfaces {
+		handler := surface.handler(exec)
+		plain.Handle(surface.path, loopbackOnly(handler))
+		cluster.Handle(surface.path, requirePinnedPeer(mesh, handler))
+	}
+	return plain, cluster
 }
 
 // gatedSurfacePaths is gatedSurfaces' routes, for callers that need the paths
@@ -87,13 +106,7 @@ func gatedSurfacePaths() []string {
 func serveHTTP(ctx context.Context, port int, exec *Executor, mesh *clustertrust.Mesh) {
 	addr := net.JoinHostPort("0.0.0.0", strconv.Itoa(port))
 
-	plainMux := http.NewServeMux()
-	tlsMux := http.NewServeMux()
-	for _, surface := range gatedSurfaces {
-		handler := surface.handler(exec)
-		plainMux.Handle(surface.path, loopbackOnly(handler))
-		tlsMux.Handle(surface.path, requirePinnedPeer(mesh, handler))
-	}
+	plainMux, tlsMux := gatedMuxes(exec, mesh)
 
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
