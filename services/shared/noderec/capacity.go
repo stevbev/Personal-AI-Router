@@ -92,16 +92,17 @@ type EngineCapacity struct {
 // engine, the slot ceiling, the context pool, and per model its name,
 // residency, download, slot share, and per-slot context. It ignores the live
 // counters — SlotsInUse, QueueLength, InFlightEngine — and ObservedAtUnix,
-// because DirectoryNode.Equals drives a directory republish over the network
-// and a queue-depth wobble on a 2 s fetch must never cause one. That limit is
-// about this comparator alone: the scanner's capacity fetch decides whether a
-// sweep republishes with Equal, which counts every one of them, so the live
-// numbers still travel. The rule this encodes is the one every capacity
-// consumer needs — store the whole sweep, and let a comparison like this decide
-// only whether to act on it, never whether to keep it. Loaded counts
-// as config, not as a counter: residency already republishes today through
-// LoadedByEngine and routing reads it. Model rows are compared by name in a
-// stable order, so a peer that reorders its list is not a change.
+// because DirectoryNode.Equals drives a change decision that travels over the
+// network and a queue-depth wobble on a 2 s fetch must never cause one. Loaded
+// counts as config, not as a counter: residency already republishes today
+// through LoadedByEngine and routing reads it. Model rows are compared by name
+// in a stable order, so a peer that reorders its list is not a change.
+//
+// This ignores the live numbers; it does not make them invisible. The
+// node-scanner's capacity fetch republishes on them using Equal, below. The
+// rule every capacity consumer has to keep: store the whole sweep, and let a
+// comparison like this one decide only whether to act on the record, never
+// whether to keep it.
 func (a EngineCapacity) EqualConfig(b EngineCapacity) bool {
 	if a.Engine != b.Engine ||
 		!equalIntPtr(a.SlotsTotal, b.SlotsTotal) ||
@@ -115,9 +116,10 @@ func (a EngineCapacity) EqualConfig(b EngineCapacity) bool {
 // Equal reports whether two records are identical in every field, counters and
 // observation time included. Tests use it to assert exact decoded values, and
 // the node-scanner's capacity fetch uses it to decide whether a sweep has to
-// republish the directory, because that comparison must see the live counters
-// and the receipt stamp. DirectoryNode.Equals — announcement dedup, promote, and
-// every other change detection that load must not churn — uses EqualConfig.
+// republish the directory, because that decision has to see the live counters
+// and the receipt stamp. DirectoryNode.Equals uses EqualConfig instead — its
+// two non-test call sites are promote and the local node-info update, where a
+// busy engine must not make the node itself look like it changed.
 func (a EngineCapacity) Equal(b EngineCapacity) bool {
 	if a.Engine != b.Engine ||
 		a.ObservedAtUnix != b.ObservedAtUnix ||
