@@ -14,8 +14,16 @@ import (
 	"time"
 
 	"nvpair-shared/applog"
+	"nvpair-shared/noderec"
 	"nvpair-shared/schedulerwire"
 )
+
+// capacityFreshness is how long a stored engine-capacity sample is believed —
+// the same window as gpuTelemetryFreshness, because both are refreshed by the
+// scanner's 2 s loop and 10 s is that code's judgment about how many missed
+// polls to tolerate. A sample older than this reads as absent, never as a
+// bound; a dead producer must cost us an opinion, not a frozen one.
+const capacityFreshness = 10 * time.Second
 
 // Version is stamped at build time via -ldflags "-X main.Version=...".
 // See versions.json at the repo root for the source of truth.
@@ -40,13 +48,16 @@ type Manager struct {
 
 	// mu guards all in-memory state below: the recompute cadence, the node
 	// universe (set of discovered ids), the workload catalog, GPU telemetry,
-	// and the last-emitted order per engine.
-	mu        sync.Mutex
-	interval  time.Duration
-	nodes     map[string]bool
-	catalog   map[wlKey]workload
-	telemetry map[string]gpuTelemetryState
-	emitted   map[string]engineState
+	// per-host engine capacity with its receipt stamps, and the last-emitted
+	// order per engine.
+	mu         sync.Mutex
+	interval   time.Duration
+	nodes      map[string]bool
+	catalog    map[wlKey]workload
+	telemetry  map[string]gpuTelemetryState
+	capacity   map[string]map[string]noderec.EngineCapacity
+	capacityAt map[string]time.Time
+	emitted    map[string]engineState
 
 	// recomputeMu serializes event, timer, and forced recomputes through their
 	// notifications. An older timer result therefore cannot be emitted after a
@@ -65,14 +76,47 @@ func NewManager(codec *Codec, interval time.Duration) *Manager {
 		interval = intervalFloor
 	}
 	return &Manager{
-		codec:     codec,
-		interval:  interval,
-		nodes:     make(map[string]bool),
-		catalog:   make(map[wlKey]workload),
-		telemetry: make(map[string]gpuTelemetryState),
-		emitted:   make(map[string]engineState),
-		tickCh:    make(chan struct{}, 1),
+		codec:      codec,
+		interval:   interval,
+		nodes:      make(map[string]bool),
+		catalog:    make(map[wlKey]workload),
+		telemetry:  make(map[string]gpuTelemetryState),
+		capacity:   make(map[string]map[string]noderec.EngineCapacity),
+		capacityAt: make(map[string]time.Time),
+		emitted:    make(map[string]engineState),
+		tickCh:     make(chan struct{}, 1),
 	}
+}
+
+// engineCapacityFor returns the host's stored per-engine capacity records, or
+// nil when the host is absent or its sample has aged past capacityFreshness.
+// The two conditions are deliberately indistinguishable to callers: a stale
+// sample must read as "no opinion", never as a bound.
+//
+// The returned map is the stored one. applyNodesChanged replaces each host's
+// map wholesale on every snapshot and never mutates a stored map afterwards,
+// so callers may read it without copying — but must not write to it.
+func (m *Manager) engineCapacityFor(hostUUID string) map[string]noderec.EngineCapacity {
+	return m.engineCapacityForAt(hostUUID, time.Now())
+}
+
+// engineCapacityForAt exists so freshness can be tested without wall-clock
+// sleeps, like rankAt. Freshness compares against the scheduler's own receipt
+// stamp — the peer's observedAtUnix never enters this decision.
+func (m *Manager) engineCapacityForAt(hostUUID string, now time.Time) map[string]noderec.EngineCapacity {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.freshCapacityAt(hostUUID, now)
+}
+
+// freshCapacityAt answers the same question for a caller that already holds
+// m.mu (status). Absent and stale both return nil.
+func (m *Manager) freshCapacityAt(hostUUID string, now time.Time) map[string]noderec.EngineCapacity {
+	receivedAt, ok := m.capacityAt[hostUUID]
+	if !ok || now.Sub(receivedAt) > capacityFreshness {
+		return nil
+	}
+	return m.capacity[hostUUID]
 }
 
 // Run emits the ready notification and drives the read loop until the parent

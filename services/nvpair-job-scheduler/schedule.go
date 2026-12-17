@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"nvpair-shared/engines"
+	"nvpair-shared/noderec"
 	"nvpair-shared/schedulerwire"
 )
 
@@ -163,11 +164,24 @@ func (m *Manager) status() statusResult {
 		}
 		engines[e] = EngineSchedule{Engine: e, Emitted: emitted, LastEmittedAt: st.lastEmittedAt}
 	}
-	return statusResult{IntervalMs: m.interval.Milliseconds(), Engines: engines}
+	// The capacity section mirrors how emitted is surfaced: it shows what the
+	// scheduler currently believes, nothing else. Hosts whose sample is stale
+	// are absent exactly like absent hosts (the freshCapacityAt rule, the same
+	// verdict the accessor gives), and fresh records travel unaltered — nils
+	// are not normalized into empties on the way out.
+	now := time.Now()
+	capacity := make(map[string]map[string]noderec.EngineCapacity, len(m.capacity))
+	for hostUUID := range m.capacity {
+		if fresh := m.freshCapacityAt(hostUUID, now); fresh != nil {
+			capacity[hostUUID] = fresh
+		}
+	}
+	return statusResult{IntervalMs: m.interval.Milliseconds(), Engines: engines, Capacity: capacity}
 }
 
 // statusResult is the scheduler:get-status response shape.
 type statusResult struct {
-	IntervalMs int64                     `json:"interval_ms"`
-	Engines    map[string]EngineSchedule `json:"engines"`
+	IntervalMs int64                                        `json:"interval_ms"`
+	Engines    map[string]EngineSchedule                    `json:"engines"`
+	Capacity   map[string]map[string]noderec.EngineCapacity `json:"capacity"`
 }

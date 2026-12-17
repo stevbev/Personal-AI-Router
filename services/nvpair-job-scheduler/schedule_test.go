@@ -220,6 +220,107 @@ func TestRank_UnknownAndStaleTelemetryUseNeutralPressure(t *testing.T) {
 	assert.Equal(t, unknownGPUPressure, pressureOf(ranks, "c"), "unexpected neutral-pressure ranking (%v)", ranks)
 }
 
+// TestRank_OrderIsUnchangedByCapacityFactsAlone is this stage's load-bearing
+// pin: the same node/telemetry/workload fixture with capacity stored on one
+// manager and without it on the other must produce identical rank snapshots —
+// byte-identical emitted NodeRank structs. Capacity is an input the scheduler
+// holds this stage and never ranks on.
+func TestRank_OrderIsUnchangedByCapacityFactsAlone(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	without := mgrWith(nopRW{}, []string{"a", "b", "c"},
+		wl("1", "ollama", "running", "x", "b"),
+	)
+	with := mgrWith(nopRW{}, []string{"a", "b", "c"},
+		wl("1", "ollama", "running", "x", "b"),
+	)
+	for id, utilization := range map[string]uint32{"a": 90, "b": 0, "c": 50} {
+		telemetry := noderec.NodeTelemetry{HostUUID: id, GPUUtilizationPct: utilization, TelemetryValid: true}
+		without.applyTelemetryAt(telemetry, now)
+		with.applyTelemetryAt(telemetry, now)
+	}
+
+	// The only difference between the two managers: one is fed the discovery
+	// feed exactly as it arrives with capacity — including a cold R41 row.
+	with.applyNodesChanged(json.RawMessage(`[
+		{"hostUuid":"a","capacityByEngine":{"llamacpp":{
+			"engine":"llamacpp","slotsTotal":4,"slotsInUse":4,"queueLength":7,
+			"models":[{"name":"big.gguf","loaded":true,"downloaded":true},{"name":"cold.gguf","loaded":false,"downloaded":false}]
+		}}},
+		{"hostUuid":"b","capacityByEngine":{"ollama":{"engine":"ollama","slotsTotal":1,"models":null}}},
+		{"hostUuid":"c","capacityByEngine":{"vllm":{"engine":"vllm","slotsTotal":8,"models":[]}}}
+	]`))
+	require.NotNil(t, with.engineCapacityForAt("a", now.Add(time.Hour)), "the fixture must actually hold stored capacity")
+
+	wantOrder, wantRanks := without.rankAt(now)
+	gotOrder, gotRanks := with.rankAt(now)
+	assertStrs(t, gotOrder, wantOrder)
+	assert.Equal(t, wantRanks, gotRanks, "ranks")
+
+	wantJSON, err := json.Marshal(wantRanks)
+	require.NoError(t, err, "marshal ranks without capacity")
+	gotJSON, err := json.Marshal(gotRanks)
+	require.NoError(t, err, "marshal ranks with capacity")
+	assert.Equal(t, string(wantJSON), string(gotJSON), "emitted NodeRank structs must be byte-identical with and without capacity")
+}
+
+// TestStatus_SurfacesStoredCapacityAndOmitsHostsWithoutAFreshSample:
+// scheduler:get-status carries a capacity section relaying each host's stored
+// records unaltered — nils stay nils, empties stay empties, a cold row keeps
+// its downloaded:false through the response's re-marshal — while a host with a
+// stale sample or no sample at all is simply absent, indistinguishable between
+// the two.
+func TestStatus_SurfacesStoredCapacityAndOmitsHostsWithoutAFreshSample(t *testing.T) {
+	rec := &capRW{}
+	m := NewManager(NewCodec(rec), 24*time.Hour)
+	m.handleMessage(&Message{
+		JSONRPC: "2.0",
+		Method:  "discovery:nodes-changed",
+		Params: json.RawMessage(`[
+			{"hostUuid":"uuid-a","capacityByEngine":{"llamacpp":{
+				"engine":"llamacpp","slotsTotal":2,
+				"models":[{"name":"cold.gguf","loaded":false,"downloaded":false}]
+			}}},
+			{"hostUuid":"uuid-b"},
+			{"hostUuid":"uuid-old","capacityByEngine":{"ollama":{"engine":"ollama","models":[]}}}
+		]`),
+	})
+	// Age uuid-old's receipt stamp past the window instead of wall-clock
+	// sleeping: the sample itself is intact, only its freshness verdict moves.
+	m.mu.Lock()
+	m.capacityAt["uuid-old"] = time.Now().Add(-capacityFreshness - time.Hour)
+	m.mu.Unlock()
+
+	id := json.RawMessage(`7`)
+	m.handleMessage(&Message{JSONRPC: "2.0", ID: &id, Method: "scheduler:get-status"})
+
+	var response struct {
+		Result struct {
+			Capacity map[string]map[string]noderec.EngineCapacity `json:"capacity"`
+		} `json:"result"`
+	}
+	decoded := false
+	for line := range strings.SplitSeq(rec.String(), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || !strings.Contains(line, `"id":7`) {
+			continue
+		}
+		require.NoError(t, json.Unmarshal([]byte(line), &response), "decode scheduler:get-status response")
+		decoded = true
+	}
+	require.True(t, decoded, "scheduler:get-status response frame")
+
+	assert.Equal(t, map[string]noderec.EngineCapacity{"llamacpp": {
+		Engine:     "llamacpp",
+		SlotsTotal: intPtr(2),
+		Models:     []noderec.ModelEntry{{Name: "cold.gguf", Loaded: false, Downloaded: boolPtr(false)}},
+	}}, response.Result.Capacity["uuid-a"], "the section relays the stored record without normalizing it")
+	_, stale := response.Result.Capacity["uuid-old"]
+	assert.False(t, stale, "a host whose sample aged past the window must look exactly like an absent host")
+	_, neverReported := response.Result.Capacity["uuid-b"]
+	assert.False(t, neverReported, "a host the feed gave no capacity map to has no section entry")
+	assert.Contains(t, rec.String(), `"downloaded":false`, "the response's re-marshal must not drop a downloaded:false cold row")
+}
+
 // TestRank_UnplacedIgnored: a workload with no scheduledOn counts toward no node.
 func TestRank_IgnoresUnplacedWorkloads(t *testing.T) {
 	m := mgrWith(nopRW{}, []string{"a", "b"},

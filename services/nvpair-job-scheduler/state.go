@@ -6,6 +6,9 @@ package main
 import (
 	"encoding/json"
 	"log/slog"
+	"time"
+
+	"nvpair-shared/noderec"
 )
 
 // workload is the subset of the workload-manager Workload object (WM spec §6)
@@ -38,6 +41,14 @@ type removeParams struct {
 type availableNode struct {
 	ID       string `json:"id"`
 	HostUUID string `json:"hostUuid"`
+	// CapacityByEngine is the host's per-engine capacity as the scanner's
+	// sweep last reported it, arriving on the discovery:nodes-changed feed the
+	// scheduler already subscribes to (the broker's scheduling snapshot carries
+	// it since Task 8). The scheduler stores it verbatim — an absent engine
+	// key, a nil model list, and an empty one are three different wire states
+	// and must stay three different states here — and reads nothing out of it
+	// yet: nothing ranks on capacity this stage.
+	CapacityByEngine map[string]noderec.EngineCapacity `json:"capacityByEngine,omitempty"`
 }
 
 // key is the node's operational identity: its hostUuid, matching the value
@@ -62,6 +73,23 @@ type wlKey struct {
 // applyNodesChanged replaces the node universe with the broker's latest
 // discovery snapshot (a bare array of nodes). It reports whether the set
 // changed, so callers can skip no-op recomputes.
+//
+// The changed verdict is a node-universe statement only, and it gates just the
+// recompute — never the capacity store. Peers refresh their engine counters
+// every ~2 s with the node set identical; storing only on a universe change
+// would freeze those counters at the snapshot that introduced the host (the
+// defect class R38 pins producer-side), while treating a counter refresh as a
+// universe change would churn recomputes for a fact nothing ranks on.
+//
+// Capacity is one sweep's whole answer per host: the new map replaces the old
+// wholesale (an engine the snapshot omits is gone, never merged), and the map
+// swaps in the same m.mu section as the node set so the two can never
+// disagree. A snapshot that carries no capacity map for a host stores nothing:
+// "no opinion" and "opinion: no queryable engine" (an empty map) stay
+// distinct. ObservedAtUnix is the peer's clock and is never consulted;
+// freshness downstream runs against the receipt time stamped here, exactly as
+// applyTelemetryAt normalizes age at receipt — a peer's clock is never the
+// reference.
 func (m *Manager) applyNodesChanged(params json.RawMessage) bool {
 	var nodes []availableNode
 	if err := json.Unmarshal(params, &nodes); err != nil {
@@ -69,21 +97,32 @@ func (m *Manager) applyNodesChanged(params json.RawMessage) bool {
 		return false
 	}
 	set := make(map[string]bool, len(nodes))
+	capacity := make(map[string]map[string]noderec.EngineCapacity, len(nodes))
+	capacityAt := make(map[string]time.Time, len(nodes))
+	receivedAt := time.Now()
 	for _, n := range nodes {
-		if k := n.key(); k != "" {
-			set[k] = true
+		k := n.key()
+		if k == "" {
+			continue
+		}
+		set[k] = true
+		if n.CapacityByEngine != nil {
+			capacity[k] = n.CapacityByEngine
+			capacityAt[k] = receivedAt
 		}
 	}
 	m.mu.Lock()
 	changed := !sameNodeSet(m.nodes, set)
 	m.nodes = set
+	m.capacity = capacity
+	m.capacityAt = capacityAt
 	for hostUUID := range m.telemetry {
 		if !set[hostUUID] {
 			delete(m.telemetry, hostUUID)
 		}
 	}
 	m.mu.Unlock()
-	slog.Debug("node universe updated", "count", len(set))
+	slog.Debug("node universe updated", "count", len(set), "withCapacity", len(capacity))
 	return changed
 }
 

@@ -32,6 +32,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"nvpair-shared/jsonrpc"
+	"nvpair-shared/noderec"
 	"nvpair-shared/schedulerwire"
 )
 
@@ -265,6 +266,72 @@ func rankSyntheticDepths(depths map[string]int) []string {
 		return nodes[i] < nodes[j]
 	})
 	return nodes
+}
+
+// TestScheduler_StoresCapacityFromTheDiscoveryFeedWithoutRankingOnIt drives the
+// real scheduler binary with a discovery:nodes-changed frame shaped like the
+// broker's scheduling snapshot (the Task 8 projection): AvailableNode entries
+// carrying capacityByEngine — a llama.cpp record with a ruling R41 cold row
+// (loaded:false, downloaded:false, no slot facts), a vLLM-style record with
+// counters but no rows, an engine that read as serving nothing, and a second
+// peer carrying no capacity map at all. A forced recompute must emit rank
+// snapshots byte-identical to the emission made with the same universe, and
+// scheduler:get-status must return the raw records for stage-1 measurement.
+func TestScheduler_StoresCapacityFromTheDiscoveryFeedWithoutRankingOnIt(t *testing.T) {
+	stdin, msgs, cleanup := startSchedulerProc(t, "--interval", "1h")
+	t.Cleanup(cleanup)
+	waitForMethod(t, msgs, "ready", 10*time.Second)
+
+	writeRawFrame(t, stdin, `{"jsonrpc":"2.0","method":"discovery:nodes-changed","params":[`+
+		`{"hostUuid":"cap-a","capacityByEngine":{`+
+		`"llamacpp":{"engine":"llamacpp","slotsTotal":2,"slotsInUse":1,"observedAtUnix":1700000000,"models":[`+
+		`{"name":"warm.gguf","loaded":true,"downloaded":true,"slotsShare":2,"inFlightEngine":0},`+
+		`{"name":"cold.gguf","loaded":false,"downloaded":false}]},`+
+		`"vllm":{"engine":"vllm","slotsTotal":8,"queueLength":0,"observedAtUnix":1700000000,"models":null},`+
+		`"ollama":{"engine":"ollama","observedAtUnix":1700000000,"models":[]}}},`+
+		`{"hostUuid":"cap-b"}]}`)
+
+	initial := waitForPriorityPair(t, msgs, 5*time.Second)
+	for _, engine := range []string{"ollama", "lmstudio"} {
+		assertScheduleOrder(t, engine, initial[engine].Nodes, []string{"cap-a", "cap-b"})
+	}
+
+	// A forced recompute is what a ranking on capacity would have had to
+	// move on: the emitted ranks must come back byte-identical.
+	writeRawFrame(t, stdin, `{"jsonrpc":"2.0","id":91,"method":"scheduler:tick"}`)
+	require.Nil(t, waitForResponseID(t, msgs, 91, 5*time.Second).Error, "scheduler:tick")
+	forced := waitForPriorityPair(t, msgs, 5*time.Second)
+	for _, engine := range []string{"ollama", "lmstudio"} {
+		initialRanks, err := json.Marshal(initial[engine].Ranks)
+		require.NoError(t, err, "marshal %s initial ranks", engine)
+		forcedRanks, err := json.Marshal(forced[engine].Ranks)
+		require.NoError(t, err, "marshal %s forced ranks", engine)
+		assert.Equal(t, string(initialRanks), string(forcedRanks), "engine %s forced rank snapshot", engine)
+	}
+
+	writeRawFrame(t, stdin, `{"jsonrpc":"2.0","id":92,"method":"scheduler:get-status"}`)
+	status := waitForResponseID(t, msgs, 92, 5*time.Second)
+	require.Nil(t, status.Error, "scheduler:get-status")
+	var result struct {
+		Capacity map[string]map[string]noderec.EngineCapacity `json:"capacity"`
+	}
+	require.NoError(t, json.Unmarshal(status.Result, &result), "decode scheduler:get-status result")
+
+	intPtr := func(v int) *int { return &v }
+	boolPtr := func(v bool) *bool { return &v }
+	assert.Equal(t, map[string]noderec.EngineCapacity{
+		"llamacpp": {
+			Engine: "llamacpp", SlotsTotal: intPtr(2), SlotsInUse: intPtr(1), ObservedAtUnix: 1700000000,
+			Models: []noderec.ModelEntry{
+				{Name: "warm.gguf", Loaded: true, Downloaded: boolPtr(true), SlotsShare: intPtr(2), InFlightEngine: intPtr(0)},
+				{Name: "cold.gguf", Loaded: false, Downloaded: boolPtr(false)},
+			},
+		},
+		"vllm":   {Engine: "vllm", SlotsTotal: intPtr(8), QueueLength: intPtr(0), ObservedAtUnix: 1700000000},
+		"ollama": {Engine: "ollama", ObservedAtUnix: 1700000000, Models: []noderec.ModelEntry{}},
+	}, result.Capacity["cap-a"], "every reported state — cold row, counters without rows, empty inventory, reported zero — must survive to the status response")
+	assert.NotContains(t, result.Capacity, "cap-b", "a peer that carried no capacity map has no opinion, not an empty one")
+	assert.Contains(t, string(status.Result), `"downloaded":false`, "the status response must not drop a downloaded:false cold row")
 }
 
 // TestProxyConcurrentBurstDistribution drives the real broker and proxy
