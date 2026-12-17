@@ -157,9 +157,12 @@ func (m *Manager) Run(ctx context.Context) error {
 	}
 
 	// Watch each engine's model lists and emit engine:models-changed on change
-	// (load/unload, JIT auto-load, TTL eviction, pull, delete). Bound to ctx: stops
-	// when the read loop exits below.
+	// (load/unload, JIT auto-load, TTL eviction, pull, delete), and keep the
+	// per-engine capacity sample fresh for consumers to pull. Both are bound to
+	// ctx and stop when the read loop exits below; they are separate watches on
+	// purpose, so a slow engine read on one surface cannot delay the other.
 	go m.exec.watchLoaded(ctx)
+	go m.exec.watchCapacity(ctx)
 	go m.exec.watchUpdates(ctx)
 	go m.watchPeerSettings(ctx)
 

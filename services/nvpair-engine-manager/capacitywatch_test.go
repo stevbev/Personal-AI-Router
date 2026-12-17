@@ -1,0 +1,434 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+)
+
+// The capacity cache (enginestate.go) has to be kept fresh on a cadence, and
+// ruling R22 gives that cadence its own lifetime: bounded, single-flight,
+// isolated from the residency watcher, independent of the --loaded-poll-sec
+// flag, and refreshed by the same poke the residency watcher already takes.
+// These tests drive that lifetime against the fake engine process, with the
+// HTTP client wrapped so a test can make one capacity surface stop answering.
+
+// capacityGateTransport talks to a real fake engine and, on command, makes one
+// path stop answering — the only way to test a bounded, single-flight sweep
+// against an engine that is genuinely wedged rather than merely slow.
+type capacityGateTransport struct {
+	base http.RoundTripper
+
+	mu            sync.Mutex
+	gated         string
+	untilCancel   bool
+	release       chan struct{}
+	hits          map[string]int
+	lastAbort     time.Time
+	abortRecorded bool
+}
+
+func (g *capacityGateTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	path := req.URL.Path
+	g.mu.Lock()
+	g.hits[path]++
+	gated, untilCancel, release := g.gated, g.untilCancel, g.release
+	g.mu.Unlock()
+
+	if gated != "" && (path == gated || pathWithQuery(req) == gated) {
+		if untilCancel {
+			// A reader that ignores its context here hangs the sweep; the
+			// sweep's own deadline is what has to free it.
+			<-req.Context().Done()
+			g.mu.Lock()
+			g.lastAbort, g.abortRecorded = time.Now(), true
+			g.mu.Unlock()
+			return nil, req.Context().Err()
+		}
+		select {
+		case <-release:
+		case <-req.Context().Done():
+			return nil, req.Context().Err()
+		}
+	}
+	return g.base.RoundTrip(req)
+}
+
+// gateOn makes path hang. When untilCancel is true the request is released
+// only by its own context, so the sweep's deadline is the only thing that can
+// end it.
+func (g *capacityGateTransport) gateOn(path string, untilCancel bool) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.gated, g.untilCancel = path, untilCancel
+}
+
+func (g *capacityGateTransport) gateOff() {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.gated = ""
+}
+
+// releaseAll lets every hung request through.
+func (g *capacityGateTransport) releaseAll() {
+	g.mu.Lock()
+	release := g.release
+	g.release = make(chan struct{})
+	g.mu.Unlock()
+	if release != nil {
+		close(release)
+	}
+}
+
+// pathWithQuery is the gate's full key, so a test can wedge one model's slot
+// read without wedging the residency reads that share the engine's port.
+func pathWithQuery(req *http.Request) string {
+	if req.URL.RawQuery == "" {
+		return req.URL.Path
+	}
+	return req.URL.Path + "?" + req.URL.RawQuery
+}
+
+func (g *capacityGateTransport) hitCount(path string) int {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.hits[path]
+}
+
+// abortAt reports when a gated read was finally released by its context, and
+// whether that has happened at all.
+func (g *capacityGateTransport) abortAt() (time.Time, bool) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.lastAbort, g.abortRecorded
+}
+
+// capacityWatchHarness is one executor, one fake engine running under the
+// llama.cpp id (so the capacity reader really fans out over /models, /slots,
+// /props and /metrics), and a capture of every notification the executor
+// emits — which the capacity watch must never add to.
+type capacityWatchHarness struct {
+	ex   *Executor
+	gate *capacityGateTransport
+
+	mu            sync.Mutex
+	notifications []string
+}
+
+func (h *capacityWatchHarness) emitted(method string) int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	count := 0
+	for _, m := range h.notifications {
+		if m == method {
+			count++
+		}
+	}
+	return count
+}
+
+func (h *capacityWatchHarness) notificationCount() int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return len(h.notifications)
+}
+
+// newCapacityWatchHarness starts the fake engine as `llamacpp` with the two
+// actions a residency sweep needs, so one executor answers both sweeps.
+func newCapacityWatchHarness(t *testing.T) *capacityWatchHarness {
+	t.Helper()
+	m := loadedActionManifest()
+	m.Engine = "llamacpp"
+	h := &capacityWatchHarness{}
+	reg := NewRegistry()
+	reg.engines[m.Engine] = m
+	h.ex = NewExecutor(reg, NewReporter(nil), func(method string, _ any) {
+		h.mu.Lock()
+		h.notifications = append(h.notifications, method)
+		h.mu.Unlock()
+	}, t.TempDir())
+	t.Cleanup(func() { _ = h.ex.Stop("llamacpp") })
+	require.NoError(t, h.ex.Start(context.Background(), "llamacpp"), "start fake llama.cpp")
+	h.gate = &capacityGateTransport{
+		base:    http.DefaultTransport,
+		release: make(chan struct{}),
+		hits:    map[string]int{},
+	}
+	h.ex.client = &http.Client{Transport: h.gate}
+	return h
+}
+
+// setCapacityCeiling publishes one loaded model with a slot ceiling of `slots`
+// on the fake engine, which is what the capacity sample reports as SlotsTotal.
+func setCapacityCeiling(t *testing.T, h *capacityWatchHarness, slots int) {
+	t.Helper()
+	setEngineState(t, h.ex, "llamacpp", map[string]any{
+		"known":   true,
+		"metrics": true,
+		"models": []map[string]any{
+			{"name": llamaQwen, "status": "loaded", "slots": slots, "busy": 0, "n_ctx": 4096, "deferred": 0},
+		},
+	})
+}
+
+// setResident moves the fake engine's resident set, the fact the residency
+// sweep reports a change on.
+func setResident(t *testing.T, h *capacityWatchHarness, names ...string) {
+	t.Helper()
+	st, err := h.ex.Status("llamacpp")
+	require.NoError(t, err, "status")
+	raw, err := json.Marshal(map[string][]string{"names": names})
+	require.NoError(t, err)
+	resp, err := http.Post(fmt.Sprintf("http://127.0.0.1:%d/testctl/loaded", st.Port), "application/json", bytes.NewReader(raw))
+	require.NoError(t, err, "set resident set")
+	require.NoError(t, resp.Body.Close())
+}
+
+// capacityCeiling reads the cached ceiling for the fake engine, nil meaning
+// either no sample yet or the engine reported nothing.
+func capacityCeiling(h *capacityWatchHarness) *int {
+	sample, found := h.ex.capacitySnapshot()["llamacpp"]
+	if !found {
+		return nil
+	}
+	return sample.SlotsTotal
+}
+
+func waitForCapacity(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %s", what)
+}
+
+// TestWatchCapacity_RefreshesTheSampleOnItsOwnCadenceWithResidencyPollingDisabled
+// is ruling R23's pairing test: --loaded-poll-sec 0 turns the residency watcher
+// off and must not turn the capacity cache off with it, because every consumer
+// of the cache would otherwise read "no engine reports capacity" forever. It
+// also pins that refreshing emits nothing — the cache is pulled, never pushed.
+func TestWatchCapacity_RefreshesTheSampleOnItsOwnCadenceWithResidencyPollingDisabled(t *testing.T) {
+	h := newCapacityWatchHarness(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	h.ex.loadedPollInterval = 0 // the flag the operator would set
+	h.ex.capacityPollInterval = 20 * time.Millisecond
+
+	watchLoadedReturned := make(chan struct{})
+	go func() { h.ex.watchLoaded(ctx); close(watchLoadedReturned) }()
+	go h.ex.watchCapacity(ctx)
+
+	setCapacityCeiling(t, h, 8)
+	notificationsBefore := h.notificationCount() // the fake engine's own bring-up
+	waitForCapacity(t, "the capacity cache to report the 8-slot ceiling", func() bool {
+		got := capacityCeiling(h)
+		return got != nil && *got == 8
+	})
+
+	// A config fact is never ignorable: the ceiling moves while the model stays
+	// idle, and the next tick has to carry the new number.
+	setCapacityCeiling(t, h, 4)
+	waitForCapacity(t, "the capacity cache to report the 4-slot ceiling", func() bool {
+		got := capacityCeiling(h)
+		return got != nil && *got == 4
+	})
+
+	require.Zero(t, h.emitted(modelsChangedMethod), "a capacity refresh never emits; every consumer pulls the cache")
+	require.Equal(t, notificationsBefore, h.notificationCount(),
+		"the capacity watch added nothing to the wire (only the engine's bring-up notified)")
+
+	// The residency watcher really is off: it returned at once, and no model
+	// sweep has read the resident set.
+	select {
+	case <-watchLoadedReturned:
+	case <-time.After(2 * time.Second):
+		t.Fatal("watchLoaded kept running with loadedPollInterval <= 0")
+	}
+	require.Zero(t, h.gate.hitCount("/api/ps"), "no residency sweep runs while the residency watcher is off")
+
+	// The capacity goroutine follows the context it was started with.
+	cancel()
+	time.Sleep(100 * time.Millisecond)
+	before := h.gate.hitCount("/models")
+	time.Sleep(200 * time.Millisecond)
+	require.Equal(t, before, h.gate.hitCount("/models"), "the capacity watch kept sweeping after its context was cancelled")
+}
+
+// TestWatchCapacity_RunsOneSweepAtATimeAndSkipsATriggerThatArrivesMidSweep is
+// ruling R22's single-flight requirement: overlapping fan-outs double the
+// requests an engine sees and interleave publication, so a trigger arriving
+// while a sweep is in flight is dropped with one debug line, never queued.
+func TestWatchCapacity_RunsOneSweepAtATimeAndSkipsATriggerThatArrivesMidSweep(t *testing.T) {
+	h := newCapacityWatchHarness(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	h.ex.capacityPollInterval = time.Hour // only pokes trigger here
+
+	setCapacityCeiling(t, h, 8)
+	go h.ex.watchCapacity(ctx)
+	waitForCapacity(t, "the first capacity sweep", func() bool { return capacityCeiling(h) != nil })
+
+	captured := &captureDebug{}
+	previousLogger := slog.Default()
+	slog.SetDefault(slog.New(captured))
+	t.Cleanup(func() { slog.SetDefault(previousLogger) })
+
+	h.gate.gateOn("/slots", false) // never released until cleanup
+	sweepsBefore := h.gate.hitCount("/models")
+	h.ex.pokeLoaded() // this one is the sweep that hangs
+	waitForCapacity(t, "the hung sweep to reach /slots", func() bool { return h.gate.hitCount("/slots") > 0 })
+	h.ex.pokeLoaded() // both of these arrive mid-sweep
+	h.ex.pokeLoaded()
+
+	time.Sleep(200 * time.Millisecond)
+	require.Equal(t, sweepsBefore+1, h.gate.hitCount("/models"), "one blocked sweep must not let a second fan-out start")
+	require.Len(t, captured.matching("capacity sweep skipped"), 1,
+		"a dropped mid-sweep trigger logs exactly one debug line, got: %v", captured.recs)
+
+	h.gate.releaseAll()
+	time.Sleep(200 * time.Millisecond)
+	require.Equal(t, sweepsBefore+1, h.gate.hitCount("/models"), "a skipped trigger is never queued behind the sweep that beat it")
+}
+
+// TestWatchCapacity_AHungSweepDoesNotDelayTheResidencyWatchOrItsModelsChangedPush
+// is ruling R22's isolation requirement. The residency watcher already works,
+// and the capacity cache is new: a wedged engine may not cost the existing push
+// a tick, a sweep, or its notification.
+func TestWatchCapacity_AHungSweepDoesNotDelayTheResidencyWatchOrItsModelsChangedPush(t *testing.T) {
+	h := newCapacityWatchHarness(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	t.Cleanup(h.gate.releaseAll)
+	h.ex.loadedPollInterval = 30 * time.Millisecond
+	h.ex.capacityPollInterval = 30 * time.Millisecond
+
+	setCapacityCeiling(t, h, 8)
+	setResident(t, h, llamaCache)
+	go h.ex.watchCapacity(ctx)
+	go h.ex.watchLoaded(ctx)
+
+	waitForCapacity(t, "one capacity sweep and one residency sweep to land", func() bool {
+		return capacityCeiling(h) != nil && h.gate.hitCount("/api/ps") > 0
+	})
+
+	// Wedge the capacity surface, then change what the engine has resident.
+	h.gate.gateOn("/slots", false)
+	sweepsAtWedge := h.gate.hitCount("/slots")
+	setResident(t, h) // evict everything: the residency sweep must see it
+
+	waitForCapacity(t, "engine:models-changed while capacity is hung", func() bool {
+		return h.emitted(modelsChangedMethod) > 0
+	})
+	require.Greater(t, h.gate.hitCount("/api/ps"), 1, "the residency sweep kept advancing on cadence")
+
+	// The capacity cache holds the last complete sweep — a hung read never
+	// resets it, and the ceiling it keeps is still the one it read.
+	got := capacityCeiling(h)
+	require.NotNil(t, got, "a hung capacity sweep must leave the previous sample in place")
+	require.Equal(t, 8, *got)
+	require.GreaterOrEqual(t, h.gate.hitCount("/slots"), sweepsAtWedge)
+}
+
+// TestWatchCapacity_AbortsASweepThatOutlivesItsDeadlineAndKeepsThePreviousSample
+// is ruling R22's bounded requirement. A sweep is 1 + 2·models sequential
+// round-trips bounded only by the 30 s per-request header timeout, so the watch
+// has to put its own deadline on it: the sample keeps the previous value, and
+// the machinery is free to sweep again once the engine answers.
+func TestWatchCapacity_AbortsASweepThatOutlivesItsDeadlineAndKeepsThePreviousSample(t *testing.T) {
+	h := newCapacityWatchHarness(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	h.ex.capacityPollInterval = 50 * time.Millisecond
+
+	setCapacityCeiling(t, h, 8)
+	go h.ex.watchCapacity(ctx)
+	waitForCapacity(t, "the first capacity sweep", func() bool { return capacityCeiling(h) != nil })
+
+	// The engine now says 4 slots and stops answering slot reads at all: no
+	// reader-side timeout, the request only returns when its context dies.
+	setCapacityCeiling(t, h, 4)
+	h.gate.gateOn("/slots", true)
+	blockedAt := time.Now()
+
+	time.Sleep(1500 * time.Millisecond)
+	got := capacityCeiling(h)
+	require.NotNil(t, got, "a hung sweep must not empty the cache")
+	require.Equal(t, 8, *got, "a timed-out sweep publishes nothing, so the previous sample survives")
+
+	waitForCapacity(t, "the sweep to hit its own deadline", func() bool { _, done := h.gate.abortAt(); return done })
+	abortedAt, _ := h.gate.abortAt()
+	require.GreaterOrEqual(t, abortedAt.Sub(blockedAt), capacitySweepTimeout-250*time.Millisecond,
+		"the sweep was released early, so the bound under test is not capacitySweepTimeout")
+
+	// The engine answers again: the same watch, with the single-flight flag
+	// free, brings the new ceiling in.
+	h.gate.gateOff()
+	waitForCapacity(t, "the cache to report 4 slots once the engine answers", func() bool {
+		got := capacityCeiling(h)
+		return got != nil && *got == 4
+	})
+}
+
+// TestPokeLoaded_RefreshesTheCapacitySampleAndPureReadsStillSkipIt is ruling
+// R21. A model load has to reach the cache in the same breath it reaches the
+// residency push, or from Task 9 a freshly loaded model waits a whole poll
+// interval plus the scanner's loop before it is routable.
+func TestPokeLoaded_RefreshesTheCapacitySampleAndPureReadsStillSkipIt(t *testing.T) {
+	h := newCapacityWatchHarness(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	h.ex.capacityPollInterval = time.Hour // only a poke can refresh here
+
+	setCapacityCeiling(t, h, 8)
+	go h.ex.watchCapacity(ctx)
+	waitForCapacity(t, "the first capacity sweep", func() bool {
+		got := capacityCeiling(h)
+		return got != nil && *got == 8
+	})
+
+	setCapacityCeiling(t, h, 4)
+	time.Sleep(200 * time.Millisecond)
+	got := capacityCeiling(h)
+	require.NotNil(t, got)
+	require.Equal(t, 8, *got, "with no tick due, nothing moves the cache")
+
+	h.ex.pokeLoaded()
+	waitForCapacity(t, "a poke to refresh the capacity sample", func() bool {
+		got := capacityCeiling(h)
+		return got != nil && *got == 4
+	})
+
+	// The poke is still only for actions that can change what an engine has.
+	// Every read-only action in every shipped manifest stays excluded, so
+	// neither sweep runs on a plain list.
+	neutral := map[string]bool{"list_models": true, "list_downloaded": true, "loaded_models": true}
+	reg := loadWithOverrides(t, t.TempDir())
+	for _, engine := range reg.Names() {
+		m, ok := reg.Get(engine)
+		require.True(t, ok, "engine %s", engine)
+		for action := range m.Actions {
+			if action == "chat" {
+				// A chat can JIT-load: it is deliberately not neutral.
+				require.False(t, residencyNeutralActions[action], "%s.%s must stay a trigger", engine, action)
+				continue
+			}
+			require.Equal(t, neutral[action], residencyNeutralActions[action],
+				"%s.%s neutrality must follow whether the action can change an engine's model set", engine, action)
+		}
+	}
+}

@@ -229,6 +229,20 @@ type Executor struct {
 	// engine's opMu or mu, keeping the opMu → mu order untouched.
 	capacityMu sync.Mutex
 	capacity   map[string]engineCapacitySample
+	// capacityPollInterval is the cadence of the capacity watch
+	// (loadedwatch.go). It is deliberately its own field rather than a second
+	// reading of loadedPollInterval: --loaded-poll-sec tunes the residency
+	// push, and a flag that turns that push off must not switch the capacity
+	// cache off with it.
+	capacityPollInterval time.Duration
+	// capacityPoke asks for an out-of-cycle capacity refresh, buffered depth 1
+	// like loadedPoke. pokeLoaded feeds both channels: one nudge from an
+	// action, one refresh each for the two sweeps.
+	capacityPoke chan struct{}
+	// capacitySweeping is the capacity watch's single-flight flag: one fan-out
+	// over the engines at a time, so a trigger that arrives mid-sweep is
+	// dropped rather than queued behind it.
+	capacitySweeping atomic.Bool
 	// StopAll is terminal for an Executor; the gate closes its start/snapshot race.
 	shuttingDown atomic.Bool
 	// stopAllOnce collapses the shutdown entry points into a single sweep.
@@ -251,23 +265,25 @@ type Executor struct {
 
 func NewExecutor(reg *Registry, reporter *Reporter, emit func(string, any), baseDir string) *Executor {
 	return &Executor{
-		reg:                 reg,
-		reporter:            reporter,
-		emit:                emit,
-		client:              newEngineHTTPClient(engineResponseHeaderTimeout),
-		ollamaLoadClient:    newEngineHTTPClient(ollamaLoadResponseHeaderTimeout),
-		progress:            newProgressHub(),
-		baseDir:             baseDir,
-		desired:             newDesiredStateStore(baseDir),
-		detectTimeout:       30 * time.Second,
-		actionTimeout:       30 * time.Minute,
-		pullProgressTimeout: 30 * time.Minute,
-		pullStartTimeout:    30 * time.Second,
-		pullCleanupTimeout:  5 * time.Second,
-		loadedPollInterval:  defaultLoadedPollSeconds * time.Second,
-		loadedPoke:          make(chan struct{}, 1),
-		githubReleases:      make(map[string]*cachedGitHubRelease),
-		engines:             make(map[string]*engineState),
+		reg:                  reg,
+		reporter:             reporter,
+		emit:                 emit,
+		client:               newEngineHTTPClient(engineResponseHeaderTimeout),
+		ollamaLoadClient:     newEngineHTTPClient(ollamaLoadResponseHeaderTimeout),
+		progress:             newProgressHub(),
+		baseDir:              baseDir,
+		desired:              newDesiredStateStore(baseDir),
+		detectTimeout:        30 * time.Second,
+		actionTimeout:        30 * time.Minute,
+		pullProgressTimeout:  30 * time.Minute,
+		pullStartTimeout:     30 * time.Second,
+		pullCleanupTimeout:   5 * time.Second,
+		loadedPollInterval:   defaultLoadedPollSeconds * time.Second,
+		loadedPoke:           make(chan struct{}, 1),
+		capacityPollInterval: defaultLoadedPollSeconds * time.Second,
+		capacityPoke:         make(chan struct{}, 1),
+		githubReleases:       make(map[string]*cachedGitHubRelease),
+		engines:              make(map[string]*engineState),
 	}
 }
 

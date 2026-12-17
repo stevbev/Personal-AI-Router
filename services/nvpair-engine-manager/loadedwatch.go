@@ -5,6 +5,7 @@ package main
 
 import (
 	"context"
+	"log/slog"
 	"maps"
 	"slices"
 	"time"
@@ -31,7 +32,8 @@ type modelsChangedParams struct {
 
 // residencyNeutralActions are engine actions that only read state and so can
 // never change a model list. pokeLoaded is skipped after them (see
-// Manager.runAction) to avoid a wasted out-of-cycle sweep. Anything not listed
+// Manager.runAction) to avoid a wasted out-of-cycle sweep — and with it a
+// wasted capacity refresh, since one poke feeds both. Anything not listed
 // here — load_model/unload_model/run_model/pull_model/delete_model, and chat,
 // which can JIT-load a model — is treated as potentially changing one.
 var residencyNeutralActions = map[string]bool{
@@ -75,6 +77,67 @@ func (e *Executor) watchLoaded(ctx context.Context) {
 			e.notify(modelsChangedMethod, modelsChangedParams{Engine: name, Models: res})
 		}
 	}
+}
+
+// capacitySweepTimeout bounds one capacity sweep. A llama.cpp sweep is
+// 1 + 2·models sequential round-trips and the HTTP client bounds only one
+// response header (engineResponseHeaderTimeout, executor.go), so a wedged
+// engine would otherwise hold the single-flight flag for minutes. It sits
+// under the default cadence so a sweep that uses all of it still leaves the
+// next tick free to start.
+const capacitySweepTimeout = 4 * time.Second
+
+// watchCapacity keeps the executor's capacity cache (enginestate.go) fresh for
+// as long as ctx lives, on its own ticker and refreshed by the same poke the
+// residency watcher takes. It is deliberately a second goroutine rather than a
+// second sweep inside watchLoaded: the two have different costs and different
+// failure modes, and a capacity read that queues inside a sleeping child must
+// never delay or suppress the engine:models-changed push that already works.
+// Unlike watchLoaded it is not switched off by loadedPollInterval, which tunes
+// the residency push alone: consumers of this cache pull it, so a cadence that
+// could be turned off by a residency flag would read as "no engine reports
+// capacity" forever. It emits nothing.
+func (e *Executor) watchCapacity(ctx context.Context) {
+	interval := e.capacityPollInterval
+	if interval <= 0 {
+		interval = defaultLoadedPollSeconds * time.Second
+	}
+	t := time.NewTicker(interval)
+	defer t.Stop()
+
+	e.startCapacitySweep(ctx) // seed the cache rather than wait a whole tick
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		case <-e.capacityPoke:
+		}
+		e.startCapacitySweep(ctx)
+	}
+}
+
+// startCapacitySweep launches one capacity sweep unless one is already in
+// flight, in which case the trigger is dropped with one debug line. Only the
+// background watch calls this, and engineCapacity publishes its own result, so
+// a dropped trigger costs nothing: the sweep already running is reading the
+// same engines, and the next tick is at most an interval away. The sweep's own
+// deadline is what guarantees the flag comes back even when an engine has
+// stopped answering; a sweep that misses it publishes nothing, which leaves the
+// previous sample in the cache rather than an empty one.
+func (e *Executor) startCapacitySweep(ctx context.Context) {
+	if !e.capacitySweeping.CompareAndSwap(false, true) {
+		slog.Debug("capacity sweep skipped", "reason", "one is already in flight")
+		return
+	}
+	go func() {
+		defer e.capacitySweeping.Store(false)
+		sweepCtx, cancel := context.WithTimeout(ctx, capacitySweepTimeout)
+		defer cancel()
+		if _, err := e.engineCapacity(sweepCtx); err != nil {
+			slog.Debug("capacity sweep incomplete; keeping the previous sample", "timeout", capacitySweepTimeout, "error", err)
+		}
+	}()
 }
 
 // modelLists is the watcher's baseline: the last-good value of each per-engine
@@ -141,10 +204,19 @@ func (e *Executor) sweepModels(ctx context.Context, prev modelLists) (changed []
 
 // pokeLoaded requests an immediate model-list check (non-blocking, coalesced).
 // Called after an action that may change a list (load/unload/pull/delete/…) so the
-// engine:models-changed push doesn't wait up to a full poll interval.
+// engine:models-changed push doesn't wait up to a full poll interval. The same
+// nudge refreshes the capacity cache: a model that has just been loaded has to
+// reach routing at the speed the residency push already has, and both sweeps
+// answer the question "did an action just change something?" — each takes the
+// signal on its own channel and under its own single-flight rule, so neither
+// can consume the other's poke.
 func (e *Executor) pokeLoaded() {
 	select {
 	case e.loadedPoke <- struct{}{}:
+	default:
+	}
+	select {
+	case e.capacityPoke <- struct{}{}:
 	default:
 	}
 }
