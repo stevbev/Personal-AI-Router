@@ -397,6 +397,35 @@ wire entirely, and a delivered one is always published, the empty one included.
 The same rule holds inward: `node/model-aliases` with no `aliases` key withdraws
 the document and stops the announcement, rather than being read as "none".
 
+`GET /v1/engine-state` sits behind the same two gates as `GET /v1/models`
+(loopback in plaintext for this node's own scanner, cluster mTLS with a pinned
+certificate for a peer's) and serves the capacity the engine watch last
+recorded, without reading an engine for the request:
+
+```json
+{"engines":{"llamacpp":{"engine":"llamacpp","slotsTotal":8,"slotsInUse":3,
+  "queueLength":1,"models":[{"name":"qwen:7b","loaded":true,"downloaded":false,
+  "slotsShare":8,"contextPerSlot":4096,"inFlightEngine":3}],
+  "observedAtUnix":1765000000}}}
+```
+
+| On the wire | Meaning |
+| --- | --- |
+| engine key absent | this host does not have that engine installed, or a sweep has not completed |
+| `"models": []` | the inventory was read and the engine serves **nothing** |
+| `"models": null` | the inventory was **not** read (Ollama, LM Studio, an adopted process, a stopped engine) |
+| counter absent | the engine did not report it — never 0, and never this node's guess |
+
+`observedAtUnix` is when the engine was read, not when the request arrived, and
+it is the only freshness signal on the document: a refresh that fails keeps the
+previous numbers, so age is what tells a consumer whether a ceiling is current.
+A completed sweep that found no installed engines answers `200` with
+`{"engines":{}}`; only a host with no completed sweep answers `503`, so an
+engine-less machine is distinguishable from one that has not answered yet. Nothing
+is pushed about capacity — consumers pull. The refresh cadence is fixed at
+service start and has no operator flag.
+
+
 `EngineStatus` = `{ engine, display_name, installed, running, starting?, healthy, port, update?, updateCheckFailure? }`.
 A failed update check keeps the last confirmed offer. `updateCheckFailure` includes a reason (`github-rate-limit` or `check-failed`), the last successful check time for this installation in this session when known, and the scheduled retry time when enabled. See [the status contract](spec.md#6-inputs-and-outputs) for field names and units.
 `starting` is true while a start launches the engine and waits for it to be
@@ -845,7 +874,7 @@ its own.
 | Flag | Default | Description |
 |---|---|---|
 | `--ipc <path>` | _(stdio)_ | IPC endpoint: Unix socket or Windows named pipe |
-| `--http-port <port>` | `0` (off) | Serve the plain LAN model-list surface (`GET /v1/models`, the `em` service) on this port; the broker passes `:14322` |
+| `--http-port <port>` | `0` (off) | Serve the LAN read surfaces (`GET /v1/models`, `GET /v1/engine-state`; the `em` service) on this port; the broker passes `:14322` |
 | `--control-port <port>` | `0` (off) | Serve the cluster-scoped mTLS remote-control surface (the `ec` service) on this port; callers are admitted only while this node is a cluster member. The broker passes `:14323` |
 | `--reserved-port <port>` | `0` (off) | Refuse local or remote engine starts and persisted port changes on a parent-owned proxy alias; the broker configures this from `OLLAMA_HOST` |
 | `--cluster-dir <dir>` | _(none)_ | Cluster identity/pin directory; gates the `ec` surface on and supplies the leaf/pins used to serve it and to dial peers |
@@ -888,7 +917,7 @@ caller is authorized against a per-peer pin, a non-member is refused with a `403
 and while this node belongs to no cluster it presents no leaf so no handshake
 completes:
 
-- **`--http-port`** — the model-list surface (`em`, `GET /v1/models`; the broker
+- **`--http-port`** — the LAN read surfaces (`em`, `GET /v1/models` and `GET /v1/engine-state`; the broker
   passes `:14322`). A node's model inventory is cluster data, so LAN callers must
   be pinned peers. This port additionally serves **plaintext on loopback only**,
   which is how this node's own scanner enriches its own card — including when the

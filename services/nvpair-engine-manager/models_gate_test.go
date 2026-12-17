@@ -1,10 +1,13 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-// Gate tests for the em model-list surface. A node's model inventory is cluster
-// data: a LAN caller must be a pinned cluster peer, while this node's own scanner
-// keeps reading it over loopback in plaintext in every membership state (that is
-// what makes a standalone machine still show its own models).
+// Gate tests for engine-manager's LAN HTTP surfaces: the model list
+// (/v1/models) and the per-engine capacity document (/v1/engine-state). Both
+// are cluster data: a LAN caller must be a pinned cluster peer, while this
+// node's own scanner keeps reading them over loopback in plaintext in every
+// membership state (that is what makes a standalone machine still show its own
+// models and its own engines). Every route serveHTTP registers comes from
+// gatedSurfaces in httpserver.go, and both gate checks below walk that list.
 package main
 
 import (
@@ -89,17 +92,20 @@ func okHandler(t *testing.T) http.Handler {
 	})
 }
 
-// TestModelSurface_LoopbackOnlyForPlaintext: the plaintext personality serves this
-// node's own scanner and nothing else. It must keep working while unclustered —
-// a standalone machine reads its own inventory this way — and must refuse a LAN
-// caller, which is the leak this gate closes.
-func TestModelSurface_RestrictsPlaintextToLoopback(t *testing.T) {
+// Both checks below walk gatedSurfacePaths() (httpserver.go), the paths of the
+// same list serveHTTP registers both muxes from, so a route that reaches a mux
+// is a route both gates have already run against.
+
+// requirePlaintextServesOnlyLoopback is the plaintext personality's contract for
+// one route: this node's own scanner is served, every other caller is refused.
+func requirePlaintextServesOnlyLoopback(t *testing.T, path string) {
+	t.Helper()
 	h := loopbackOnly(okHandler(t))
 
 	test := func(name, remote string, wantStatus int) {
 		t.Run(name, func(t *testing.T) {
 			rec := httptest.NewRecorder()
-			req := httptest.NewRequest(http.MethodGet, modelsPath, nil)
+			req := httptest.NewRequest(http.MethodGet, path, nil)
 			req.RemoteAddr = remote
 			h(rec, req)
 			require.Equal(t, wantStatus, rec.Code)
@@ -111,10 +117,12 @@ func TestModelSurface_RestrictsPlaintextToLoopback(t *testing.T) {
 	test("private network", "10.0.0.7:51234", http.StatusForbidden)
 }
 
-// TestModelSurface_PinGateIsUnconditional: the mTLS personality admits a pinned
-// cluster peer and nobody else — including while this node belongs to no cluster,
-// where it must admit no one at all rather than falling open.
-func TestModelSurface_RequiresPinnedPeerForEveryClusterRequest(t *testing.T) {
+// requirePinnedPeerForEveryClusterRequest is the mTLS personality's contract for
+// one route: a pinned peer answers and nobody else does — including while this
+// node belongs to no cluster, where it must admit no one at all rather than fall
+// open.
+func requirePinnedPeerForEveryClusterRequest(t *testing.T, path string) {
+	t.Helper()
 	selfCert, selfKey := mintLeaf(t, "eecada3c-6537-4b68-8c80-aee75d11c54b")
 	peerCert, peerKey := mintLeaf(t, "5088aeab-21ea-4eec-8df5-75e2f4fa017b")
 	strangerCert, strangerKey := mintLeaf(t, "1c0af0fb-8de0-413e-8301-501b7d18d9c9")
@@ -134,7 +142,7 @@ func TestModelSurface_RequiresPinnedPeerForEveryClusterRequest(t *testing.T) {
 		cfg, ok := m.ClientTLSConfig("eecada3c-6537-4b68-8c80-aee75d11c54b")
 		require.True(t, ok, "a mesh pinning eecada3c-6537-4b68-8c80-aee75d11c54b must build a client for it")
 		client := &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{TLSClientConfig: cfg}}
-		resp, err := client.Get(srv.URL + modelsPath)
+		resp, err := client.Get(srv.URL + path)
 		if err != nil {
 			return 0, err
 		}
@@ -158,10 +166,51 @@ func TestModelSurface_RequiresPinnedPeerForEveryClusterRequest(t *testing.T) {
 				mesh = clustertrust.Open(t.TempDir())
 			}
 			rec := httptest.NewRecorder()
-			requirePinnedPeer(mesh, okHandler(t))(rec, httptest.NewRequest(http.MethodGet, modelsPath, nil))
+			requirePinnedPeer(mesh, okHandler(t))(rec, httptest.NewRequest(http.MethodGet, path, nil))
 			require.Equal(t, http.StatusForbidden, rec.Code)
 		})
 	}
 	test("clustered", true)
 	test("unclustered", false)
+}
+
+// TestModelSurface_LoopbackOnlyForPlaintext: the plaintext personality serves this
+// node's own scanner and nothing else. It must keep working while unclustered —
+// a standalone machine reads its own inventory this way — and must refuse a LAN
+// caller, which is the leak this gate closes.
+func TestModelSurface_RestrictsPlaintextToLoopback(t *testing.T) {
+	// The table, not just this route: every gated path is walked here so a new
+	// endpoint cannot be registered on the plaintext mux without the gate.
+	for _, path := range gatedSurfacePaths() {
+		t.Run("path "+path, func(t *testing.T) {
+			requirePlaintextServesOnlyLoopback(t, path)
+		})
+	}
+}
+
+// TestCapacitySurface_RestrictsPlaintextToLoopback: a node's per-engine slot,
+// queue and context figures are its own, so the capacity route takes the same
+// plaintext gate as the model list — this node's scanner over loopback, no LAN
+// caller in cleartext.
+func TestCapacitySurface_RestrictsPlaintextToLoopback(t *testing.T) {
+	requirePlaintextServesOnlyLoopback(t, engineCapacityPath)
+}
+
+// TestModelSurface_PinGateIsUnconditional: the mTLS personality admits a pinned
+// cluster peer and nobody else — including while this node belongs to no cluster,
+// where it must admit no one at all rather than falling open.
+func TestModelSurface_RequiresPinnedPeerForEveryClusterRequest(t *testing.T) {
+	for _, path := range gatedSurfacePaths() {
+		t.Run("path "+path, func(t *testing.T) {
+			requirePinnedPeerForEveryClusterRequest(t, path)
+		})
+	}
+}
+
+// TestCapacitySurface_RequiresPinnedPeerForEveryClusterRequest: capacity is
+// cluster data of the same kind the model list is — per-engine slot ceilings and
+// what this host is running — so a peer reaches it only over cluster mTLS with
+// a certificate this node pins.
+func TestCapacitySurface_RequiresPinnedPeerForEveryClusterRequest(t *testing.T) {
+	requirePinnedPeerForEveryClusterRequest(t, engineCapacityPath)
 }

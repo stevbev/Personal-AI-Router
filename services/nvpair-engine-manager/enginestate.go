@@ -21,6 +21,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"nvpair-shared/noderec"
 )
 
 // modelCapacity is one model's capacity as the engine that serves it reports
@@ -176,6 +178,60 @@ func (e *Executor) capacitySnapshot() map[string]engineCapacitySample {
 		return nil
 	}
 	return maps.Clone(e.capacity)
+}
+
+// toWire is one sample's exported view: the very noderec.EngineCapacity the
+// node-scanner decodes this document into, so the JSON tags are declared once.
+// Nothing else may convert a sample on the way out — a second wire struct would
+// let the two spellings drift apart one hop from each other.
+//
+// SlotsTotalArgs and the engine-level ContextPerSlot have no counterpart on the
+// shared type and stop here, which is where they are supposed to stop: argv is
+// corroboration for one debug line, and the engine-level per-slot figure is the
+// unanimous value of the rows' own contextPerSlot, so the rows carry it.
+func (s engineCapacitySample) toWire(engine string) noderec.EngineCapacity {
+	record := noderec.EngineCapacity{
+		Engine:      engine,
+		SlotsTotal:  s.SlotsTotal,
+		SlotsInUse:  s.SlotsInUse,
+		QueueLength: s.QueueLength,
+		ContextPool: s.ContextPool,
+	}
+	// Models keeps the three states the shared type exists to express: no key
+	// at all is set by the caller that omits an engine, an empty non-nil list
+	// here is "inventory read, this engine serves nothing", and nil is
+	// "inventory not read" — which is what an engine whose surface this stage
+	// does not read (Ollama, LM Studio, an adopted process) publishes. Mapping
+	// an empty map to nil would turn the first into the second one hop later,
+	// so a healthy engine serving nothing would look like a broken reader.
+	if s.Models != nil {
+		record.Models = make([]noderec.ModelEntry, 0, len(s.Models))
+		for name, model := range s.Models {
+			// Downloaded stays false: the capacity reader records residency,
+			// not download state, and the shared field is a bool with no
+			// "not reported" spelling.
+			record.Models = append(record.Models, noderec.ModelEntry{
+				Name:           name,
+				Loaded:         model.Loaded,
+				SlotsShare:     model.SlotsShare,
+				ContextPerSlot: model.ContextPerSlot,
+				InFlightEngine: model.InFlightEngine,
+			})
+		}
+		// Rows come out of a map; sorting once keeps the document stable, so a
+		// fetch after an unchanged sweep is byte-identical.
+		slices.SortFunc(record.Models, func(a, b noderec.ModelEntry) int {
+			return strings.Compare(a.Name, b.Name)
+		})
+	}
+	// ObservedAtUnix is the sample's own observation time, never the request's:
+	// a consumer computing staleness has nothing else, since the cache carries
+	// no error state and no blackout duration. A zero time states nothing, so
+	// the field is left out rather than sent as year 1.
+	if !s.ObservedAt.IsZero() {
+		record.ObservedAtUnix = s.ObservedAt.Unix()
+	}
+	return record
 }
 
 // scanGauge sums a Prometheus gauge/counter out of a /metrics text body.

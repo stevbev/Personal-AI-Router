@@ -151,7 +151,7 @@ loading is provided by the PAIR proxy endpoint.
   missing, malformed or failed inventory omits the key. A watcher polls these
   lists and pushes `engine:models-changed` after load, unload, idle eviction,
   download or deletion changes them.
-- Expose all of the above over the `engine:*` JSON-RPC surface to whatever orchestrates the service, plus an optional plain-HTTP LAN endpoint (`--http-port`, `GET /v1/models`) that serves the model list to a peer's discovery daemon (the list moved off the size-limited mDNS TXT onto HTTP).
+- Expose all of the above over the `engine:*` JSON-RPC surface to whatever orchestrates the service, plus an optional LAN HTTP endpoint (`--http-port`) carrying two reads for a discovery daemon: `GET /v1/models` serves the model list (the list moved off the size-limited mDNS TXT onto HTTP), and `GET /v1/engine-state` serves the per-engine capacity the watch last recorded — slot ceiling, occupancy, queue depth, per-model slot share and per-slot context, plus `observedAtUnix` so a reader can tell how old the numbers are. Both are gated alike: plaintext only from loopback (this node's own scanner, in every membership state), cluster mTLS with a pinned certificate for anyone else. An unreported counter is omitted, never `0`; `"models": []` means the inventory was read and the engine serves nothing, `"models": null` means it was not read; `503` answers only a host where no sweep has completed since start. Nothing is pushed about capacity — consumers pull, and the refresh cadence is fixed at service start.
 
 **Out of scope**
 - **Inference traffic** — stays with `nvpair-proxy`; this service never proxies `/api/chat` etc.
@@ -405,6 +405,14 @@ In addition to the settings snapshots and heartbeats, the stream sends
 The observer emits `engine:remote-update-notices-changed {nodeId}` using the
 authenticated stream's owner. Clients fetch that node's current engine status.
 Subscribers omitting the query continue to receive only settings snapshots and heartbeats.
+
+`GET /v1/engine-state` reads no engine at all: it answers from the capacity
+watch's cached sweep, so a peer's fetch never becomes `/slots`, `/props` and
+`/metrics` traffic on this host's engines. It returns 503 only when no capacity
+sweep has completed since process start — a completed sweep that found no
+installed engines answers 200 with an empty `engines` map, which is a complete
+answer rather than a missing one. Because a failed refresh keeps the previous
+sample, `observedAtUnix` is the only freshness signal a reader gets.
 
 Notifications (service → caller): `ready{version}`, `engine:state-changed{EngineStatus}`, `engine:models-changed{engine, models}` (pushed when an engine's served, loaded-in-memory or downloaded model list changes; `models` is the full `engine:models` shape), `engine:install-progress{engine, stage, percent?, error?}` (`error` on the terminal `failed` frame), `engine:pull-progress{engine, model, op, stage, percent?, message, opIds?}` (live progress for a local model pull driven via `engine:action{action:"pull_model"}` — the local counterpart of `engine:remote-progress`; `opIds` names the requests the frame speaks for by the `opId` each was sent with, and is absent when none named one), `engine:remote-progress{opId, node, engine, model, op, stage, percent?, message, opIds?}` (live progress relayed from a remote install, update, or pull; `opId` is the one an `engine:remote-pull-model` was sent with, or else one minted for the operation, and `opIds`, on the frame a pull's download ends on, names the download's other pulls that ended here before that pull did; `model` is set for a pull and absent for an install or update), and `errors:report` / `errors:clear` (consumed by `nvpair-errors` via the Broker). `install` / `update` / `start` / `stop` / `restart` / `action` / `remote-*` each run in their own goroutine so the read loop never blocks; their responses arrive when the op completes.
 

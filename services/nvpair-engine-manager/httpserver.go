@@ -24,18 +24,54 @@ import (
 // alongside it under /v1.
 const modelsPath = "/v1/models"
 
-// serveHTTP runs engine-manager's model-list surface (the em service) on
-// 0.0.0.0:port until ctx is cancelled, backed by exec.Models. The model list
-// moved off the mDNS TXT record (which couldn't hold an unbounded list) onto
-// HTTP, and engine-manager owns it because it already owns engine state. A bind
-// failure is non-fatal: engine management over stdio must keep working even if
-// the LAN endpoint can't come up.
+// engineCapacityPath is the LAN endpoint carrying this node's per-engine
+// capacity — slot ceiling, occupancy, queue depth, and which models an engine
+// serves — as the last capacity sweep recorded it. It is the consumer of the
+// watch's cache: this node's scanner reads it to fill its own directory card and
+// a peer's scanner reads it to fill this node's card on the other side of the
+// pin gate. Consumers pull; nothing is pushed about it.
+const engineCapacityPath = "/v1/engine-state"
+
+// gatedSurface is one LAN route: its path and the handler both personalities
+// serve. Declaring the two together is the point — a route cannot be registered
+// ungated or tested for one gate and missed by the other.
+type gatedSurface struct {
+	path    string
+	handler func(*Executor) http.Handler
+}
+
+// gatedSurfaces is every LAN route this service serves. serveHTTP registers both
+// muxes from this list, and the gate tests in models_gate_test.go walk the same
+// list's paths, so a route added here is covered by both gates automatically.
+var gatedSurfaces = []gatedSurface{
+	{modelsPath, func(exec *Executor) http.Handler { return modelsHandler(exec) }},
+	{engineCapacityPath, func(exec *Executor) http.Handler { return engineCapacityHandler(exec) }},
+}
+
+// gatedSurfacePaths is gatedSurfaces' routes, for callers that need the paths
+// rather than the handlers.
+func gatedSurfacePaths() []string {
+	paths := make([]string, 0, len(gatedSurfaces))
+	for _, surface := range gatedSurfaces {
+		paths = append(paths, surface.path)
+	}
+	return paths
+}
+
+// serveHTTP runs engine-manager's LAN read surfaces (the em service) on
+// 0.0.0.0:port until ctx is cancelled, backed by exec: the model list and the
+// per-engine capacity document. The model list moved off the mDNS TXT record
+// (which couldn't hold an unbounded list) onto HTTP, and engine-manager owns
+// both because it already owns engine state. A bind failure is non-fatal:
+// engine management over stdio must keep working even if the LAN endpoint
+// can't come up.
 //
-// A node's model inventory is cluster data, so the LAN side is cluster mTLS: it
-// tells anyone who asks which models this machine holds, which is inventory of
-// the same kind the workload and error surfaces protect. Treating model names as
-// non-sensitive because they used to ride in an mDNS TXT record was a blind spot
-// — the TXT broadcast was itself the thing being replaced.
+// A node's model inventory and its engine capacity are cluster data, so the LAN
+// side is cluster mTLS: they tell anyone who asks which models this machine
+// holds and how busy its engines are, inventory of the same kind the workload
+// and error surfaces protect. Treating model names as non-sensitive because they
+// used to ride in an mDNS TXT record was a blind spot — the TXT broadcast was
+// itself the thing being replaced.
 //
 // One port carries both personalities, split by each connection's first byte:
 //
@@ -50,12 +86,14 @@ const modelsPath = "/v1/models"
 //     the same listener with no rebind.
 func serveHTTP(ctx context.Context, port int, exec *Executor, mesh *clustertrust.Mesh) {
 	addr := net.JoinHostPort("0.0.0.0", strconv.Itoa(port))
-	models := modelsHandler(exec)
 
 	plainMux := http.NewServeMux()
-	plainMux.Handle(modelsPath, loopbackOnly(models))
 	tlsMux := http.NewServeMux()
-	tlsMux.Handle(modelsPath, requirePinnedPeer(mesh, models))
+	for _, surface := range gatedSurfaces {
+		handler := surface.handler(exec)
+		plainMux.Handle(surface.path, loopbackOnly(handler))
+		tlsMux.Handle(surface.path, requirePinnedPeer(mesh, handler))
+	}
 
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
@@ -73,7 +111,7 @@ func serveHTTP(ctx context.Context, port int, exec *Executor, mesh *clustertrust
 		_ = tlsSrv.Shutdown(shutCtx)
 		_ = split.Close()
 	})
-	slog.Info("serving engine model surface", "addr", addr, "path", modelsPath,
+	slog.Info("serving engine LAN surfaces", "addr", addr, "paths", gatedSurfacePaths(),
 		"clustered", mesh.Clustered())
 	go serveOrWarn(tlsSrv, tls.NewListener(split.TLS(), mesh.ServerTLSConfig()))
 	serveOrWarn(plainSrv, split.Plain())
@@ -118,6 +156,52 @@ func modelsHandler(exec *Executor) http.HandlerFunc {
 			ModelAliases *[]noderec.ModelAlias `json:"modelAliases,omitempty"`
 		}{ModelsResult: result, ModelAliases: announced}
 		_ = json.NewEncoder(w).Encode(announcement)
+	}
+}
+
+// engineCapacityDocument is /v1/engine-state's whole body.
+type engineCapacityDocument struct {
+	Engines map[string]noderec.EngineCapacity `json:"engines"`
+}
+
+// engineCapacityHandler answers with the capacity the watch last published.
+// It reads no engine: a peer's fetch must not fan out into slot and props reads
+// on this host's engines, and the sweep that produced the numbers already
+// happened on the watch's own bounded, single-flight schedule. That also means
+// there is nothing here to time out, so the route needs no deadline of its own.
+func engineCapacityHandler(exec *Executor) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		samples := exec.capacitySnapshot()
+		if samples == nil {
+			// No sweep has completed since process start: this node has no
+			// capacity to report, which is not the same claim as "no engine
+			// here reports capacity". A consumer keeps its last-good record on
+			// a non-200 reply, so answering 200 with an empty map here would
+			// erase what a peer already knows about this host — the same rule
+			// modelsResult states above for a timed-out model sweep.
+			http.Error(w, "engine capacity unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		// An empty-but-present map is a completed sweep that found no installed
+		// engines, and it answers 200: the host genuinely has nothing to report,
+		// and that is information a router can act on.
+		engines := make(map[string]noderec.EngineCapacity, len(samples))
+		for engine, sample := range samples {
+			engines[engine] = sample.toWire(engine)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		// {"engines":{"<engine>":{"slotsTotal":8,"slotsInUse":3,"queueLength":1,
+		// "models":[{"name":"…","loaded":true,"slotsShare":8,"contextPerSlot":4096,
+		// "inFlightEngine":3}],"observedAtUnix":N}}} — every unreported counter is
+		// omitted rather than sent as 0, and "models":[] means the inventory was
+		// read and serves nothing while "models":null means it was not read.
+		// SlotsTotalArgs and the sample's engine-level per-slot context have no
+		// field on the shared type and so cannot reach here.
+		_ = json.NewEncoder(w).Encode(engineCapacityDocument{Engines: engines})
 	}
 }
 

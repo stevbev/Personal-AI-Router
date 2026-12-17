@@ -207,6 +207,237 @@ func TestModelsHandler_AnnouncesConfiguredAliasesUntilTheDocumentIsWithdrawn(t *
 	require.NotContains(t, cleared.Body.String(), "modelAliases")
 }
 
+// --- GET /v1/engine-state: the capacity surface ---
+
+// capacityWireDoc is what the node-scanner decodes: the shared noderec type, so
+// these tests prove the wire shape is the published contract rather than a
+// coincidence of a locally-declared struct.
+type capacityWireDoc struct {
+	Engines map[string]noderec.EngineCapacity `json:"engines"`
+}
+
+func serveEngineCapacity(t *testing.T, ex *Executor) (int, string) {
+	t.Helper()
+	response := httptest.NewRecorder()
+	engineCapacityHandler(ex)(response, httptest.NewRequest(http.MethodGet, engineCapacityPath, nil))
+	return response.Code, response.Body.String()
+}
+
+// backdateCapacity republishes the last sweep with an older observation time.
+// Every reader sets ObservedAt to time.Now, so without this a wire timestamp
+// that came from the request instead of the sample would pass every assertion.
+func backdateCapacity(t *testing.T, ex *Executor, observedAt time.Time) {
+	t.Helper()
+	snapshot := ex.capacitySnapshot()
+	require.NotNil(t, snapshot, "backdating needs a completed sweep")
+	for name, sample := range snapshot {
+		sample.ObservedAt = observedAt
+		snapshot[name] = sample
+	}
+	ex.capacityMu.Lock()
+	ex.capacity = snapshot
+	ex.capacityMu.Unlock()
+}
+
+// TestEngineCapacityHandler_ReportsTheCachedSampleWithoutSweepingTheEngine pins
+// the two things a routing consumer depends on: the answer comes from the cache
+// the watch already maintains (an HTTP request must never reach an engine, or
+// every peer's fetch would become slot and props reads on this host's engines),
+// and observedAtUnix is when the engine was read. The launch-args ceiling is
+// seeded as corroboration to prove it stays off the wire.
+func TestEngineCapacityHandler_ReportsTheCachedSampleWithoutSweepingTheEngine(t *testing.T) {
+	ex := llamaTestExecutor(t, "llamacpp")
+	hits := map[string]int{}
+	ex.client = capacityTransport(t, map[string]capacityRoute{
+		"/models":                 ok(modelsDoc(llamaQwen)),
+		"/slots" + q(llamaQwen):   ok(slotsJSON(8, 3, 4096)),
+		"/metrics" + q(llamaQwen): ok(metricsText(3, 1)),
+	}, hits)
+	// PAIR's own remembered --parallel says 4 while the engine's slot rows say
+	// 8. The engine's number is the wire's number; the argv figure is internal
+	// corroboration with no counterpart on the shared type.
+	markRunning(t, ex, "llamacpp", []string{"/usr/local/bin/llama-server", "--model", "/models/qwen-7b.gguf", "--parallel", "4"})
+
+	samples, err := ex.engineCapacity(context.Background())
+	require.NoError(t, err)
+	require.Len(t, samples, 1)
+	requireReported(t, "SlotsTotalArgs (the seed must exercise the corroboration path)", samples["llamacpp"].SlotsTotalArgs, 4)
+	require.Equal(t, 1, hits["/slots"+q(llamaQwen)], "the seeding sweep really did read the engine")
+
+	observedAt := time.Now().Add(-10 * time.Minute)
+	backdateCapacity(t, ex, observedAt)
+
+	code, body := serveEngineCapacity(t, ex)
+	require.Equal(t, http.StatusOK, code)
+	require.Contains(t, body, `"slotsInUse":3`,
+		"a reported counter must be on the wire, so the absent-counter assertions elsewhere cannot pass by accident")
+	require.NotContains(t, body, "slotsTotalArgs",
+		"internal corroboration must not be reachable through the wire type")
+	require.NotContains(t, body, "--parallel", "launch argv never travels")
+
+	require.Equal(t, 1, hits["/models"], "serving capacity read /models no more than the seeding sweep did")
+	require.Equal(t, 1, hits["/slots"+q(llamaQwen)], "serving capacity read /slots no more than the seeding sweep did")
+	require.Equal(t, 1, hits["/metrics"+q(llamaQwen)], "serving capacity read /metrics no more than the seeding sweep did")
+	require.NotContains(t, hits, "/props"+q(llamaQwen), "serving capacity never asks for props")
+
+	var doc capacityWireDoc
+	require.NoError(t, json.Unmarshal([]byte(body), &doc))
+	record, found := doc.Engines["llamacpp"]
+	require.True(t, found, "the installed engine keeps its key: absence would read as not-read")
+	require.Equal(t, "llamacpp", record.Engine)
+	requireReported(t, "slotsTotal", record.SlotsTotal, 8)
+	requireReported(t, "slotsInUse", record.SlotsInUse, 3)
+	requireReported(t, "queueLength", record.QueueLength, 1)
+	requireUnknown(t, "contextPool (no b11146 surface reports a process-wide pool)", record.ContextPool)
+
+	// The staleness signal: a consumer computing age has nothing else — the
+	// cache carries no error state and no blackout duration — so a timestamp
+	// taken at request time would make a frozen sample look permanently fresh.
+	require.Equal(t, observedAt.Unix(), record.ObservedAtUnix)
+	require.Greater(t, time.Now().Unix()-record.ObservedAtUnix, int64(9*60),
+		"a ten-minute-old sample must still look ten minutes old")
+	require.NotContains(t, body, `"observedAtUnix":0`, "a real sample never omits its observation time")
+
+	require.Len(t, record.Models, 1)
+	require.Equal(t, noderec.ModelEntry{
+		Name:           llamaQwen,
+		Loaded:         true,
+		SlotsShare:     intPtr(8),
+		ContextPerSlot: intPtr(4096),
+		InFlightEngine: intPtr(3),
+	}, record.Models[0])
+}
+
+// TestEngineCapacityHandler_ListsEachEnginesModelsInNameOrder pins that the
+// model rows are ordered: they come from a map, so toWire's sort is the only
+// thing making the document deterministic. A reordered list is not a state
+// change (EqualConfig sorts before comparing), but a reader diffing bytes would
+// see one on every fetch.
+func TestEngineCapacityHandler_ListsEachEnginesModelsInNameOrder(t *testing.T) {
+	ex := llamaTestExecutor(t, "llamacpp")
+	ex.client = capacityTransport(t, map[string]capacityRoute{
+		"/models":                 ok(modelsDoc(llamaQwen, llamaDeep)),
+		"/slots" + q(llamaQwen):   ok(slotsJSON(8, 2, 4096)),
+		"/slots" + q(llamaDeep):   ok(slotsJSON(8, 1, 4096)),
+		"/metrics" + q(llamaQwen): ok(metricsText(2, 0)),
+		"/metrics" + q(llamaDeep): ok(metricsText(1, 0)),
+	}, nil)
+	markRunning(t, ex, "llamacpp", nil)
+	_, err := ex.engineCapacity(context.Background())
+	require.NoError(t, err)
+
+	code, body := serveEngineCapacity(t, ex)
+	require.Equal(t, http.StatusOK, code)
+	var doc capacityWireDoc
+	require.NoError(t, json.Unmarshal([]byte(body), &doc))
+	names := make([]string, 0, len(doc.Engines["llamacpp"].Models))
+	for _, entry := range doc.Engines["llamacpp"].Models {
+		names = append(names, entry.Name)
+	}
+	require.Equal(t, []string{llamaDeep, llamaQwen}, names)
+}
+
+// TestEngineCapacityHandler_AnswersServiceUnavailableWhenNoSampleHasBeenTaken
+// keeps "nothing swept" away from "swept, nothing installed". The first is a
+// host with no information and must not look like an authoritative empty list
+// (the modelsResult rule); the second is a complete answer.
+func TestEngineCapacityHandler_AnswersServiceUnavailableWhenNoSampleHasBeenTaken(t *testing.T) {
+	ex := llamaTestExecutor(t, "llamacpp")
+	markRunning(t, ex, "llamacpp", nil)
+	hits := map[string]int{}
+	ex.client = capacityTransport(t, map[string]capacityRoute{
+		"/models":                 ok(modelsDoc(llamaQwen)),
+		"/slots" + q(llamaQwen):   ok(slotsJSON(8, 0, 4096)),
+		"/metrics" + q(llamaQwen): ok(metricsText(0, 0)),
+	}, hits)
+	require.Nil(t, ex.capacitySnapshot(), "no capacity sweep has completed since process start")
+
+	code, body := serveEngineCapacity(t, ex)
+	require.Equal(t, http.StatusServiceUnavailable, code)
+	require.NotContains(t, body, `"engines"`, "an unanswered host must not answer with an empty engine map")
+	require.Empty(t, hits, "a missing sample is answered as unavailable, not by sweeping the engine on the caller's clock")
+
+	t.Run("a completed sweep that found no installed engines answers an empty map", func(t *testing.T) {
+		// Same manifest, never marked installed: the sweep runs, finds nothing
+		// installed, and publishes an empty-but-present map. "This host has
+		// nothing to report" is true information, and 503-ing it would make an
+		// engine-less node indistinguishable from a broken one.
+		swept := llamaTestExecutor(t, "llamacpp")
+		samples, err := swept.engineCapacity(context.Background())
+		require.NoError(t, err)
+		require.NotNil(t, samples, "a sweep that found no installed engines still publishes a map")
+		require.Empty(t, samples)
+
+		code, body := serveEngineCapacity(t, swept)
+		require.Equal(t, http.StatusOK, code)
+		require.JSONEq(t, `{"engines":{}}`, body)
+	})
+}
+
+// TestEngineCapacityHandler_OmitsUnreportedCountersInsteadOfSendingZero asserts
+// on the bytes, because a decoded *int cannot tell an omitted key from a
+// reported zero — and a zero where the engine said nothing is the exact
+// fabrication this surface exists to avoid.
+func TestEngineCapacityHandler_OmitsUnreportedCountersInsteadOfSendingZero(t *testing.T) {
+	t.Run("an engine read as serving nothing answers an empty model list", func(t *testing.T) {
+		ex := llamaTestExecutor(t, "llamacpp")
+		// A router that lists no models: the inventory WAS read, and its answer
+		// is that nothing is served. No model children means no ceiling, no
+		// usage, no queue — every counter unreported rather than zero.
+		ex.client = capacityTransport(t, map[string]capacityRoute{
+			"/models": ok(modelsDoc()),
+		}, nil)
+		markRunning(t, ex, "llamacpp", nil)
+		_, err := ex.engineCapacity(context.Background())
+		require.NoError(t, err)
+
+		code, body := serveEngineCapacity(t, ex)
+		require.Equal(t, http.StatusOK, code)
+		t.Logf("wire: %s", body)
+		require.Contains(t, body, `"models":[]`,
+			`"models":[] is "inventory read, this engine serves nothing"; null would say "inventory not read"`)
+		for _, counter := range []string{"slotsTotal", "slotsInUse", "queueLength", "contextPool"} {
+			require.NotContains(t, body, `"`+counter+`"`, "an unreported counter is omitted, never 0")
+		}
+		require.NotContains(t, body, "contextPerSlot", "an unreported per-slot context is omitted, never 0")
+		require.Contains(t, body, `"observedAtUnix":`, "the sample still says when it was read")
+
+		var doc capacityWireDoc
+		require.NoError(t, json.Unmarshal([]byte(body), &doc))
+		record := doc.Engines["llamacpp"]
+		require.NotNil(t, record.Models, "an empty inventory must survive decoding as [] and not become nil")
+		require.Empty(t, record.Models)
+		requireUnknown(t, "slotsInUse", record.SlotsInUse)
+	})
+
+	t.Run("an engine whose inventory was never read stays distinguishable", func(t *testing.T) {
+		ex := llamaTestExecutor(t, "vllm")
+		// vLLM answers /metrics but this stage reads no model inventory for it,
+		// so its Models is nil. The two states must not collide on the wire.
+		markRunning(t, ex, "vllm", []string{"/opt/venv/bin/vllm", "serve", "--model", "/models/qwen", "--max-num-seqs", "256"})
+		ex.client = capacityTransport(t, map[string]capacityRoute{
+			"/metrics": ok("vllm:num_requests_running{model_name=\"qwen\"} 5.0\nvllm:num_requests_waiting 2.0\n"),
+		}, nil)
+		_, err := ex.engineCapacity(context.Background())
+		require.NoError(t, err)
+
+		code, body := serveEngineCapacity(t, ex)
+		require.Equal(t, http.StatusOK, code)
+		t.Logf("wire: %s", body)
+		require.Contains(t, body, `"models":null`, "an unread inventory stays null, never []")
+		require.Contains(t, body, `"slotsInUse":5`, "a counter the engine did report is present")
+		require.NotContains(t, body, `"queueLength":0`)
+		require.NotContains(t, body, `"contextPool":0`)
+
+		var doc capacityWireDoc
+		require.NoError(t, json.Unmarshal([]byte(body), &doc))
+		record := doc.Engines["vllm"]
+		require.Nil(t, record.Models, "null decodes back to nil: the unread state survives the round trip")
+		requireReported(t, "slotsTotal (PAIR's own launch claim)", record.SlotsTotal, 256)
+		requireUnknown(t, "contextPool", record.ContextPool)
+	})
+}
+
 func TestModelsHandler_AnnouncesAnEmptyDocumentAsAnEmptyList(t *testing.T) {
 	ex := newTestExecutor(t, testEngineManifest(filepath.Join(t.TempDir(), "missing"+exeExt())))
 	// The broker reads a settings service that answered "no aliases" and pushes
