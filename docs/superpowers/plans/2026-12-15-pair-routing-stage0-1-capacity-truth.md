@@ -711,20 +711,42 @@ a transient blip reject a real owner and answer `502` with zero upstream dials).
 subtests, and pin the blip case explicitly: a node whose capacity record has `Models: null` must still be
 dispatched to on the strength of `EngineModels`.
 
-**Ruling R40 — Task 9 must attribute capacity by host UUID when it reads the relay directory, because that
-directory can hold two entries for one host.** Found by Task 8's review while it traced precedence. When a
-cloned peer claim of this host's own UUID is refused, the store slot (keyed by UUID) keeps one record, but
-`relay.Directory` is keyed by `DiscoveryRecordID` and ends up holding a second entry whose `HostUUID` is this
-host's and whose capacity map is the carried-through local answer. The client store cannot express that twin;
-the relay can, and **the proxy consumes the relay**. So once Task 9 makes the owner gate read capacity, the
-clone's record would present this host's capacity at the clone's address — attributed to a machine that never
-reported it. Pre-existing for name and IP, which nothing acts on; new for capacity, which is exactly what the
-gate acts on. Requirements: decide deliberately how the overlay dedupes or attributes when two relay entries
-share a `HostUUID` (prefer the record whose identity is `Local`/`Pinned` for this host, or drop the duplicate —
-state which and why), and pin it with a test that puts both entries in front of the gate and asserts the model
-is owned by one address, not two. Do not solve this by making Task 8 refuse the whole clone record: the review
-established that refusing only capacity is correct, because every other field on that record is legitimately
-the peer's own update path.
+**Ruling R40 (amended after verification) — capacity must never be attributed to an address that did not
+measure it, and the relay is where that bites.** Task 8's review believed a refused clone claim leaves TWO relay
+entries for one host. It does not. `discovery.go:846-851` explicitly retires the previous `DiscoveryRecordID`
+from the relay whenever an event's record ID differs, so after a cloned peer claim of this host's own UUID the
+relay holds exactly **one** entry for that UUID — the **clone's** record, carrying the clone's address and,
+because Task 8 carries the local map into both folds, **this host's capacity map**. That is not a dedup problem;
+it is a false statement. And it reaches the proxy directly: `relaysub.go` makes `relay.Directory` the source of
+the `discovery:nodes` snapshots the proxy consumes, the subscription filter is service-only
+(`noderec.SubscribeParams` has no host dimension), the proxy admits `Local` and trusted `Pinned` records
+(`proxy.go:2753-2760`), and its overlay keys by `ID: n.HostUUID` with the record's `IP` and `Addresses`
+(`proxy.go:2775-2785`). So the moment Task 9 makes the owner gate read capacity, that gate sees this host's own
+UUID owning this host's models at an address that never served them.
+
+Required behavior, asymmetric and deliberate:
+
+- **Relay copy** (what routing acts on): a non-`Local` claim of a `HostUUID` this broker remembers as local
+  carries **no capacity map at all** — neither ours nor the peer's. `nil` is R35's second row, "no opinion, keep
+  what you knew", so the gate defers to `EngineModels` and a contested identity creates no new ownership claim.
+  Simply not carrying OUR map is not enough: that would leave the peer's own measurements attributed to our UUID
+  instead, which is the same lie in the other direction.
+- **Client-store copy** (what the desktop renders): keep carrying the local map. The store is a view of this
+  host's identity, the desktop does not route on it, and showing this host's capacity under this host's UUID is
+  true.
+
+**Task 8's review praised an assertion that must now be reversed**: `discovery_test.go:1125`, "the relay view of
+this host's UUID states only this host's answer". That assertion encodes the wrong behavior and must be inverted
+— assert the relay entry states **no** capacity for a contested identity — with the reasoning written at the
+assertion. This is the second time in this plan a fix round has had to invert a test that pinned behavior later
+ruled wrong (Task 7's queue-drift pin was the first); both were tests faithfully encoding what the code did at
+the time, which is exactly why a ruling has to name them.
+
+Not in scope, and reported separately: the address half of this conflict is pre-existing and unrelated to
+capacity — after a clone claim, this host's own proxy overlay points at the clone's address for this host's
+UUID, and the two records flap as each side republishes. Do not attempt to fix relay slot precedence for
+name/IP/telemetry inside this branch; Task 9's job is to make sure capacity does not turn that pre-existing
+confusion into routing.
 
 **Ruling R38 — Task 9's proxy overlay must store every received capacity record and use `EqualConfig` only to
 decide whether to *act*, never whether to *keep*.** This is R36 wearing a different hat, and the plan's own
