@@ -833,9 +833,9 @@ ruling), so `capacity.models[]` cannot currently express the one state `download
 gate exactly that decision). Before deleting anything here, either (a) emit a row for downloaded-but-not-loaded
 models — representable today, since every counter on the row is a pointer, so it carries `loaded: false` with
 nil slot facts — or (b) keep `downloadedByEngine` and delete only the other three. Decide by checking
-consumers, and record the choice: `ModelEntry.Downloaded` is being **removed** from the wire in Task 5 for
-carrying no information (R29), so re-adding it belongs here, together with the rows that would make it mean
-something.
+consumers, and record the choice: `ModelEntry.Downloaded` is a `*bool` that this stage's producer always
+leaves nil (R29, amended) — so re-adding a *populated* download fact belongs here, together with the rows
+that would make it mean something.
 
 **Files:**
 - Modify: `services/shared/noderec/noderec.go` (delete `Models`, `ModelsByEngine`, `LoadedByEngine`, `DownloadedByEngine` and rewrite `Equals`, `EngineModels`), `services/nvpair-engine-manager/models.go` + `loadedwatch.go` (emit capacity instead of the maps), `services/nvpair-node-scanner/{directory.go,enrich_hosts.go,daemon.go}`, `services/nvpair-ui-broker/{discovery.go,manualnodes.go,modelrequest.go}`, `services/nvpair-proxy/{proxy.go,discovery.go,modelrequest.go}`, `services/nvpair-manual-nodes/manager.go`, `services/nvpair-tui/ui/{nodeswire.go,nodesmodel.go,nodedetail.go}`, `desktop/src/electron/service-bridge/modular-state.ts`, and every test file named in the inventories.
