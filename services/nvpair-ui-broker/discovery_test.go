@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"log/slog"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -1057,6 +1058,55 @@ func TestDiscoveryStore_SnapshotPreservesScannerIdentityFields(t *testing.T) {
 // name the value through a pointer.
 func capacitySlots(v int) *int { return &v }
 
+// capacityForSlots answers with the map one capacity sweep reports for a single
+// ollama engine at the given ceiling, so a case states the ceiling it means
+// instead of restating a whole record.
+func capacityForSlots(slots int) map[string]noderec.EngineCapacity {
+	return map[string]noderec.EngineCapacity{
+		"ollama": {Engine: "ollama", SlotsTotal: capacitySlots(slots), Models: []noderec.ModelEntry{}},
+	}
+}
+
+// sendPeerClaim drives one pinned peer-sourced node event claiming hostUUID
+// through the fold. It stands for a machine cloned from this one's config
+// directory: verified by the cluster, advertising its own address, and naming
+// this host's UUID as its own. A nil capacity map is a case rather than an
+// omitted argument — it is a peer reporting no opinion at all.
+func sendPeerClaim(t *testing.T, scanner *scannerProcess, hostUUID, recordID string, capacity map[string]noderec.EngineCapacity) {
+	t.Helper()
+	params, err := json.Marshal(noderec.NodeEvent{Node: noderec.DirectoryNode{
+		HostUUID: hostUUID, DiscoveryRecordID: recordID, Name: "clone",
+		IP: "192.0.2.77", IdentityVerification: noderec.IdentityPinned, Trusted: true,
+		CapacityByEngine: capacity,
+	}})
+	require.NoError(t, err, "marshal the peer's claim of %s", hostUUID)
+	scanner.handleNotify(noderec.NotifyNodeUpdated, params)
+}
+
+// captureDebugLogs points the default logger at buf for the duration of the
+// test, so an assertion can read exactly what a code path logged. Safe without
+// a lock because no test in this package runs in parallel.
+func captureDebugLogs(t *testing.T, buf *bytes.Buffer) {
+	t.Helper()
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(buf, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+}
+
+// logLineContaining returns the single log line that contains `want`, or ""
+// when no line does. Handing back the whole line is the point: an assertion can
+// then require the structured attributes to sit on the line that carries them,
+// so an unrelated line that happens to repeat a word — or a fixture's own
+// name — cannot satisfy it.
+func logLineContaining(logs, want string) string {
+	for _, line := range strings.Split(logs, "\n") {
+		if strings.Contains(line, want) {
+			return line
+		}
+	}
+	return ""
+}
+
 // A pinned peer record claiming this host's own UUID — the shape a machine
 // cloned from this one's config directory announces — must not be able to
 // overwrite this host's capacity. The store keys verified records by host UUID,
@@ -1065,69 +1115,179 @@ func capacitySlots(v int) *int { return &v }
 // opinion of itself. Only the capacity is refused: everything else the peer
 // claims keeps its existing update path, and a real local sweep may still
 // overwrite the stored map afterwards because it arrives as a local record.
+//
+// The rule makes two claims and each gets its own case, because the four-state
+// table treats them differently: a peer that reports a different ceiling must
+// not replace the local one, and a peer that reports NO map at all must not
+// erase it either. Absence means "no opinion", so an absent map arriving as an
+// overwrite is the same violation wearing the other face — and the only way to
+// tell "carried unconditionally" from "carried because the peer spoke" is to
+// send a peer that stays silent.
 func TestHandleNotify_KeepsLocalCapacityWhenAPeerReportsTheSameHostUUID(t *testing.T) {
-	var logs bytes.Buffer
-	prev := slog.Default()
-	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug})))
-	t.Cleanup(func() { slog.SetDefault(prev) })
+	const selfUUID, localRecordID, peerRecordID = "self", "local:self", "peer:clone"
+	// The number this host's own loopback sweep reported. Every peer claim
+	// below disagrees with it, so any value that is not this one is a
+	// replacement, whichever direction it arrived from.
+	const localSlots = 8
+	// seed builds the state every case starts from: this host's local record,
+	// holding its own capacity answer, in both the client store and the relay
+	// directory the fold writes.
+	seed := func() (*discoveryStore, *relay.Directory) {
+		store := newDiscoveryStore()
+		store.Upsert(EnrichedNode{
+			HostUUID: selfUUID, DiscoveryRecordID: localRecordID,
+			IdentityVerification: noderec.IdentityLocal,
+			CapacityByEngine:     capacityForSlots(localSlots),
+		}, sourceScanner)
+		relayDir := relay.NewDirectory()
+		relayDir.Apply(noderec.NotifyNodeUpdated, noderec.DirectoryNode{
+			HostUUID: selfUUID, DiscoveryRecordID: localRecordID,
+			IdentityVerification: noderec.IdentityLocal,
+			CapacityByEngine:     capacityForSlots(localSlots),
+		})
+		return store, relayDir
+	}
+	// assertLocalAnswerStillTravels checks that nothing leaving the fold states
+	// any capacity for this host's UUID except this host's own answer: the
+	// stored slot, the client projection, and every relay record carrying that
+	// UUID — including the clone's own twin, which keeps updating on every
+	// other field.
+	assertLocalAnswerStillTravels := func(t *testing.T, store *discoveryStore, relayDir *relay.Directory) {
+		t.Helper()
+		stored, present := store.sourceNode(selfUUID, sourceScanner)
+		require.True(t, present)
+		require.Len(t, stored.CapacityByEngine, 1, "the local capacity map must still be the stored one")
+		require.NotNil(t, stored.CapacityByEngine["ollama"].SlotsTotal)
+		assert.Equal(t, localSlots, *stored.CapacityByEngine["ollama"].SlotsTotal,
+			"a peer-sourced slotsTotal for this host's UUID must not replace the local answer")
+		assert.Equal(t, peerRecordID, stored.DiscoveryRecordID,
+			"only the capacity is refused; the peer record's own fields keep updating as before")
 
-	const selfUUID = "self"
-	store := newDiscoveryStore()
-	store.Upsert(EnrichedNode{
-		HostUUID: selfUUID, DiscoveryRecordID: "local:self",
-		IdentityVerification: noderec.IdentityLocal,
-		CapacityByEngine: map[string]noderec.EngineCapacity{
-			"ollama": {Engine: "ollama", SlotsTotal: capacitySlots(8), Models: []noderec.ModelEntry{}},
-		},
-	}, sourceScanner)
-	relayDir := relay.NewDirectory()
-	relayDir.Apply(noderec.NotifyNodeUpdated, noderec.DirectoryNode{
-		HostUUID: selfUUID, DiscoveryRecordID: "local:self",
-		IdentityVerification: noderec.IdentityLocal,
-		CapacityByEngine: map[string]noderec.EngineCapacity{
-			"ollama": {Engine: "ollama", SlotsTotal: capacitySlots(8), Models: []noderec.ModelEntry{}},
-		},
+		wire := store.Snapshot()
+		require.Len(t, wire, 1)
+		require.NotNil(t, wire[0].CapacityByEngine["ollama"].SlotsTotal)
+		assert.Equal(t, localSlots, *wire[0].CapacityByEngine["ollama"].SlotsTotal)
+
+		saw := 0
+		for _, record := range relayDir.Snapshot("") {
+			if record.HostUUID != selfUUID {
+				continue
+			}
+			saw++
+			require.NotNil(t, record.CapacityByEngine["ollama"], "record %s lost the local map", record.DiscoveryRecordID)
+			require.NotNil(t, record.CapacityByEngine["ollama"].SlotsTotal)
+			assert.Equal(t, localSlots, *record.CapacityByEngine["ollama"].SlotsTotal,
+				"the relay view of this host's UUID states only this host's answer")
+		}
+		// Without this the loop above would check nothing at all if this host's
+		// record ever left the relay, and the case would pass by saying nothing.
+		assert.GreaterOrEqual(t, saw, 1,
+			"the relay directory must still hold a record for this host's UUID, or the loop asserted nothing")
+	}
+	// assertRefusalLogged pins the refusal by what it reports, not by a word in
+	// its sentence: the attributes naming the refused host and the record that
+	// claimed it. A reworded line still passes while its why is intact; a
+	// dropped line or an attribute that stopped naming what was refused does not.
+	assertRefusalLogged := func(t *testing.T, logs *bytes.Buffer) {
+		t.Helper()
+		line := logLineContaining(logs.String(), "refused peer-sourced engine capacity")
+		require.NotEmpty(t, line, "the refusal must be visible in the debug log with why")
+		assert.Contains(t, line, "hostUuid="+selfUUID, "the refusal names the host UUID whose capacity was refused")
+		assert.Contains(t, line, "recordId="+peerRecordID, "the refusal names the peer record that made the claim")
+	}
+
+	t.Run("a peer reporting a different ceiling does not replace it", func(t *testing.T) {
+		var logs bytes.Buffer
+		captureDebugLogs(t, &logs)
+		store, relayDir := seed()
+		scanner := &scannerProcess{store: store, relayDir: relayDir, stateMu: &sync.Mutex{}}
+
+		sendPeerClaim(t, scanner, selfUUID, peerRecordID, capacityForSlots(1))
+
+		assertLocalAnswerStillTravels(t, store, relayDir)
+		assertRefusalLogged(t, &logs)
 	})
+
+	t.Run("a peer reporting no capacity map at all does not erase it", func(t *testing.T) {
+		var logs bytes.Buffer
+		captureDebugLogs(t, &logs)
+		store, relayDir := seed()
+		scanner := &scannerProcess{store: store, relayDir: relayDir, stateMu: &sync.Mutex{}}
+
+		// The realistic shape is a peer that predates capacity, or one whose
+		// engine-manager is not answering: it has no opinion about this host,
+		// and it must not be able to make this host forget its own.
+		sendPeerClaim(t, scanner, selfUUID, peerRecordID, nil)
+
+		// The claim itself still landed — its record id is the stored one — so
+		// the surviving map is the rule refusing silence, not the whole event
+		// being dropped.
+		assertLocalAnswerStillTravels(t, store, relayDir)
+		assertRefusalLogged(t, &logs)
+	})
+}
+
+// The refusal must survive being used. A refused claim deliberately leaves its
+// own projection in the store slot — only capacity is refused — so a rule that
+// decides "is this this host?" by reading the stored identity is armed by one
+// local publication and then goes quiet, and the next claim of the same run
+// replaces this host's answer. At the producer that gap is covered only by the
+// scanner routing every capacity fetch for its own UUID to loopback
+// (refreshNodeCapacityOnce in the scanner's enginestate.go), which is another
+// module's invariant, and those move. Precedence has to hold on its own, so the
+// broker keeps remembering the UUID its own scanner speaks for.
+func TestHandleNotify_KeepsLocalCapacityAcrossTwoPeerClaimsOfThisHostUUID(t *testing.T) {
+	const selfUUID, localRecordID, peerRecordID = "self", "local:self", "peer:clone"
+	// The two claims disagree with the local answer and with each other, so a
+	// slot that stopped being protected reads the second claim rather than
+	// anything left over from the first.
+	const localSlots, firstClaim, secondClaim = 8, 1, 2
+	var logs bytes.Buffer
+	captureDebugLogs(t, &logs)
+	store := newDiscoveryStore()
+	relayDir := relay.NewDirectory()
 	scanner := &scannerProcess{store: store, relayDir: relayDir, stateMu: &sync.Mutex{}}
 
+	// This host's own sweep, arriving through the same fold, is what tells the
+	// broker whose capacity no peer may state.
 	params, err := json.Marshal(noderec.NodeEvent{Node: noderec.DirectoryNode{
-		HostUUID: selfUUID, DiscoveryRecordID: "peer:clone", Name: "clone",
-		IP: "192.0.2.77", IdentityVerification: noderec.IdentityPinned, Trusted: true,
-		CapacityByEngine: map[string]noderec.EngineCapacity{
-			"ollama": {Engine: "ollama", SlotsTotal: capacitySlots(1), Models: []noderec.ModelEntry{}},
-		},
+		HostUUID: selfUUID, DiscoveryRecordID: localRecordID, Name: "this-host",
+		IdentityVerification: noderec.IdentityLocal,
+		CapacityByEngine:     capacityForSlots(localSlots),
 	}})
-	require.NoError(t, err)
-
+	require.NoError(t, err, "marshal this host's own publication")
 	scanner.handleNotify(noderec.NotifyNodeUpdated, params)
+
+	// Two claims of this host's UUID with no local publication between them: by
+	// the time the second arrives, the slot under this key holds the first
+	// claim's projection, not a local record.
+	sendPeerClaim(t, scanner, selfUUID, peerRecordID, capacityForSlots(firstClaim))
+	sendPeerClaim(t, scanner, selfUUID, peerRecordID, capacityForSlots(secondClaim))
 
 	stored, present := store.sourceNode(selfUUID, sourceScanner)
 	require.True(t, present)
-	require.Len(t, stored.CapacityByEngine, 1, "the local capacity map must still be the stored one")
+	require.NotNil(t, stored.CapacityByEngine["ollama"], "a second claim of this host's UUID blanked the local answer")
 	require.NotNil(t, stored.CapacityByEngine["ollama"].SlotsTotal)
-	assert.Equal(t, 8, *stored.CapacityByEngine["ollama"].SlotsTotal,
-		"a peer-sourced slotsTotal for this host's UUID must not replace the local answer")
-	assert.Equal(t, "peer:clone", stored.DiscoveryRecordID,
-		"only the capacity is refused; the peer record's own fields keep updating as before")
+	assert.Equal(t, localSlots, *stored.CapacityByEngine["ollama"].SlotsTotal,
+		"a second peer claim of this host's UUID must be refused just as the first was")
+	assert.Equal(t, peerRecordID, stored.DiscoveryRecordID,
+		"the peer's own fields kept updating, so the local map survived because it was refused, not ignored")
 
-	// No record leaving the fold — the client projection or either relay
-	// record — states the peer's 1 for this host's UUID.
-	wire := store.Snapshot()
-	require.Len(t, wire, 1)
-	require.NotNil(t, wire[0].CapacityByEngine["ollama"].SlotsTotal)
-	assert.Equal(t, 8, *wire[0].CapacityByEngine["ollama"].SlotsTotal)
+	saw := 0
 	for _, record := range relayDir.Snapshot("") {
 		if record.HostUUID != selfUUID {
 			continue
 		}
-		require.NotNil(t, record.CapacityByEngine["ollama"], "record %s lost the local map", record.DiscoveryRecordID)
-		require.NotNil(t, record.CapacityByEngine["ollama"].SlotsTotal)
-		assert.Equal(t, 8, *record.CapacityByEngine["ollama"].SlotsTotal,
+		saw++
+		require.NotNil(t, record.CapacityByEngine["ollama"].SlotsTotal, "record %s lost the local map", record.DiscoveryRecordID)
+		assert.Equal(t, localSlots, *record.CapacityByEngine["ollama"].SlotsTotal,
 			"the relay view of this host's UUID states only this host's answer")
 	}
-	assert.Contains(t, logs.String(), "refused peer-sourced engine capacity",
-		"the refusal must be visible in the debug log with why")
-	assert.Contains(t, logs.String(), selfUUID)
+	assert.Equal(t, 1, saw,
+		"the fold retires this host's local relay record as the claim replaces it, so the clone's twin is the "+
+			"one record left carrying this host's UUID — and it is the entry the proxy's cluster view reads")
+	assert.Equal(t, 2, strings.Count(logs.String(), "refused peer-sourced engine capacity"),
+		"the rule must re-arm for every claim, not fire once per local publication")
 }
 
 // Task 8 widens the AvailableNode projection, which is the payload of both
