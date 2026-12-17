@@ -22,10 +22,19 @@
 //     per-model fan-out query is the attribution.
 //   - GET /props?model=<name>: the child's {"total_slots",
 //     "default_generation_settings":{"n_ctx"}} plus facts
-//     (server-context.cpp:4599-4644). Answered from cache while the model
-//     sleeps; GET /slots is not (its task queues until the child wakes),
-//     which is why a sleeping model is read through props only and never
-//     woken for a capacity read.
+//     (server-context.cpp:4599-4644). A sleeping model still passes the
+//     router's is_running() gate (server-models.h:94-96; "child is
+//     sleeping but still running", server-models.cpp:1460), and props is
+//     built from meta and params alone — "do NOT use ctx_server here,
+//     otherwise it's not possible to use this during sleep"
+//     (server-context.cpp:4599-4643) — answered from cached_props
+//     (server-context.cpp:4804-4814). GET /metrics likewise branches on
+//     queue_tasks.is_sleeping() and renders cached_metrics without
+//     enqueueing a task (server-context.cpp:4674-4689). GET /slots does
+//     neither: its task queues until the child wakes
+//     (server-context.cpp:4729-4769) — which is why a sleeping model is
+//     read through props and metrics only and never woken for a capacity
+//     read.
 //   - GET /metrics?model=<name>: Prometheus text with the "llamacpp:"
 //     prefix; "llamacpp:requests_deferred" is the deferred count
 //     (server-task.cpp:1568-1603). Per R13 this decoder reads nothing else
@@ -41,12 +50,20 @@ import (
 	"context"
 	"log/slog"
 	"net/url"
+	"slices"
 	"strconv"
 	"time"
 )
 
 // llamaMetricRequestsDeferred is the recorded gauge for the deferred count.
 const llamaMetricRequestsDeferred = "llamacpp:requests_deferred"
+
+// llamaModelStatuses are the status.value spellings the pinned build emits
+// (server-models.h:52-62). Anything outside the set is a model the reader
+// cannot classify — a version bump renaming "loaded", say: its row is skipped
+// AND the engine-wide usage sums are withheld, because an unclassifiable
+// model is neither proven running nor proven idle.
+var llamaModelStatuses = []string{"loading", "loaded", "sleeping", "downloaded", "downloading", "unloaded"}
 
 // llamaRouterModelsDoc is the router's GET /models answer, to the extent this
 // reader trusts it: one id and one status spelling per row.
@@ -89,10 +106,21 @@ func (e *Executor) readLlamaCppCapacity(ctx context.Context, engine string, port
 
 	var pools, slotContexts []int
 	running, inUseReported, deferredReported := 0, 0, 0
+	unrecognized := false
 	inUse, deferred := 0, 0.0
 	for _, row := range models.Data {
 		sleeping := row.Status.Value == "sleeping"
 		if row.Status.Value != "loaded" && !sleeping {
+			if !slices.Contains(llamaModelStatuses, row.Status.Value) {
+				// The engine's vocabulary moved under us. Name the spelling
+				// once so a bump reads as "engine reports nothing I
+				// understand", and mark the sweep: a model we cannot
+				// classify must never be silently reclassified as not
+				// running, or a saturated engine would publish itself idle.
+				slog.Debug("llama.cpp model status unrecognized",
+					"engine", engine, "model", row.ID, "status_value", row.Status.Value)
+				unrecognized = true
+			}
 			continue // nothing about an unloaded model's slots is reportable
 		}
 		running++
@@ -145,9 +173,10 @@ func (e *Executor) readLlamaCppCapacity(ctx context.Context, engine string, port
 			}
 		}
 
-		// The deferred count is the one fact /metrics contributes (R13), and
-		// get_metrics answers from cache while sleeping
-		// (server-context.cpp:4667-4689), so this never wakes anything.
+		// The deferred count is the one fact /metrics contributes (R13).
+		// A sleeping child answers it without being woken: get_metrics
+		// branches on queue_tasks.is_sleeping() and renders cached_metrics
+		// with no task enqueued (server-context.cpp:4674-4689).
 		if body, err := e.fetchEngine(ctx, port, "/metrics"+query); err == nil {
 			if value, ok := scanGauge(body, llamaMetricRequestsDeferred); ok {
 				deferred += value
@@ -161,14 +190,25 @@ func (e *Executor) readLlamaCppCapacity(ctx context.Context, engine string, port
 
 	// Engine-level facts need unanimity. Children that disagree have no
 	// honest single ceiling, and a sum would be a merge done in the dark.
+	// Unrecognized statuses need no extra guard on this pair: SlotsTotal and
+	// ContextPerSlot are per-model config facts stated by the models that
+	// spoke — never a sum — so an unclassifiable row only reports less, it
+	// cannot hide usage behind a smaller number. Usage sums are the ones
+	// that must see the whole model set.
 	sample.SlotsTotal = unanimousValue(pools)
 	if len(pools) > 1 && sample.SlotsTotal == nil {
 		slog.Debug("llama.cpp slot ceilings disagree across models", "engine", engine, "slots_total_pools", pools)
 	}
-	if inUseReported == running {
+	// Engine-wide usage is all-or-nothing over the WHOLE model set: zero
+	// running models (empty list, or statuses the reader could not classify)
+	// would sum nothing at all, and an unrecognized status among running
+	// ones would omit that model's rows — either way publishing "0 in use"
+	// or a partial sum on an engine that may be saturated. QueueLength
+	// follows the identical rule; the symmetry is the point.
+	if running > 0 && !unrecognized && inUseReported == running {
 		sample.SlotsInUse = intPtr(inUse)
 	}
-	if running > 0 && deferredReported == running {
+	if running > 0 && !unrecognized && deferredReported == running {
 		sample.QueueLength = intPtr(int(deferred))
 	}
 	sample.ContextPerSlot = unanimousValue(slotContexts)

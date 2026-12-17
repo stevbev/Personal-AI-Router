@@ -44,13 +44,18 @@ import (
 //     the query.
 //   - The child's GET /props (reached as /props?model=<name>) reports
 //     "total_slots" and the per-slot context at
-//     default_generation_settings.n_ctx (server-context.cpp:4599-4644), and is
-//     answerable from cache while the model sleeps; GET /slots is not (the
-//     slot task queues until wake, unlike get_props and get_metrics which
-//     answer "during sleeping", server-context.cpp:4600,4658,4674). No
-//     surface of this build emits a process-wide context-pool key or a
-//     kv_unified flag, so ContextPool reads nil and per-slot context is a
-//     per-model fact.
+//     default_generation_settings.n_ctx (server-context.cpp:4599-4644). A
+//     sleeping model still passes the router's is_running() gate
+//     (server-models.h:94-96), and props and metrics answer it without
+//     waking it — props is built from meta and params only
+//     ("do NOT use ctx_server here, otherwise it's not possible to use
+//     this during sleep", server-context.cpp:4599-4643, served from
+//     cached_props at 4804-4814), and metrics renders cached_metrics when
+//     queue_tasks.is_sleeping() instead of enqueueing (4674-4689). GET
+//     /slots does neither: its task queues until the model wakes
+//     (4729-4769). No surface of this build emits a process-wide
+//     context-pool key or a kv_unified flag, so ContextPool reads nil and
+//     per-slot context is a per-model fact.
 //   - Under --metrics the text body names gauges llamacpp:requests_processing
 //     and llamacpp:requests_deferred (server-task.cpp:1568-1603). By R13 the
 //     reader takes ONLY the deferred gauge from here; the ceiling and the
@@ -376,6 +381,89 @@ func TestReadEngineCapacity_KeepsDeferredCountersSeparateFromSlotUsage(t *testin
 	require.NoError(t, err)
 	requireUnknown(t, "QueueLength", sample.QueueLength)
 	requireReported(t, "SlotsInUse", sample.SlotsInUse, 2)
+}
+
+// TestReadEngineCapacity_ReportsNoEngineUsageWhenAModelStatusIsUnrecognized
+// guards the version-bump direction: a status.value outside the recorded set
+// (server-models.h:52-62) is a model whose running-ness the reader cannot
+// classify. It must not be silently reclassified as "not running": the
+// engine-wide usage and queue go unknown — one recognized model's busy rows
+// must never pose as the whole truth — while the facts the engine did report
+// stand and the unrecognized spelling is named in one debug line.
+func TestReadEngineCapacity_ReportsNoEngineUsageWhenAModelStatusIsUnrecognized(t *testing.T) {
+	ex := llamaTestExecutor(t, "llamacpp")
+	ex.client = capacityTransport(t, map[string]capacityRoute{
+		"/models": ok(modelsDocWithStatus(map[string]string{
+			llamaQwen: "loaded",
+			"glint:x": "ready", // a spelling b11146 never emits: a bump renamed it
+		}, llamaQwen, "glint:x")),
+		"/slots" + q(llamaQwen):   ok(slotsJSON(8, 2, 4096)),
+		"/metrics" + q(llamaQwen): ok(metricsText(2, 3)),
+	}, nil)
+	markRunning(t, ex, "llamacpp", nil)
+
+	captured := &captureDebug{}
+	previousLogger := slog.Default()
+	slog.SetDefault(slog.New(captured))
+	t.Cleanup(func() { slog.SetDefault(previousLogger) })
+
+	sample, err := ex.readEngineCapacity(context.Background(), "llamacpp", 8123, false)
+	require.NoError(t, err, "not understanding one model is an unknown answer, not a failure")
+	requireUnknown(t, "SlotsInUse (one model unclassifiable: any sum here is partial)", sample.SlotsInUse)
+	requireUnknown(t, "QueueLength (same all-or-nothing rule)", sample.QueueLength)
+	// Facts the engine did report remain reported: SlotsTotal is a per-model
+	// config fact stated by the models that spoke, not a usage sum, so an
+	// unclassifiable row elsewhere does not invalidate it. And the
+	// unclassifiable model gets no invented entry.
+	requireReported(t, "SlotsTotal (reported config fact, unchanged)", sample.SlotsTotal, 8)
+	require.Len(t, sample.Models, 1)
+	requireReported(t, "Models[qwen:7b].InFlightEngine", sample.Models[llamaQwen].InFlightEngine, 2)
+	require.NotContains(t, sample.Models, "glint:x", "an unclassifiable model has no reported capacity")
+	require.Len(t, captured.matching("status_value", "ready"), 1,
+		"the unrecognized status must be named exactly once, got: %v", captured.recs)
+}
+
+// TestReadEngineCapacity_ReportsNothingWhenEveryModelStatusIsUnrecognized pins
+// the worst failure direction this plan exists to close: a tag bump renaming
+// "loaded", on a saturated engine, must read as "engine reports nothing I
+// understand" — never as a *int pointing at 0 beside a nil ceiling, which
+// downstream means "everything idle".
+func TestReadEngineCapacity_ReportsNothingWhenEveryModelStatusIsUnrecognized(t *testing.T) {
+	ex := llamaTestExecutor(t, "llamacpp")
+	ex.client = capacityTransport(t, map[string]capacityRoute{
+		"/models": ok(modelsDocWithStatus(map[string]string{
+			llamaQwen: "ready",
+			llamaDeep: "waiting",
+		}, llamaQwen, llamaDeep)),
+	}, nil)
+	markRunning(t, ex, "llamacpp", nil)
+
+	sample, err := ex.readEngineCapacity(context.Background(), "llamacpp", 8123, false)
+	require.NoError(t, err, "not understanding the engine is an unknown answer, not a sweep failure")
+	requireUnknown(t, "SlotsInUse (never a *int pointing at 0 on an unclassifiable engine)", sample.SlotsInUse)
+	requireUnknown(t, "QueueLength", sample.QueueLength)
+	requireUnknown(t, "SlotsTotal", sample.SlotsTotal)
+	requireUnknown(t, "ContextPerSlot", sample.ContextPerSlot)
+	require.Empty(t, sample.Models, "no capacity entry may be invented for a model the reader cannot classify")
+}
+
+// TestReadEngineCapacity_ReportsNoEngineUsageForAnEmptyModelList: with zero
+// listed models there is no running model whose usage could be summed, so
+// "0 in use" and "nothing to say" are indistinguishable — and the sum must
+// stay unknown rather than become a zero.
+func TestReadEngineCapacity_ReportsNoEngineUsageForAnEmptyModelList(t *testing.T) {
+	ex := llamaTestExecutor(t, "llamacpp")
+	ex.client = capacityTransport(t, map[string]capacityRoute{
+		"/models": ok(`{"object":"list","data":[]}`),
+	}, nil)
+	markRunning(t, ex, "llamacpp", nil)
+
+	sample, err := ex.readEngineCapacity(context.Background(), "llamacpp", 8123, false)
+	require.NoError(t, err)
+	requireUnknown(t, "SlotsInUse (no running models to sum)", sample.SlotsInUse)
+	requireUnknown(t, "QueueLength", sample.QueueLength)
+	requireUnknown(t, "SlotsTotal", sample.SlotsTotal)
+	require.Empty(t, sample.Models, "an empty list invents no entries")
 }
 
 func TestReadEngineCapacity_LeavesAllCapacityUnknownForAnAdoptedOllama(t *testing.T) {
