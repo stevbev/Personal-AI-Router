@@ -504,6 +504,18 @@ type scannerProcess struct {
 	peer     *Peer
 	store    *discoveryStore
 	relayDir *relay.Directory
+	// localHostUUID remembers the host UUID this broker's own scanner publishes
+	// as identity-local, so the local-wins capacity rule in handleNotify can
+	// re-arm. The stored record under a claim's store key cannot answer "is
+	// this this host?" for long: a refused claim deliberately leaves its own
+	// projection in that slot — only capacity is refused — so a rule that reads
+	// the stored identity arms once per local publication and then goes quiet,
+	// and the next claim of the same run would replace this host's answer.
+	// Deliberately never cleared, not even when the local record is removed or
+	// this host's UUID changes: a stale entry only refuses claims for a UUID
+	// this host really did speak for, which is the safe direction. Written and
+	// read only on the peer read-pump goroutine that runs handleNotify.
+	localHostUUID string
 	// onNodeLost, when non-nil, is invoked the moment the daemon evicts a node's
 	// FINAL directory claim (it's truly gone, not just dropped by one of two
 	// sources) — the broker's hook for marking workloads pinned to a departed
@@ -795,16 +807,28 @@ func (s *scannerProcess) handleNotify(method string, params json.RawMessage) {
 		// engine ever reported — receipt stamp included, which is what every
 		// consumer's freshness window is measured against. A peer also cannot
 		// erase the local answer by silence, so absence is carried the same
-		// way. The rule fires only when the stored scanner record under the
-		// claim's own store key is this host's local record; peers key to
-		// their own UUIDs and unverified claims to their discovery records,
-		// so neither is touched. Everything else on the record keeps the
-		// update path it always had, and both folds below store
-		// unconditionally — this decides whose map travels, not whether
+		// way. The rule fires for a claim naming a UUID this host owns, and
+		// there are two ways to know that: the stored scanner record under the
+		// claim's own store key is this host's local record, or the claim names
+		// the UUID this broker has already watched its own scanner speak for.
+		// The remembered UUID is what keeps the rule armed — the slot stops
+		// being evidence after the first refusal, because the refused claim is
+		// stored there under every other field. The stored record stays a
+		// second trigger because a restarted scanner is a fresh
+		// scannerProcess with no memory while the store still holds this
+		// host's local record, so until that scanner republishes self the slot
+		// is all there is. Peers key to their own UUIDs and unverified claims
+		// to their discovery records, so neither is touched. Everything else on
+		// the record keeps the update path it always had, and both folds below
+		// store unconditionally — this decides whose map travels, not whether
 		// anything is kept.
+		if method != noderec.NotifyNodeRemoved && incoming.IdentityVerification == noderec.IdentityLocal {
+			s.localHostUUID = ev.Node.HostUUID
+		}
 		node := ev.Node
 		if method != noderec.NotifyNodeRemoved && hadPrevious &&
-			previous.IdentityVerification == noderec.IdentityLocal &&
+			(previous.IdentityVerification == noderec.IdentityLocal ||
+				(s.localHostUUID != "" && s.localHostUUID == ev.Node.HostUUID)) &&
 			incoming.IdentityVerification != noderec.IdentityLocal {
 			node.CapacityByEngine = previous.CapacityByEngine
 			incoming.CapacityByEngine = previous.CapacityByEngine
