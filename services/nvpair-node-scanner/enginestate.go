@@ -77,6 +77,17 @@ func (d *daemon) fetchEngineCapacity(ctx context.Context, ip string, port int, c
 	if resp.StatusCode != http.StatusOK {
 		return capacitySample{}, false
 	}
+	// A 200 whose body carries `"engines":null` — or no `engines` key at all —
+	// decodes successfully into a nil map, and that is a *successful* all-unknown
+	// sweep, not a failure: engine-manager answered, and its answer is that this
+	// sweep read no engine. applyCapacity stores it, so a previously populated
+	// map is replaced by nil, which is ruling R25's mode (b): a producer that is
+	// answering and says it has nothing replaces a stale number, because routing
+	// must never see an old ceiling as fresh. Retention is mode (a) only, for a
+	// sweep that failed or timed out — and that one never gets here, since the
+	// false return below leaves the record untouched. So nil here means "read,
+	// and nothing was read"; it is never a repair, and nothing promotes it to an
+	// empty map, which would mean "read, and every engine serves nothing".
 	var document struct {
 		Engines map[string]noderec.EngineCapacity `json:"engines"`
 	}
@@ -139,6 +150,10 @@ func (d *daemon) dispatchCapacity(ctx context.Context, now time.Time, sem chan s
 				d.capacityRetries.finish(target.HostUUID, token, true, time.Now())
 				return
 			}
+			// The gate's ok is "the attempt got a trustworthy answer", the same
+			// contract dispatchTelemetry uses, not "the directory changed":
+			// scoring a successful-but-unchanged read as a failure would drive a
+			// healthy cluster's capacity reads back to the 30 s retry ceiling.
 			ok := d.refreshNodeCapacityOnce(ctx, target)
 			if ctx.Err() != nil {
 				ok = true
@@ -155,6 +170,18 @@ func (d *daemon) dispatchCapacity(ctx context.Context, now time.Time, sem chan s
 // before the guarded write — because capacity rides the same trust path and
 // must not be able to authenticate less strictly than the inventories do. Only
 // a valid apply of a local record refreshes the cache publication folds back.
+//
+// The bool is the retry gate's `ok`: whether this attempt got a trustworthy
+// answer and landed it, which is what refreshNodeTelemetryCandidates returns
+// too. It is deliberately not "did the directory change" — publish-or-not is
+// decided inside, by applyCapacity — because finish(ok=false) starts the
+// exponential backoff (4 s, 8 s, 16 s, 30 s cap) and claim refuses every later
+// fetch until then. Answering with `changed` would score a healthy peer whose
+// counters merely kept moving as a failing one, and with them steady, score
+// literally every fetch as a failure: the cluster working correctly would decay
+// this loop to one fetch per 30 s per node. A false return here means the fetch
+// failed, the node left the directory, the peer's proof no longer holds, or the
+// record moved to another endpoint while the fetch ran.
 func (d *daemon) refreshNodeCapacityOnce(ctx context.Context, target noderec.DirectoryNode) bool {
 	if _, present := d.dir.get(target.HostUUID); !present {
 		return false
@@ -191,10 +218,20 @@ func (d *daemon) refreshNodeCapacityOnce(ctx context.Context, target noderec.Dir
 		return false
 	}
 	if node.IdentityVerification == noderec.IdentityLocal {
+		// The cache and the directory record deliberately hold the same map, as
+		// localModels does: this is the only place either is written from, and
+		// every writer of CapacityByEngine replaces the whole map with a fresh
+		// sweep's answer (applyCapacity stores the decoder's map, promote and
+		// publishSelfLocked only move references). Nothing mutates a stored
+		// capacity map or one of its records in place, so folding the cached
+		// reference into a rebuilt local record cannot show a torn or partially
+		// updated sweep. A writer that edited in place would have to clone here.
 		d.localCapacity = sample.byEngine
 	}
 	if changed {
 		d.emit(noderec.NotifyNodeUpdated, node)
 	}
-	return changed
+	// The answer arrived and was stored: this attempt succeeded whether or not
+	// it was different enough to republish.
+	return true
 }

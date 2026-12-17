@@ -6,13 +6,16 @@ package main
 // The capacity half of the scanner's 2 s loop: fetchEngineCapacity reads an
 // engine-manager's {"engines":{…}} document over the same pinned-mTLS /
 // loopback-HTTP transport as the model inventory, refreshNodeCapacityOnce folds
-// it through the same proof rechecks, and directory.applyCapacity replaces the
-// record's whole capacity map under the same endpoint guard. These unit tests
+// it through the same proof rechecks, and directory.applyCapacity stores the
+// fetched map on every valid sweep under the same endpoint guard and republishes
+// on any difference, counters and receipt stamp included. These unit tests
 // drive those methods directly against stub engine-managers (nil codec where
 // the emit decision is not under test; a captured codec where it is), plus the
 // promote-path pins: promote runs on every verified peer-info sample and
 // preserves fetched data only field by field, so capacity must be named there
-// or each peer-info arrival would erase the last capacity fetch.
+// or each peer-info arrival would erase the last capacity fetch — and the
+// dispatchCapacity pins: the retry gate's ok is fetch validity rather than the
+// publication decision, and only an authenticated record is a capacity source.
 
 import (
 	"bytes"
@@ -23,6 +26,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -38,9 +42,10 @@ import (
 // key — the scanner had to distinguish. Any other path 404s, which is what
 // pins the request path at this level too.
 type capacityStub struct {
-	mu     sync.Mutex
-	status int
-	body   string
+	mu       sync.Mutex
+	status   int
+	body     string
+	requests atomic.Int32 // requests that reached the capacity path; a 404 is not counted
 }
 
 func (s *capacityStub) set(status int, body string) {
@@ -57,6 +62,7 @@ func (s *capacityStub) handler(t *testing.T) http.HandlerFunc {
 			http.NotFound(w, r)
 			return
 		}
+		s.requests.Add(1)
 		s.mu.Lock()
 		status, body := s.status, s.body
 		s.mu.Unlock()
@@ -172,10 +178,10 @@ func TestApplyCapacity_KeepsThePreviousSampleWhenAPeerFails(t *testing.T) {
 	stub, port := startCapacityStub(t, http.StatusOK,
 		`{"engines":{"ollama":{"slotsTotal":8,"slotsInUse":1,"models":[{"name":"llama3:8b","loaded":true}]}}}`)
 	target := seedEMNode(d, "peer-C", "127.0.0.1", port)
-	require.True(t, d.refreshNodeCapacityOnce(t.Context(), target), "initial populate should report a change")
+	require.True(t, d.refreshNodeCapacityOnce(t.Context(), target), "initial populate is a valid fetch")
 
 	stub.set(http.StatusInternalServerError, "")
-	assert.False(t, d.refreshNodeCapacityOnce(t.Context(), target), "a failed fetch should not report a change")
+	assert.False(t, d.refreshNodeCapacityOnce(t.Context(), target), "a failed fetch must not be reported as a valid one")
 
 	got, present := d.dir.get("peer-C")
 	require.True(t, present)
@@ -187,12 +193,16 @@ func TestApplyCapacity_KeepsThePreviousSampleWhenAPeerFails(t *testing.T) {
 	assert.Equal(t, "llama3:8b", record.Models[0].Name)
 }
 
-// Directory publication fires for capacity config changes — the slot ceiling
-// and the per-row allocations — and stays silent for counter-only movement,
-// because this loop runs every two seconds and a queue-depth wobble must not
-// republish the directory. ObservedAtUnix advances on every fetch and is
-// likewise silent.
-func TestApplyCapacity_FiresNodeUpdatedForACeilingChangeAndStaysSilentForQueueDrift(t *testing.T) {
+// R36 pin: every valid sweep is stored, and the publication decision is made on
+// a comparison that includes the live counters and the receipt stamp. So queue
+// and slot drift with an unchanged ceiling both reaches the record and
+// republishes the node — the counters are what this loop exists to carry, there
+// is no periodic directory resync behind it, and a consumer's freshness window
+// is measured against the stamp publication is what delivers. Config changes
+// publish for the reason they always did. This test asserted the opposite before
+// R36, and passed only because the store was gated on the counter-blind
+// comparator.
+func TestApplyCapacity_FiresNodeUpdatedForEveryDifferenceIncludingQueueDrift(t *testing.T) {
 	d := newRefreshTestDaemon()
 	var output bytes.Buffer
 	d.codec = NewCodec(&output)
@@ -204,15 +214,27 @@ func TestApplyCapacity_FiresNodeUpdatedForACeilingChangeAndStaysSilentForQueueDr
 	stub, port := startCapacityStub(t, http.StatusOK, body(8, 0, 0, 8192))
 	target := seedEMNode(d, "peer-A", "127.0.0.1", port)
 
-	require.True(t, d.refreshNodeCapacityOnce(t.Context(), target), "initial populate is a change")
+	require.True(t, d.refreshNodeCapacityOnce(t.Context(), target), "initial populate is a valid fetch")
 	assert.Equal(t, []string{noderec.NotifyNodeUpdated}, readNotifyMethods(t, &output),
 		"acquiring capacity for the first time must publish the node")
 
-	// Queue and slot usage drift with the same ceiling: live counters move,
-	// the document is otherwise identical, and the receipt stamp advances.
+	// Queue and slot usage drift with the same ceiling: live counters move, the
+	// document is otherwise identical, and the receipt stamp advances. This is
+	// the sweep the pre-R36 code threw away, so all three consequences are
+	// asserted: stored, published, and scored as a successful fetch.
 	stub.set(http.StatusOK, body(8, 3, 7, 8192))
-	assert.False(t, d.refreshNodeCapacityOnce(t.Context(), target), "queue drift is not a change")
-	assert.Empty(t, readNotifyMethods(t, &output), "counter-only movement must not publish the directory")
+	require.True(t, d.refreshNodeCapacityOnce(t.Context(), target),
+		"a counter-only fetch succeeded and must not be scored a failure")
+	assert.Equal(t, []string{noderec.NotifyNodeUpdated}, readNotifyMethods(t, &output),
+		"counter-only movement must publish the directory")
+	drifted, present := d.dir.get("peer-A")
+	require.True(t, present)
+	record, ok := drifted.EngineCapacity("ollama")
+	require.True(t, ok)
+	require.NotNil(t, record.QueueLength)
+	assert.Equal(t, 7, *record.QueueLength, "the drifted queue length must be what is stored")
+	require.NotNil(t, record.SlotsInUse)
+	assert.Equal(t, 3, *record.SlotsInUse, "the drifted slot usage must be what is stored")
 
 	// The slot ceiling 8→4 is a config change and must publish exactly once.
 	stub.set(http.StatusOK, body(4, 0, 0, 8192))
@@ -221,7 +243,7 @@ func TestApplyCapacity_FiresNodeUpdatedForACeilingChangeAndStaysSilentForQueueDr
 		"a slot-ceiling change must fire discovery:node-updated")
 	got, present := d.dir.get("peer-A")
 	require.True(t, present)
-	record, ok := got.EngineCapacity("ollama")
+	record, ok = got.EngineCapacity("ollama")
 	require.True(t, ok)
 	require.NotNil(t, record.SlotsTotal)
 	assert.Equal(t, 4, *record.SlotsTotal, "the published record carries the new ceiling")
@@ -276,6 +298,107 @@ func TestApplyCapacity_IgnoresCapacityFromADifferentEnginePort(t *testing.T) {
 	test("address changes", "127.0.0.1", 14322, false)
 	test("port changes", "10.0.0.9", 14323, false)
 	test("engine-manager service disappears", "10.0.0.9", 14322, true)
+}
+
+// R37 pin: the capacity retry gate's ok means "this attempt got a trustworthy
+// answer", never "the directory changed". A peer that answers three ticks in a
+// row with a byte-identical document has succeeded three times, so it must be
+// asked again on every one of them; answering with the publication decision
+// scored each of those as a failure, and finish(false) sets retryAt to 4 s,
+// 8 s, 16 s, 30 s while claim refuses every fetch until then. Since the
+// pre-R36 store gate made almost no sweep report a change, that was not a
+// busy-node edge case but the normal state of a healthy cluster: capacity
+// decayed to one fetch per 30 s for every node. The counts are read from the
+// stub, so the test fails against the code that returned `changed`.
+func TestDispatchCapacity_KeepsFetchingOnEveryTickWhileAPeerAnswersIdentically(t *testing.T) {
+	d := newRefreshTestDaemon()
+	stub, port := startCapacityStub(t, http.StatusOK,
+		`{"engines":{"ollama":{"slotsTotal":8,"slotsInUse":2,"queueLength":1,`+
+			`"models":[{"name":"llama3:8b","loaded":true}]}}}`)
+	target := seedEMNode(d, "peer-R", "127.0.0.1", port)
+	target.IdentityVerification = noderec.IdentityLocal // the filter's admission is pinned separately
+	d.dir.upsert(target)
+
+	// One semaphore and one WaitGroup per dispatch, as in the telemetry loop, so
+	// a suppressed fetch is a skipped claim rather than a queued worker.
+	sem := make(chan struct{}, telemetryRefreshConcurrency)
+	at := time.Now()
+	var requests []int
+	for tick := range 3 {
+		var workers sync.WaitGroup
+		d.dispatchCapacity(t.Context(), at.Add(time.Duration(tick)*telemetryRefreshInterval), sem, &workers)
+		workers.Wait()
+		requests = append(requests, int(stub.requests.Load()))
+	}
+
+	require.Equal(t, []int{1, 2, 3}, requests,
+		"three successful ticks must be three fetches: a steady answer is not a failure")
+}
+
+// lookupCapacity reads one node's capacity map out of the directory snapshot.
+// It scans rather than calling get(hostUUID) because an unverified record is
+// stored under its discovery record ID, not its host UUID, and a test of the
+// trust filter has to find the record either way to say it stayed untouched.
+func lookupCapacity(d *daemon, hostUUID string) (map[string]noderec.EngineCapacity, bool) {
+	for _, node := range d.dir.snapshot(noderec.ServiceEngineManager) {
+		if node.HostUUID == hostUUID {
+			return node.CapacityByEngine, true
+		}
+	}
+	return nil, false
+}
+
+// "Unverified announcements are never capacity sources" is a trust boundary, so
+// it is enforced here rather than by inspection: only a record whose
+// engine-manager endpoint has been proved — this host's own, or a pinned cluster
+// member — may be dialed for capacity. Every other capacity unit test seeds a
+// record whose identity is unassigned and calls refreshNodeCapacityOnce
+// directly, which is a shape production never dispatches; against that shape an
+// inverted filter stays green. Here the address is loopback and the cluster UUID
+// empty, so a fetch would genuinely succeed if the filter let it through, and
+// the local subtest is the control proving the fixture would notice.
+func TestDispatchCapacity_NeverFetchesCapacityFromAnUnverifiedAnnouncement(t *testing.T) {
+	announcement := func(identity noderec.IdentityVerification, hostUUID string, port int) noderec.DirectoryNode {
+		return noderec.DirectoryNode{
+			HostUUID: hostUUID, Name: hostUUID, IP: "127.0.0.1",
+			DiscoveryRecordID:    "peer:announced-" + hostUUID,
+			IdentityVerification: identity,
+			Services: map[noderec.ServiceKey]noderec.ServiceStatus{
+				noderec.ServiceEngineManager: {Port: port},
+			},
+		}
+	}
+	fetchFrom := func(t *testing.T, identity noderec.IdentityVerification, hostUUID string) (requests int, stored map[string]noderec.EngineCapacity) {
+		t.Helper()
+		d := newRefreshTestDaemon()
+		stub, port := startCapacityStub(t, http.StatusOK,
+			`{"engines":{"ollama":{"slotsTotal":8,"models":[]}}}`)
+		d.dir.upsert(announcement(identity, hostUUID, port))
+
+		var workers sync.WaitGroup
+		d.dispatchCapacity(t.Context(), time.Now(), make(chan struct{}, telemetryRefreshConcurrency), &workers)
+		workers.Wait()
+
+		stored, found := lookupCapacity(d, hostUUID)
+		require.True(t, found, "the announced record must still be in the directory")
+		return int(stub.requests.Load()), stored
+	}
+
+	t.Run("an announcement whose endpoint ownership is unproved", func(t *testing.T) {
+		requests, stored := fetchFrom(t, noderec.IdentityUnverified, "peer-U")
+		assert.Zero(t, requests, "an unverified announcement is never dialed for capacity")
+		assert.Nil(t, stored, "and its capacity map stays unset")
+	})
+	t.Run("the identity-less record the unit helpers used to seed", func(t *testing.T) {
+		requests, stored := fetchFrom(t, "", "peer-B")
+		assert.Zero(t, requests, "a record no path has authenticated is not a capacity source")
+		assert.Nil(t, stored, "and its capacity map stays unset")
+	})
+	t.Run("control: this host's own authenticated record is fetched", func(t *testing.T) {
+		requests, stored := fetchFrom(t, noderec.IdentityLocal, "peer-L")
+		assert.Equal(t, 1, requests, "the same address and document must be fetched once admitted")
+		require.Len(t, stored, 1, "and the answer must land, or the two cases above prove nothing")
+	})
 }
 
 // R33 pin, first half: directory.promote replaces the stored record wholesale

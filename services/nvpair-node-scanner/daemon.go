@@ -238,8 +238,19 @@ const telemetryRetryMax = 30 * time.Second
 // peer never consumes another's timeout budget.
 const modelsRefreshConcurrency = 16
 
-// telemetryRefreshConcurrency limits simultaneous node-info GETs across every
-// telemetry tick.
+// telemetryRefreshConcurrency limits simultaneous enrichment GETs across every
+// telemetry tick. One pool of permits now funds two request families, since
+// dispatchTelemetry's node-info GETs and dispatchCapacity's engine-manager
+// capacity GETs share it (ruling D4 — deliberately one bounded, drainable pool
+// rather than two, so total in-flight work stays a single number regardless of
+// which loop is dispatching). The families have different budgets, node-info up
+// to nodeInfoFetchTimeout and capacity up to capacityFetchTimeout, and the order
+// they ask is deliberate: capacity is dispatched second, so when the pool is
+// saturated a capacity worker queues behind the node-info workers that asked
+// first rather than taking a permit from a telemetry read. That asymmetry is
+// intended, not accidental — node-info carries the hardware and availability
+// facts the cluster depends on today, and a capacity answer that waits one
+// permit is a slightly older number, not a lost one.
 const telemetryRefreshConcurrency = 16
 
 type telemetryRetryState struct {

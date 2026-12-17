@@ -277,14 +277,23 @@ func (d *directory) applyModels(hostUUID, ip string, emPort int, inventory model
 // travels untouched: an absent engine key, a nil model list, and an empty one
 // all keep meaning different things on the other side.
 //
-// changed reports whether the directory must republish: it compares the stored
-// and updated records with DirectoryNode.Equals, which compares capacity
-// records by EngineCapacity.EqualConfig, so a slot-ceiling or per-row
-// allocation change fires and queue or slot-usage drift — including the
-// receipt stamp every fetch advances — stays silent.
+// Every valid sweep stores, and only the publication decision is gated. The
+// counters are this field's payload, and DirectoryNode.Equals deliberately
+// ignores them — it compares capacity records by EngineCapacity.EqualConfig —
+// so gating the store on Equals would throw away every counter-only fetch and
+// freeze the receipt stamp at the last config change: saturation data frozen
+// while the freshness window downstream keeps calling it fresh. changed
+// therefore compares the stored and incoming maps with sameCapacity, which sees
+// the live counters and the receipt stamp each fetch advances, and publishes on
+// any difference including that stamp: there is no periodic directory resync,
+// so this cadence is the only freshness signal consumers have, and republishing
+// the advancing stamp is what makes a producer that stopped answering
+// detectable rather than merely confident.
 //
-// ok == false means the result is stale (node gone or re-addressed) and the
-// caller must not cache or emit it.
+// Returns the stored (always the newly written) record, whether the directory
+// must republish, and whether the guarded apply was valid. ok == false means
+// the result is stale (node gone or re-addressed) and the caller must not cache
+// or emit it.
 func (d *directory) applyCapacity(hostUUID, ip string, emPort int, samples map[string]noderec.EngineCapacity) (node noderec.DirectoryNode, changed, ok bool) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -296,13 +305,25 @@ func (d *directory) applyCapacity(hostUUID, ip string, emPort int, samples map[s
 	if !has || n.IP != ip || em.Port != emPort {
 		return n, false, false
 	}
+	changed = !sameCapacity(n.CapacityByEngine, samples)
 	updated := n
 	updated.CapacityByEngine = samples
-	if n.Equals(updated) {
-		return n, false, true
-	}
 	d.nodes[hostUUID] = updated
-	return updated, true, true
+	return updated, changed, true
+}
+
+// sameCapacity reports whether two per-engine capacity maps state exactly the
+// same thing, live counters and receipt stamps included: EngineCapacity.Equal
+// compares every field, which is what makes it the right comparator for the
+// publication decision the capacity fetch makes every two seconds.
+// DirectoryNode.Equals cannot serve that purpose — it reads capacity through
+// EqualConfig, which ignores the counters on purpose so a queue wobble never
+// churns an announcement — and sameByEngine's nil-equals-empty collapse is wrong
+// here for the same reason: nil is "no capacity sweep has reported this node"
+// and an empty map is "every sweep says no queryable engine". maps.EqualFunc
+// collapses those two, so the outer nil check carries the distinction.
+func sameCapacity(a, b map[string]noderec.EngineCapacity) bool {
+	return (a == nil) == (b == nil) && maps.EqualFunc(a, b, noderec.EngineCapacity.Equal)
 }
 
 // sameByEngine reports whether two per-engine model maps are semantically equal:
