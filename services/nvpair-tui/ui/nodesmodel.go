@@ -4,6 +4,7 @@
 package ui
 
 import (
+	"maps"
 	"net"
 	"sort"
 	"strings"
@@ -129,10 +130,76 @@ type nodeRow struct {
 	modelsByEngine     map[string][]string
 	loadedByEngine     map[string][]string
 	downloadedByEngine map[string][]string
+	// capacityByEngine carries each engine's structured capacity record as
+	// the discovery snapshot delivered it, keyed by engine-manager name. The
+	// row keeps it whole — counters and receipt stamp included — so the row
+	// mirrors what the producer published; the views that render it read only
+	// the config facts, and the counters stay hidden until stage 4.
+	capacityByEngine map[string]noderec.EngineCapacity
 }
 
 // modelCount is the number of distinct models the node advertises.
-func (n nodeRow) modelCount() int { return len(n.models) }
+//
+// Each engine is read from exactly one source — its capacity rows when the
+// scanner reported an inventory, otherwise its name list — the same exclusive
+// ladder DirectoryNode.EngineModels documents and the desktop bridge mirrors,
+// so the two clients cannot disagree about this number. A row is a model the
+// engine lists, cold included: an on-disk GGUF with no child process was in
+// the old name lists and R41 keeps it in the rows, and the display limit here
+// hides slot counts, not listed models. A node whose engines carry no rows —
+// Ollama and LM Studio permanently, every engine on a pre-capacity peer — is
+// counted from the per-engine lists; only a node with no attribution at all
+// falls back to the flat union.
+func (n nodeRow) modelCount() int {
+	engines := make(map[string]struct{}, len(n.capacityByEngine)+len(n.modelsByEngine))
+	for engine := range n.capacityByEngine {
+		engines[engine] = struct{}{}
+	}
+	for engine := range n.modelsByEngine {
+		engines[engine] = struct{}{}
+	}
+	if len(engines) == 0 {
+		return len(n.models)
+	}
+	seen := make(map[string]struct{}, len(n.models))
+	for engine := range engines {
+		for _, name := range n.engineModelNames(engine) {
+			seen[name] = struct{}{}
+		}
+	}
+	return len(seen)
+}
+
+// engineModelNames is one engine's model list under the exclusive ladder: the
+// capacity rows when the record states its inventory (Models non-nil), the
+// per-engine name list otherwise — a missing key there means this engine
+// serves nothing, NOT the cross-engine union — and the flat union only when
+// the node carries no attribution at all. Within a present record, Models nil
+// means "not read" and defers; an empty list is the engine's authoritative
+// "serves nothing" and does not (ruling R35's table).
+func (n nodeRow) engineModelNames(engine string) []string {
+	if record, ok := n.capacityByEngine[engine]; ok && record.Models != nil {
+		names := make([]string, 0, len(record.Models))
+		for _, entry := range record.Models {
+			names = append(names, entry.Name)
+		}
+		return names
+	}
+	if n.modelsByEngine != nil {
+		return n.modelsByEngine[engine]
+	}
+	return n.models
+}
+
+// sameCapacityConfig reports whether two per-engine capacity maps state the
+// same config facts. The model table renders config — names and residency —
+// so that is the only comparison allowed to schedule a repaint; counters and
+// the receipt stamp move every sweep (ruling R36) and must not churn the
+// screen. This is the screen-local twin of the store-versus-publish split in
+// the scanner's applyCapacity: keep every record, act on config differences.
+func sameCapacityConfig(a, b map[string]noderec.EngineCapacity) bool {
+	return maps.EqualFunc(a, b, noderec.EngineCapacity.EqualConfig)
+}
 
 // nodeFeeds is the raw input to a merge: one snapshot from each source.
 type nodeFeeds struct {
@@ -174,6 +241,7 @@ func mergeNodes(in nodeFeeds) []nodeRow {
 		row.modelsByEngine = d.ModelsByEngine
 		row.loadedByEngine = d.LoadedByEngine
 		row.downloadedByEngine = d.DownloadedByEngine
+		row.capacityByEngine = d.CapacityByEngine
 		row.info = d.Info
 		row.infoReceivedAt = d.infoReceivedAt
 		row.presence = discoveredPresence(d)

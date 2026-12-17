@@ -158,6 +158,52 @@ func modelRowStates(d *nodeDetail) map[string]string {
 	return got
 }
 
+// TestNodeDetail_ResidencyComesFromCapacityEntriesNotTheNameLists pins which
+// record answers the LOADED column. The capacity records and the name lists
+// disagree here on purpose — the lists are enriched on the model sweep while
+// the records ride the scanner's capacity sweep — and blending them can call
+// one model resident and idle in the same render, so an engine with rows is
+// read entirely from them (ruling R35's table). The three states of the map
+// stay three statements: a row-bearing record wins, a record that carries
+// counters but no rows defers to the name lists, and an engine absent from the
+// map defers too.
+func TestNodeDetail_ResidencyComesFromCapacityEntriesNotTheNameLists(t *testing.T) {
+	const engine = "llamacpp"
+	// The name lists claim the exact opposite of the capacity records.
+	lists := modelsResult{
+		ModelsByEngine: map[string][]string{engine: {"resident.gguf", "idle.gguf"}},
+		LoadedByEngine: map[string][]string{engine: {"idle.gguf"}},
+	}
+	d := remoteDetail()
+
+	d.models = lists
+	d.node.capacityByEngine = map[string]noderec.EngineCapacity{
+		engine: {Engine: engine, Models: []noderec.ModelEntry{
+			{Name: "resident.gguf", Loaded: true},
+			{Name: "idle.gguf", Loaded: false},
+		}},
+	}
+	d.refreshModels()
+	assert.Equal(t, map[string]string{"resident.gguf": "yes", "idle.gguf": "no"}, modelRowStates(d),
+		"the LOADED column must read the capacity entries, not the name lists")
+
+	t.Run("a record with no rows defers to the name lists", func(t *testing.T) {
+		d.node.capacityByEngine = map[string]noderec.EngineCapacity{
+			engine: {Engine: engine, SlotsTotal: intPtr(1)}, // Models nil: inventory not read
+		}
+		d.refreshModels()
+		assert.Equal(t, map[string]string{"resident.gguf": "no", "idle.gguf": "yes"}, modelRowStates(d),
+			"a counters-only record states nothing about residency")
+	})
+
+	t.Run("an engine absent from the map defers to the name lists", func(t *testing.T) {
+		d.node.capacityByEngine = map[string]noderec.EngineCapacity{}
+		d.refreshModels()
+		assert.Equal(t, map[string]string{"resident.gguf": "no", "idle.gguf": "yes"}, modelRowStates(d),
+			"a withdrawn capacity map states nothing about residency")
+	})
+}
+
 // Ejecting a vLLM model stops the engine, so it advertises nothing. Its
 // downloaded models must keep their rows, so they can still be loaded or deleted.
 func TestRemoteDetail_KeepsTheDownloadedModelsOfAStoppedVLLMPeer(t *testing.T) {
@@ -253,6 +299,46 @@ func TestLocalDetail_IgnoresDiscoveryModels(t *testing.T) {
 	}))
 
 	assert.Equal(t, []string{"authoritative"}, d.models.Models, "local detail took models from discovery")
+}
+
+// TestLocalDetail_ResidencyFollowsCapacityThroughDiscovery pins that this
+// machine's LOADED column reacts to the scanner's capacity rows without
+// waiting for an engine:models push: the name lists carry the models, and a
+// discovery snapshot arriving with residency facts repaints them. A sweep
+// that only moves counters or the receipt stamp must not churn the table —
+// the rows here stay put because the config did not move.
+func TestLocalDetail_ResidencyFollowsCapacityThroughDiscovery(t *testing.T) {
+	v := newNodesView(nil)
+	v.SetSize(100, 30)
+	v.feeds.selfUUID = "self"
+	v.Update(discoveryPush(t, availableNode{HostUUID: "self", Name: "this-host"}))
+	v.openDetail()
+	require.NotNil(t, v.detail)
+	d := v.detail
+	d.models = modelsResult{ModelsByEngine: map[string][]string{"llamacpp": {"hot.gguf", "cold.gguf"}}}
+	d.refreshModels()
+	assert.Equal(t, map[string]string{"hot.gguf": "?", "cold.gguf": "?"}, modelRowStates(d),
+		"residency is unknown until a record states it")
+
+	self := availableNode{HostUUID: "self", Name: "this-host", CapacityByEngine: map[string]noderec.EngineCapacity{
+		"llamacpp": {Engine: "llamacpp", Models: []noderec.ModelEntry{
+			{Name: "hot.gguf", Loaded: true},
+			{Name: "cold.gguf", Loaded: false},
+		}},
+	}}
+	v.Update(discoveryPush(t, self))
+	assert.Equal(t, map[string]string{"hot.gguf": "yes", "cold.gguf": "no"}, modelRowStates(d))
+
+	// Same rows, busier counters: the table keeps its config answer.
+	self.CapacityByEngine["llamacpp"] = noderec.EngineCapacity{
+		Engine: "llamacpp", SlotsInUse: intPtr(1), QueueLength: intPtr(3),
+		Models: []noderec.ModelEntry{
+			{Name: "hot.gguf", Loaded: true, InFlightEngine: intPtr(1)},
+			{Name: "cold.gguf", Loaded: false},
+		},
+	}
+	v.Update(discoveryPush(t, self))
+	assert.Equal(t, map[string]string{"hot.gguf": "yes", "cold.gguf": "no"}, modelRowStates(d))
 }
 
 // TestRemoteDetailPollsEngines checks a peer's engine state is re-read on a

@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"nvpair-shared/enginesettings"
+	"nvpair-shared/noderec"
 	"nvpair-tui/rpc"
 
 	"github.com/charmbracelet/bubbles/key"
@@ -436,6 +437,7 @@ func (d *nodeDetail) followNode(row nodeRow, found bool) {
 		// Manual association can arrive after opening the detail, and its key
 		// can change after authentication. Keep the full merged row so later
 		// updates follow that same entry through promotion or proof withdrawal.
+		capacityConfigMoved := !sameCapacityConfig(d.node.capacityByEngine, row.capacityByEngine)
 		d.node = row
 		if d.remote() {
 			d.models = modelsResult{
@@ -443,6 +445,14 @@ func (d *nodeDetail) followNode(row nodeRow, found bool) {
 				LoadedByEngine:     row.loadedByEngine,
 				DownloadedByEngine: row.downloadedByEngine,
 			}
+			d.refreshModels()
+		} else if capacityConfigMoved {
+			// This machine's model list follows engine-manager's pushes, but the
+			// LOADED column now prefers the scanner's capacity rows, which move
+			// on their own faster clock. A residency fact arriving on discovery
+			// must repaint; a sweep that only advanced counters or the receipt
+			// stamp must not churn the table (the same store-versus-act split
+			// the scanner applies to publication, ruling R36).
 			d.refreshModels()
 		}
 	} else {
@@ -2021,10 +2031,43 @@ func (d *nodeDetail) refreshModels() {
 			engines = append(engines, name)
 		}
 	}
+	// An engine whose capacity record states its inventory is listed even
+	// when the name sweeps never attributed it — the rows are its own
+	// statement, and hiding them because a slower field is silent would
+	// contradict the table this screen already shows.
+	for name, record := range d.node.capacityByEngine {
+		if record.Models == nil {
+			continue // inventory not read: the name lists speak for this engine
+		}
+		if _, listed := d.models.ModelsByEngine[name]; listed {
+			continue
+		}
+		if _, downloaded := d.models.DownloadedByEngine[name]; downloaded {
+			continue
+		}
+		engines = append(engines, name)
+	}
 	slices.Sort(engines)
 
 	d.modelRows = d.modelRows[:0]
 	for _, engine := range engines {
+		// The ladder is exclusive per engine (ruling R35's table): a capacity
+		// record that states its inventory is that engine's whole answer,
+		// residency included. Blending it with the name lists — which ride a
+		// slower sweep — can call one model resident and idle in the same
+		// render. A record with a nil list says nothing and defers.
+		if record, ok := d.node.capacityByEngine[engine]; ok && record.Models != nil {
+			entries := slices.Clone(record.Models)
+			slices.SortFunc(entries, func(a, b noderec.ModelEntry) int {
+				return strings.Compare(a.Name, b.Name)
+			})
+			for _, entry := range entries {
+				d.modelRows = append(d.modelRows, detailModelRow{
+					engine: engine, model: entry.Name, loaded: entry.Loaded, loadKnown: true,
+				})
+			}
+			continue
+		}
 		// An engine with no loaded endpoint is left out of LoadedByEngine
 		// altogether, where an empty entry means nothing is in memory.
 		residents, known := d.models.LoadedByEngine[engine]
@@ -2302,9 +2345,11 @@ func (d *nodeDetail) hardwareBudget() int {
 	return max(d.height/2, 1)
 }
 
-// managedModels is the list of models to manage for one engine. An engine that
-// reports a downloaded inventory (vLLM, which advertises only the model it is
-// serving) is listed from that inventory, which is read even while it is
+// managedModels is the list of models to manage for one engine, from the name
+// lists only: an engine whose capacity records state their inventory is read
+// entirely from the rows in refreshModels and never reaches here. An engine
+// that reports a downloaded inventory (vLLM, which advertises only the model
+// it is serving) is listed from that inventory, which is read even while it is
 // stopped, plus anything loaded that is not in it, such as a model served from
 // a local path. Every other engine's advertised list is its inventory.
 func managedModels(res modelsResult, engine string) []string {
@@ -2382,12 +2427,20 @@ func (d *nodeDetail) unpairedEnginesHint() string {
 //
 // Discovery carries the attribution, so this is known for any node on the
 // network whether or not it is a peer. It is what the node says it serves, not
-// what is installed on it: an engine holding no models is not represented.
+// what is installed on it: an engine holding no models is not represented —
+// including one whose capacity records were read and list nothing, which is a
+// stated "serves nothing", not silence.
 func (d *nodeDetail) advertisedEngines() []string {
-	names := make([]string, 0, len(d.models.ModelsByEngine))
+	names := make([]string, 0, len(d.models.ModelsByEngine)+len(d.node.capacityByEngine))
 	for engine, models := range d.models.ModelsByEngine {
 		if len(models) == 0 {
 			continue
+		}
+		names = append(names, d.engineLabel(engine))
+	}
+	for engine, record := range d.node.capacityByEngine {
+		if len(record.Models) == 0 || len(d.models.ModelsByEngine[engine]) > 0 {
+			continue // already named above, or the rows state nothing to add
 		}
 		names = append(names, d.engineLabel(engine))
 	}
@@ -2395,7 +2448,25 @@ func (d *nodeDetail) advertisedEngines() []string {
 	return names
 }
 
+// capacityInventoryRead reports whether any engine's capacity record states
+// its inventory — rows or an authoritative empty — as opposed to the map being
+// absent or every record's model list nil, which is "not read" and must not be
+// described as an empty inventory.
+func capacityInventoryRead(capacity map[string]noderec.EngineCapacity) bool {
+	for _, record := range capacity {
+		if record.Models != nil {
+			return true
+		}
+	}
+	return false
+}
+
 func (d *nodeDetail) emptyModelsHint() string {
+	// A capacity record that states its inventory is as much a read as an
+	// engine's downloaded list: "nothing here" is known with the engine
+	// stopped; silence about the inventory is not.
+	inventoryRead := len(d.models.DownloadedByEngine) > 0 ||
+		capacityInventoryRead(d.node.capacityByEngine)
 	switch {
 	case d.node.presence != presenceOnline:
 		return "  No models reported - this node is not reachable."
@@ -2405,11 +2476,11 @@ func (d *nodeDetail) emptyModelsHint() string {
 		// something needs starting. Whether an engine is running is exactly
 		// what cannot be seen from outside the cluster.
 		return "  No models advertised by this node."
-	case len(d.models.DownloadedByEngine) > 0 && d.remote():
+	case inventoryRead && d.remote():
 		// An engine read its downloaded models and found none, which is known
 		// with the engine stopped. One that could not be read has no entry.
 		return "  No models downloaded on this node's engines."
-	case len(d.models.DownloadedByEngine) > 0:
+	case inventoryRead:
 		return "  No models installed. Press p to download one."
 	case !d.anyEngineEnabled():
 		return "  No models reported - start an engine to see its models."

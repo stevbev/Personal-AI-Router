@@ -56,6 +56,18 @@ type availableNode struct {
 	ModelsByEngine     map[string][]string `json:"modelsByEngine"`
 	LoadedByEngine     map[string][]string `json:"loadedByEngine"`
 	DownloadedByEngine map[string][]string `json:"downloadedByEngine"`
+	// CapacityByEngine carries each engine's structured capacity record —
+	// slot facts, live counters, and the per-model rows — exactly as the
+	// scanner's sweep reported it into the directory. It reuses the shared
+	// noderec type rather than mirroring it, as this struct already does for
+	// Info: noderec.EngineCapacity documents the states that must survive the
+	// hop (absent engine key = not read, present record with a nil model list
+	// = inventory not read, empty list = read and serving nothing), and a
+	// second spelling would only be a second place to keep them in step. The
+	// slot counters are not displayed anywhere yet — per the stage-1 display
+	// limit — but the per-model rows are the residency truth source the
+	// detail screen prefers over the name lists above.
+	CapacityByEngine map[string]noderec.EngineCapacity `json:"capacityByEngine,omitempty"`
 	// Info is the broker's latest hardware snapshot for this exact record.
 	// Unverified previews remain display data and cannot establish identity.
 	Info *noderec.NodeInfo `json:"info,omitempty"`

@@ -372,3 +372,47 @@ func TestMergeNodes_MarksForeignClusterNodesUninvitable(t *testing.T) {
 func TestMergeNodes_ReturnsEmptyRowsForEmptyFeeds(t *testing.T) {
 	assert.Empty(t, mergeNodes(nodeFeeds{}))
 }
+
+// intPtr builds the reported counter a capacity record needs; a nil pointer
+// means the engine did not report that fact, so a test that states one has to
+// hold a real value.
+func intPtr(v int) *int { return &v }
+
+// TestNodeRow_ModelCountCountsDistinctModelsFromCapacityRecords pins what the
+// Nodes tab's MODELS cell means once the scanner reports capacity: every model
+// the engine lists, counted once per machine, with each engine read from exactly
+// one source. Cold rows count — an on-disk GGUF with no child process is a
+// model the node advertises, exactly as the old name list said it was (ruling
+// R41 made the rows the engine's full statement), and hiding slot counts says
+// nothing about listing models. A record carrying only counters (vLLM, which
+// has no per-model rows) falls back to that engine's name list, and the flat
+// union — present here with a deliberately wrong size — never decides a count
+// while per-engine truth is on the wire.
+func TestNodeRow_ModelCountCountsDistinctModelsFromCapacityRecords(t *testing.T) {
+	rows := mergeNodes(nodeFeeds{
+		discovered: []availableNode{{
+			HostUUID:  "peer",
+			Name:      "peer-host",
+			IPAddress: "10.0.0.2",
+			Port:      14318,
+			// A stale flat summary, wrong-sized on purpose.
+			Models:         []string{"served"},
+			ModelsByEngine: map[string][]string{"vllm": {"served"}, "ollama": {"cold.gguf"}},
+			CapacityByEngine: map[string]noderec.EngineCapacity{
+				"llamacpp": {
+					Engine: "llamacpp",
+					Models: []noderec.ModelEntry{
+						{Name: "hot.gguf", Loaded: true},
+						{Name: "cold.gguf", Loaded: false},
+					},
+				},
+				// Counters only: no rows, so this engine's name list still speaks.
+				"vllm": {Engine: "vllm", SlotsTotal: intPtr(4)},
+			},
+		}},
+	})
+
+	// hot.gguf and cold.gguf from the rows, served from the vLLM name list;
+	// ollama's cold.gguf is the same model name again and must not double-count.
+	assert.Equal(t, 3, findRow(t, rows, "peer-host").modelCount())
+}
