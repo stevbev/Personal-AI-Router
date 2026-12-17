@@ -32,7 +32,6 @@
 - ⚠️ nvpair-engine-manager → engine:set-port
 - ⚠️ nvpair-engine-manager → internal:set-reserved-port
 - ⚠️ nvpair-job-scheduler → scheduler:get-interval
-- ⚠️ nvpair-job-scheduler → scheduler:get-status
 - ⚠️ nvpair-job-scheduler → scheduler:set-interval
 - ⚠️ nvpair-job-scheduler → scheduler:tick
 - ⚠️ nvpair-node-info → n/a
@@ -161,7 +160,7 @@
 | `schedule:priority` | notification (we consume) | ✅ yes |
 | `discovery:nodes-changed` | request (we call) | ✅ yes |
 | `scheduler:get-interval` | request (we call) | ⚠️ not called |
-| `scheduler:get-status` | request (we call) | ⚠️ not called |
+| `scheduler:get-status` | request (we call) | ➖ ignored |
 | `scheduler:set-interval` | request (we call) | ⚠️ not called |
 | `scheduler:tick` | request (we call) | ⚠️ not called |
 | `workloads:remove` | request (we call) | ✅ yes |
@@ -240,6 +239,7 @@
 | `node/set-local-models` | request (we call) | ⚠️ not called |
 | `node/set-priority` | request (we call) | ✅ yes |
 | `nodes/list` | request (we call) | ✅ yes |
+| `routing/diagnostics` | request (we call) | ➖ ignored |
 
 **Dynamic / unresolved notify sites (verify by hand — `npm run service-contracts` prints the line numbers):**
 - `method (var)  (proxy.go)`
@@ -312,6 +312,7 @@
 | `node/updated` | request (we call) | ✅ yes |
 | `nodes/list` | request (we call) | ✅ yes |
 | `ready` | request (we call) | ✅ yes |
+| `scheduler:get-status` | request (we call) | ➖ ignored |
 | `workloads:get-initial` | request (we call) | ✅ yes |
 | `workloads:remove` | request (we call) | ✅ yes |
 | `workloads:subscribe` | request (we call) | ✅ yes |
