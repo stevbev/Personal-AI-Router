@@ -337,6 +337,8 @@ Expected: FAIL — the tick emits no capacity notification, and `capacitySnapsho
 
 Do **not** feed the residency sweep’s per-engine loaded list into the capacity sample. That was written before Task 3, whose router reader already derives `Loaded` from `GET /models` — a second producer would create exactly the merge problem the one-writer-per-field rule exists to prevent, and the engine’s own answer is the one routing will read from Task 9 onward.
 
+**The retention contract has two modes, and they are different on purpose (ruling R25).** (a) A **failed or timed-out** sweep publishes nothing, so the previous sample survives — we have no new information, and a stale number beats a false reset. (b) A **successful** sweep in which the engine reports nothing publishes an all-unknown sample, **discarding** the previous numbers — the engine is answering, and its answer is that it has no capacity surface, which is a fact worth replacing a stale one with. An earlier draft of this task asked for a test that conflated the two (`{"known": false}` → "keep the previous pointers"); that request was wrong and is withdrawn. Tasks 5 and 9 must read the cache knowing both modes exist: an absent counter means "trust the old value" only in case (a), which is why a timestamp travels with every sample (`engineCapacitySample.ObservedAt`, wire field `EngineCapacity.ObservedAtUnix`) — a consumer that needs freshness compares it and never assumes a present counter is current.
+
 - [ ] **Step 4: Run the tests to verify they pass**
 
 Run: `cd services/nvpair-engine-manager && go test ./... -run 'TestWatchTick|TestSweepModels' -v`
