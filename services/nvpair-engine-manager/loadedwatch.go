@@ -29,18 +29,6 @@ const defaultLoadedPollSeconds = 5
 // from it: one sweep has to be able to finish before the tick after it.
 const defaultCapacityPollSeconds = 5
 
-// capacitySweepWarnStreak is how many consecutive capacity sweeps have to miss
-// their deadline before the fact is said at Warn. One miss is a blip — an
-// engine that woke up late for one sweep — and keeping the previous sample is
-// the right answer, so only a streak can tell a blackout apart from a blip.
-// Two is enough to say it: at the default cadence the second miss is already
-// ten seconds of a frozen sample, and waiting for a third only delays an
-// operator who can do nothing until the engine answers. A streak is counted
-// rather than escalating the first failure after a successful publish because a
-// host whose very first sweep times out has no publish to miss, and would then
-// report nothing forever while caching nothing at all.
-const capacitySweepWarnStreak = 2
-
 // modelsChangedParams is the engine:models-changed payload: which engine's
 // lists changed (the trigger) plus the full current model result — the same
 // shape engine:models returns — so a push-driven consumer swaps its whole
@@ -182,23 +170,26 @@ func (e *Executor) startCapacitySweep(ctx context.Context) {
 		if ctx.Err() != nil {
 			return // the watch itself is being torn down; nothing is going stale
 		}
-		// One sweep that misses its deadline is a blip, and the cache holding
-		// its previous sample is the right answer. A streak of them is not a
-		// blip: it means the fan-out cannot fit inside capacitySweepTimeout at
-		// all, so the cache is frozen at whatever it last read and routing will
-		// keep reading that until the engine gets faster. At Debug that state
-		// is invisible to an operator, so from capacitySweepWarnStreak on the
-		// same fact is said at Warn. Streak rather than "the first failure
-		// after a success" because a host whose very first sweep times out has
-		// no successful publish to compare against, and would say nothing
-		// forever while reporting nothing at all.
+		// The first missed sweep of a streak is said at Warn, and the ones after
+		// it at Debug. The transition is the operator-relevant fact: until now
+		// the cache was being replaced, and from here the sample routing reads
+		// is frozen at whatever it last was — which is also how a slow-but-alive
+		// engine whose fan-out cannot fit capacitySweepTimeout behaves, since
+		// for it every sweep fails. Saying it once per blackout rather than
+		// every sweep keeps the line worth reading at a level people see; the
+		// continuing lines carry the streak, so the duration is still there for
+		// anyone following up. A streak is counted rather than remembered as a
+		// "published before" flag because the count is what a reader of the log
+		// wants, and it distinguishes a one-sweep blip from a blackout without
+		// the cache having to carry error state.
 		streak := e.capacitySweepStreak.Add(1)
-		if streak >= capacitySweepWarnStreak {
-			slog.Warn("capacity sweeps keep missing their deadline; the cached sample is no longer current",
-				"consecutive", streak, "timeout", capacitySweepTimeout, "error", err)
+		if streak == 1 {
+			slog.Warn("capacity sweeps are missing their deadline; the cached sample is no longer current",
+				"timeout", capacitySweepTimeout, "error", err)
 			return
 		}
-		slog.Debug("capacity sweep incomplete; keeping the previous sample", "timeout", capacitySweepTimeout, "error", err)
+		slog.Debug("capacity sweep incomplete; keeping the previous sample",
+			"consecutive", streak-1, "timeout", capacitySweepTimeout, "error", err)
 	}()
 }
 

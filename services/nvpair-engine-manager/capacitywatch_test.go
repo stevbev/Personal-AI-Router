@@ -441,22 +441,23 @@ func (c *logCapture) matching(level slog.Level, parts ...string) []string {
 	return out
 }
 
-// TestWatchCapacity_EscalatesToWarnWhenEverySweepMissesItsDeadline pins the one
+// TestWatchCapacity_WarnsOnceWhenSweepsStartMissingTheirDeadline pins the one
 // failure the 4 s bound can cause on its own. The bound is per sweep, so an
 // engine that is slow-but-alive — a llama.cpp router with several loaded
 // children whose proxied reads legitimately need longer together — fails every
-// sweep, publishes nothing, and would say so only in a debug line that no
-// operator reads. A missed sweep is a blip and stays quiet; a streak of them is
-// a frozen cache and has to reach Warn.
-func TestWatchCapacity_EscalatesToWarnWhenEverySweepMissesItsDeadline(t *testing.T) {
+// sweep, publishes nothing, and would say so only in a debug line no operator
+// reads. The cache goes stale at the first miss, so that is the line that has
+// to reach Warn; the sweeps after it keep counting at Debug so a long blackout
+// does not turn the same fact into a wall of text.
+func TestWatchCapacity_WarnsOnceWhenSweepsStartMissingTheirDeadline(t *testing.T) {
 	h := newCapacityWatchHarness(t)
 	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	defer cancel() // the explicit cancel below ends the watch early; twice is fine
 	h.ex.capacityPollInterval = 20 * time.Millisecond
 
 	setCapacityCeiling(t, h, 8)
 	go h.ex.watchCapacity(ctx)
-	waitForCapacity(t, "a successful publish to baseline the streak against", func() bool {
+	waitForCapacity(t, "a successful publish before the engine stops answering", func() bool {
 		return capacityCeiling(h) != nil
 	})
 
@@ -469,23 +470,23 @@ func TestWatchCapacity_EscalatesToWarnWhenEverySweepMissesItsDeadline(t *testing
 	// them: every sweep now runs to its deadline and publishes nothing.
 	h.gate.gateOn("/slots", true)
 
-	waitForCapacity(t, "the first missed sweep to be recorded", func() bool {
-		return len(captured.matching(slog.LevelDebug, "capacity sweep incomplete")) > 0
+	waitForCapacity(t, "the first missed sweep to be said at Warn", func() bool {
+		return len(captured.matching(slog.LevelWarn, "capacity sweeps are missing their deadline")) == 1
 	})
-	require.Empty(t, captured.matching(slog.LevelWarn, "capacity sweeps keep missing"),
-		"one missed sweep is a blip, and the previous sample is the right answer: %v", captured.recs)
 	got := capacityCeiling(h)
-	require.NotNil(t, got, "the first missed sweep must not empty the cache")
-	require.Equal(t, 8, *got)
+	require.NotNil(t, got, "a missed sweep must not empty the cache")
+	require.Equal(t, 8, *got, "the cache holds the last published sample")
 
-	// The next sweep misses too: the cache is now provably stale, and that is
-	// not a fact to whisper.
-	waitForCapacity(t, "the streak of missed sweeps to reach Warn", func() bool {
-		return len(captured.matching(slog.LevelWarn, "capacity sweeps keep missing")) > 0
+	// The streak continues: the fact is already told, so it is counted, not
+	// repeated.
+	waitForCapacity(t, "a continuing missed sweep to log at Debug with its streak", func() bool {
+		return len(captured.matching(slog.LevelDebug, "capacity sweep incomplete", "consecutive=1")) == 1
 	})
+	require.Len(t, captured.matching(slog.LevelWarn, "capacity sweeps are missing their deadline"), 1,
+		"one blackout is one warning, got: %v", captured.recs)
 
-	// The engine answers: a published sweep ends the streak, so a later blip
-	// has to start quiet again rather than Warn on its first miss.
+	// The engine answers: a published sweep ends the streak, so a later
+	// blackout starts with a Warn again instead of a silent count.
 	h.gate.gateOff()
 	setCapacityCeiling(t, h, 4)
 	waitForCapacity(t, "a sweep to publish again and reset the streak", func() bool {
@@ -494,6 +495,13 @@ func TestWatchCapacity_EscalatesToWarnWhenEverySweepMissesItsDeadline(t *testing
 	got = capacityCeiling(h)
 	require.NotNil(t, got)
 	require.Equal(t, 4, *got, "the cache is current again")
+
+	// Tearing the watch down cancels the sweep in flight; that is not a
+	// blackout and must not be reported as one.
+	cancel()
+	time.Sleep(200 * time.Millisecond)
+	require.Len(t, captured.matching(slog.LevelWarn, "capacity sweeps are missing their deadline"), 1,
+		"a cancelled sweep at shutdown is not a missed deadline, got: %v", captured.recs)
 }
 
 // TestPokeLoaded_RefreshesTheCapacitySampleAndPureReadsStillSkipIt is ruling

@@ -245,10 +245,10 @@ type Executor struct {
 	// production caller, so this flag is also what keeps one writer per field
 	// in the cache.
 	capacitySweeping atomic.Bool
-	// capacitySweepStreak counts capacity sweeps that missed their deadline in
-	// a row, reset by a publish. capacitySweepWarnStreak is the point the
-	// failure is said at Warn: a streak means the fan-out cannot fit the bound
-	// at all and the cache has stopped being current.
+	// capacitySweepStreak counts capacity sweeps that have missed their
+	// deadline since the last publish, reset by a publish. The first miss of a
+	// streak is said at Warn and the ones after it at Debug with this count, so
+	// a blackout is announced once and its duration is still in the log.
 	capacitySweepStreak atomic.Uint64
 	// StopAll is terminal for an Executor; the gate closes its start/snapshot race.
 	shuttingDown atomic.Bool
