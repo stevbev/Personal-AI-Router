@@ -622,6 +622,23 @@ git commit -s -m "feat(node-scanner): pull peer engine capacity on the two-secon
 ---
 
 ## Task 8: Let the Local Node's Own Capacity Win, and Keep It Out of the Proxy's Cluster View
+**Two things the controller verified before dispatch, so this task does not repeat Task 7's mistake.**
+`relay.Directory.Apply` (`relay/relay.go:176-195`) stores the incoming node **unconditionally** — no equality
+check — so there is no R36 hazard at the broker boundary today. Do not "optimize" that with a comparison: a
+`DirectoryNode.Equals` guard added here would freeze capacity for the third time in this plan. The task's
+capacity work is the two projections plus the local-wins rule; the fan-out path is not the problem.
+
+**Ruling R39 — the scanner must drop `localCapacity` when the local engine-manager service disappears.**
+`publishSelfLocked` folds the cached local capacity into the rebuilt local record, and the cache is never
+cleared, so if the engine-manager unregisters (or re-registers on another port) the fold restores capacity
+belonging to the previous endpoint — attributed to a service that is no longer there, and the R36 fix means it
+is then republished every sweep instead of sitting quietly. `localModels` has the same gap and is NOT the
+precedent to copy here: a models list is a name inventory that the next fetch replaces wholesale within one
+models sweep (15 s), whereas capacity now publishes every 2 s, so a stale fold is actively propagated. The
+rule: fold the cache only while the local record still advertises the engine-manager service; drop capacity
+(the whole map, not individual keys) the moment it is gone, so the record reads as "not read" — R35's
+first row, which every consumer already treats as no opinion. Needs its own test: local capacity present,
+engine-manager service removed from the local record, rebuild ⇒ capacity absent, not the stale map.
 
 **Files:**
 - Modify: `services/nvpair-node-scanner/daemon.go` (`:1558-1568` local caching), `services/nvpair-ui-broker/discovery.go` (`:63-80`, `:112-115`, `:457-460`, `:750-858`), `services/nvpair-ui-broker/relay/relay.go` (`:82-158`)
