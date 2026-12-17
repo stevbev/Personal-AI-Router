@@ -533,6 +533,18 @@ telemetryRetryDelay(n)`, a healthy busy node whose only movement is counters was
 into exponential backoff **because the cluster was working** — fetches back off to the maximum delay and
 effectively stop. Return validity, not change.
 
+Reviewer sharpening, accepted: this is not confined to busy nodes. With R36 also open, `changed` was false for
+EVERY sweep unless a config fact moved, so a healthy steady cluster scored every fetch as a failure and all
+nodes decayed to the 30 s backoff ceiling. Combined cost: counters never move AND are fetched 15x less often
+than designed. Note the models path also returns `changed`, but `refreshModelsOnce` discards it because there
+is no models retry gate — that is why copying it produced no symptom.
+
+Two more Task 7 fix-round requirements from the same review: the existing drift test
+(`...StaysSilentForQueueDrift`) pins the pre-R36 behavior and must be INVERTED, not deleted; and
+`dispatchCapacity`'s trust filter (Local/Pinned only) had zero coverage because every unit test used
+`seedEMNode`, whose identity is the zero value production never dispatches — an unverified-announcement test
+is required (a filter that inverted would have shipped green).
+
 Cost of R36, accepted and measured later: every capacity-bearing node republishes every 2 s while its
 engine answers, so the broker fans a full snapshot out on that cadence. Task 14 must report directory
 notification volume; Task 12's desktop merge must treat a capacity-only update as non-rendering churn.
