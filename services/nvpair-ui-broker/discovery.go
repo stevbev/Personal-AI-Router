@@ -505,7 +505,8 @@ type scannerProcess struct {
 	store    *discoveryStore
 	relayDir *relay.Directory
 	// localHostUUID remembers the host UUID this broker's own scanner publishes
-	// as identity-local, so the local-wins capacity rule in handleNotify can
+	// as identity-local, so the capacity rule in handleNotify — carry this
+	// host's map into the client view, carry none into the relay copy — can
 	// re-arm. The stored record under a claim's store key cannot answer "is
 	// this this host?" for long: a refused claim deliberately leaves its own
 	// projection in that slot — only capacity is refused — so a rule that reads
@@ -796,32 +797,56 @@ func (s *scannerProcess) handleNotify(method string, params json.RawMessage) {
 		if s.store != nil {
 			previous, hadPrevious = s.store.sourceNode(key, sourceScanner)
 		}
-		// Local answers win. A peer-sourced record claiming this host's own
-		// UUID — a pinned machine cloned from this one's config directory is
-		// the realistic shape — shares the store slot and every client view
-		// keyed by that UUID, and only this host's own loopback sweep may
-		// state its capacity. So a peer claim landing on this host's local
-		// record keeps the stored capacity map whole: never merged per engine
-		// or per field, because a capacity map is one sweep's answer and
-		// blending two endpoints' counters or rows would state a sample no
-		// engine ever reported — receipt stamp included, which is what every
-		// consumer's freshness window is measured against. A peer also cannot
-		// erase the local answer by silence, so absence is carried the same
-		// way. The rule fires for a claim naming a UUID this host owns, and
-		// there are two ways to know that: the stored scanner record under the
-		// claim's own store key is this host's local record, or the claim names
-		// the UUID this broker has already watched its own scanner speak for.
-		// The remembered UUID is what keeps the rule armed — the slot stops
-		// being evidence after the first refusal, because the refused claim is
-		// stored there under every other field. The stored record stays a
-		// second trigger because a restarted scanner is a fresh
-		// scannerProcess with no memory while the store still holds this
-		// host's local record, so until that scanner republishes self the slot
-		// is all there is. Peers key to their own UUIDs and unverified claims
+		// Local answers win, and where a capacity map may then travel is
+		// decided by what each copy of this event is used for (R40). A
+		// peer-sourced record claiming this host's own UUID — a pinned machine
+		// cloned from this one's config directory is the realistic shape —
+		// shares the store slot and every client view keyed by that UUID, and
+		// only this host's own loopback sweep may state its capacity.
+		//
+		// The client-facing copy keeps this host's stored map whole: never
+		// merged per engine or per field, because a capacity map is one sweep's
+		// answer and blending two endpoints' counters or rows would state a
+		// sample no engine ever reported — receipt stamp included, which is what
+		// every consumer's freshness window is measured against. A peer cannot
+		// erase that answer by silence either, so absence is carried the same
+		// way. That copy is the desktop's view of this host's identity and
+		// nothing routes on it, so this host's capacity under this host's UUID
+		// is simply true there.
+		//
+		// The relay copy carries no capacity map at all, neither this host's nor
+		// the claimant's, because the relay is what routing acts on. It is keyed
+		// by discovery record and the fold below retires this host's own entry
+		// the moment a claim of the same UUID replaces it, so the one relay entry
+		// left for this UUID is the claimant's — its address, which reaches the
+		// proxy's overlay (keyed by host UUID, addressed from the record) and
+		// then its owner gate. A capacity map riding that entry states "these
+		// engines hold this capacity at this address", and this address measured
+		// neither map: this host's came from this host's loopback, the
+		// claimant's from a machine that is not where this host's sweep ran.
+		// Capacity never travels with an address that did not measure it.
+		// Dropping only this host's carry would not fix that — it would file the
+		// claimant's measurements under this host's UUID, the same false
+		// statement pointing the other way — so the field is emptied instead,
+		// and an absent map is the four-state table's no-opinion row: keep what
+		// you knew, and a contested identity creates no ownership claim either
+		// way.
+		//
+		// The rule fires for a claim naming a UUID this host owns, and there are
+		// two ways to know that: the stored scanner record under the claim's own
+		// store key is this host's local record, or the claim names the UUID this
+		// broker has already watched its own scanner speak for. The remembered
+		// UUID is what keeps the rule armed — the slot stops being evidence after
+		// the first refusal, because the refused claim is stored there under
+		// every other field. The stored record stays a second trigger because a
+		// scanner restart builds a fresh scannerProcess with no memory of the
+		// host UUID while the store still holds this host's local record, so
+		// until that restarted scanner republishes self the slot is the only
+		// evidence there is. Peers key to their own UUIDs and unverified claims
 		// to their discovery records, so neither is touched. Everything else on
 		// the record keeps the update path it always had, and both folds below
-		// store unconditionally — this decides whose map travels, not whether
-		// anything is kept.
+		// store unconditionally — this decides what capacity an entry may state,
+		// not whether anything is kept.
 		if method != noderec.NotifyNodeRemoved && incoming.IdentityVerification == noderec.IdentityLocal {
 			s.localHostUUID = ev.Node.HostUUID
 		}
@@ -830,7 +855,7 @@ func (s *scannerProcess) handleNotify(method string, params json.RawMessage) {
 			(previous.IdentityVerification == noderec.IdentityLocal ||
 				(s.localHostUUID != "" && s.localHostUUID == ev.Node.HostUUID)) &&
 			incoming.IdentityVerification != noderec.IdentityLocal {
-			node.CapacityByEngine = previous.CapacityByEngine
+			node.CapacityByEngine = nil
 			incoming.CapacityByEngine = previous.CapacityByEngine
 			slog.Debug("refused peer-sourced engine capacity for this host's UUID",
 				"hostUuid", ev.Node.HostUUID, "recordId", incoming.DiscoveryRecordID,

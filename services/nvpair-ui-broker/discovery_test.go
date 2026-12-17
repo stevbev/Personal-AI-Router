@@ -1108,21 +1108,29 @@ func logLineContaining(logs, want string) string {
 }
 
 // A pinned peer record claiming this host's own UUID — the shape a machine
-// cloned from this one's config directory announces — must not be able to
-// overwrite this host's capacity. The store keys verified records by host UUID,
-// so the peer's update would otherwise replace the whole slot, and the owner
-// gate downstream would read another machine's engine pool as this host's
-// opinion of itself. Only the capacity is refused: everything else the peer
-// claims keeps its existing update path, and a real local sweep may still
-// overwrite the stored map afterwards because it arrives as a local record.
+// cloned from this one's config directory announces — shares the store slot and
+// every client view keyed by that UUID, so it must not be able to overwrite this
+// host's capacity. Only the capacity is refused: everything else the peer claims
+// keeps its existing update path, and a real local sweep may still overwrite the
+// stored map afterwards because it arrives as a local record.
 //
-// The rule makes two claims and each gets its own case, because the four-state
-// table treats them differently: a peer that reports a different ceiling must
-// not replace the local one, and a peer that reports NO map at all must not
-// erase it either. Absence means "no opinion", so an absent map arriving as an
-// overwrite is the same violation wearing the other face — and the only way to
-// tell "carried unconditionally" from "carried because the peer spoke" is to
-// send a peer that stays silent.
+// The copies this event becomes are governed differently, and that difference is
+// the design (R40). The stored record and the projection built from it are this
+// host's identity as the desktop sees it, and nothing routes on them, so this
+// host's own capacity belongs there whatever a peer claims. The relay is what
+// routing acts on: it is keyed by discovery record, and this host's own entry is
+// retired the moment a claim of the same UUID replaces it, so the single relay
+// entry left for this UUID is the claimant's, at the claimant's address. Neither
+// capacity map rides it — nil is the four-state table's "no opinion" row, and an
+// address that measured nothing claims nothing.
+//
+// Each case also pins one further distinction. The four-state table treats "a
+// different ceiling" and "no map at all" differently, so a peer reporting
+// another number must not replace the local answer and a peer staying silent
+// must not erase it — the only way to tell "carried unconditionally" from
+// "carried because the peer spoke" is to send a peer that says nothing. And only
+// a peer that arrives WITH its own map makes "neither map in the relay"
+// distinguishable from "nothing was carried at all", so that gets its own case.
 func TestHandleNotify_KeepsLocalCapacityWhenAPeerReportsTheSameHostUUID(t *testing.T) {
 	const selfUUID, localRecordID, peerRecordID = "self", "local:self", "peer:clone"
 	// The number this host's own loopback sweep reported. Every peer claim
@@ -1147,12 +1155,11 @@ func TestHandleNotify_KeepsLocalCapacityWhenAPeerReportsTheSameHostUUID(t *testi
 		})
 		return store, relayDir
 	}
-	// assertLocalAnswerStillTravels checks that nothing leaving the fold states
-	// any capacity for this host's UUID except this host's own answer: the
-	// stored slot, the client projection, and every relay record carrying that
-	// UUID — including the clone's own twin, which keeps updating on every
-	// other field.
-	assertLocalAnswerStillTravels := func(t *testing.T, store *discoveryStore, relayDir *relay.Directory) {
+	// assertThisHostsAnswerSurvivesForClients checks the two copies the desktop
+	// reads: the stored scanner record and the projection built from it. This
+	// host's capacity under this host's UUID is the truth in both, and neither is
+	// what routing acts on.
+	assertThisHostsAnswerSurvivesForClients := func(t *testing.T, store *discoveryStore) {
 		t.Helper()
 		stored, present := store.sourceNode(selfUUID, sourceScanner)
 		require.True(t, present)
@@ -1167,17 +1174,27 @@ func TestHandleNotify_KeepsLocalCapacityWhenAPeerReportsTheSameHostUUID(t *testi
 		require.Len(t, wire, 1)
 		require.NotNil(t, wire[0].CapacityByEngine["ollama"].SlotsTotal)
 		assert.Equal(t, localSlots, *wire[0].CapacityByEngine["ollama"].SlotsTotal)
-
+	}
+	// assertRelayCarriesNoCapacityForThisHost is the routing half, and it is the
+	// reason the carry is asymmetric (R40): this host's own relay entry is
+	// retired as the claim replaces it, so the only relay record left carrying
+	// this host's UUID is the claimant's — its address, which is what the proxy's
+	// overlay keys by host UUID and what its owner gate then reads. Asserting NO
+	// map rather than merely "not ours" is deliberate: leaving the claimant's own
+	// measurements filed under this host's UUID is the same false statement
+	// pointing the other way, and a capacity record must never travel with an
+	// address that did not measure it.
+	assertRelayCarriesNoCapacityForThisHost := func(t *testing.T, relayDir *relay.Directory) {
+		t.Helper()
 		saw := 0
 		for _, record := range relayDir.Snapshot("") {
 			if record.HostUUID != selfUUID {
 				continue
 			}
 			saw++
-			require.NotNil(t, record.CapacityByEngine["ollama"], "record %s lost the local map", record.DiscoveryRecordID)
-			require.NotNil(t, record.CapacityByEngine["ollama"].SlotsTotal)
-			assert.Equal(t, localSlots, *record.CapacityByEngine["ollama"].SlotsTotal,
-				"the relay view of this host's UUID states only this host's answer")
+			assert.Nil(t, record.CapacityByEngine,
+				"record %s carries this host's UUID at another machine's address, so no capacity map may ride it: %v",
+				record.DiscoveryRecordID, record.CapacityByEngine)
 		}
 		// Without this the loop above would check nothing at all if this host's
 		// record ever left the relay, and the case would pass by saying nothing.
@@ -1204,7 +1221,8 @@ func TestHandleNotify_KeepsLocalCapacityWhenAPeerReportsTheSameHostUUID(t *testi
 
 		sendPeerClaim(t, scanner, selfUUID, peerRecordID, capacityForSlots(1))
 
-		assertLocalAnswerStillTravels(t, store, relayDir)
+		assertThisHostsAnswerSurvivesForClients(t, store)
+		assertRelayCarriesNoCapacityForThisHost(t, relayDir)
 		assertRefusalLogged(t, &logs)
 	})
 
@@ -1221,8 +1239,40 @@ func TestHandleNotify_KeepsLocalCapacityWhenAPeerReportsTheSameHostUUID(t *testi
 
 		// The claim itself still landed — its record id is the stored one — so
 		// the surviving map is the rule refusing silence, not the whole event
-		// being dropped.
-		assertLocalAnswerStillTravels(t, store, relayDir)
+		// being dropped. The relay assertion below is the weakest of the three
+		// cases here, because a silent peer leaves that field empty whatever the
+		// rule does: it is the client view that this case exists to pin, and the
+		// next case is what proves the relay field is emptied on purpose.
+		assertThisHostsAnswerSurvivesForClients(t, store)
+		assertRelayCarriesNoCapacityForThisHost(t, relayDir)
+		assertRefusalLogged(t, &logs)
+	})
+
+	t.Run("a peer arriving with its own capacity map leaves neither map in the relay", func(t *testing.T) {
+		var logs bytes.Buffer
+		captureDebugLogs(t, &logs)
+		store, relayDir := seed()
+		scanner := &scannerProcess{store: store, relayDir: relayDir, stateMu: &sync.Mutex{}}
+
+		// The claimant's own answer, deliberately a different engine and a
+		// different model row than this host's, so "neither map" is a statement
+		// about every key rather than an accident of one key matching. This is
+		// also the only case where an empty relay field is distinguishable from
+		// a field the rule never touched: had the rule merely dropped this host's
+		// carry instead of emptying the field, the claimant's two engines would
+		// be sitting under this host's UUID at the claimant's address.
+		peerAnswer := map[string]noderec.EngineCapacity{
+			"ollama": {Engine: "ollama", SlotsTotal: capacitySlots(1),
+				Models: []noderec.ModelEntry{{Name: "clone-only-model", Loaded: true}}},
+			"vllm": {Engine: "vllm", SlotsTotal: capacitySlots(2), Models: []noderec.ModelEntry{}},
+		}
+		sendPeerClaim(t, scanner, selfUUID, peerRecordID, peerAnswer)
+
+		// One map, this host's, with this host's ceiling: a refused whole map is
+		// refused whole, so none of the claimant's engines join this host's record
+		// in the view the desktop reads either.
+		assertThisHostsAnswerSurvivesForClients(t, store)
+		assertRelayCarriesNoCapacityForThisHost(t, relayDir)
 		assertRefusalLogged(t, &logs)
 	})
 }
@@ -1235,7 +1285,10 @@ func TestHandleNotify_KeepsLocalCapacityWhenAPeerReportsTheSameHostUUID(t *testi
 // scanner routing every capacity fetch for its own UUID to loopback
 // (refreshNodeCapacityOnce in the scanner's enginestate.go), which is another
 // module's invariant, and those move. Precedence has to hold on its own, so the
-// broker keeps remembering the UUID its own scanner speaks for.
+// broker keeps remembering the UUID its own scanner speaks for. And re-arming
+// has to re-arm both halves of the rule: every claim of the run leaves this
+// host's map in the client view and no capacity map at all on the relay entry
+// that carries this host's UUID.
 func TestHandleNotify_KeepsLocalCapacityAcrossTwoPeerClaimsOfThisHostUUID(t *testing.T) {
 	const selfUUID, localRecordID, peerRecordID = "self", "local:self", "peer:clone"
 	// The two claims disagree with the local answer and with each other, so a
@@ -1279,9 +1332,9 @@ func TestHandleNotify_KeepsLocalCapacityAcrossTwoPeerClaimsOfThisHostUUID(t *tes
 			continue
 		}
 		saw++
-		require.NotNil(t, record.CapacityByEngine["ollama"].SlotsTotal, "record %s lost the local map", record.DiscoveryRecordID)
-		assert.Equal(t, localSlots, *record.CapacityByEngine["ollama"].SlotsTotal,
-			"the relay view of this host's UUID states only this host's answer")
+		assert.Nil(t, record.CapacityByEngine,
+			"record %s carries this host's UUID at another machine's address, so neither claim's map nor this "+
+				"host's own may ride it: %v", record.DiscoveryRecordID, record.CapacityByEngine)
 	}
 	assert.Equal(t, 1, saw,
 		"the fold retires this host's local relay record as the claim replaces it, so the clone's twin is the "+
