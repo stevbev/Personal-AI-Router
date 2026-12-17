@@ -628,6 +628,26 @@ git commit -s -m "feat(ui-broker): carry engine capacity to clients while local 
 
 **Interfaces:**
 - Consumes: `DirectoryNode.EngineCapacity(engine)` (Task 6) alongside `DirectoryNode.EngineModels` (unchanged in this task, so dual-engine attribution and its documented nil-map fallback keep working — Review Focus #5).
+
+**The gate's decision table is binding (ruling R35), because the worst regression in this plan lives in one
+of its cells.** Only two engines have a capacity reader — `readEngineCapacity` dispatches on `llamacpp` and
+`vllm` (`enginestate.go:108-111`), and **only the llama.cpp reader ever writes per-model rows**
+(`enginestate_llamacpp.go:188`). So for Ollama and LM Studio — the common case on real clusters — a capacity
+record carries no rows at all, permanently, not just during a migration. The gate therefore reads:
+
+| Capacity state for that engine | Meaning | Gate |
+|---|---|---|
+| record absent | engine not read / not installed here | defer to `EngineModels` |
+| record present, `Models` nil | inventory **not read** | defer to `EngineModels` |
+| record present, `Models: []` | inventory read, engine serves **nothing** | **not an owner** |
+| `Models` non-empty | authoritative inventory | owner iff the model is listed |
+
+`[]` and `nil` are the whole difference between "authoritative empty" and "no opinion", and the proxy cannot
+tell them apart from a decoded slice — so the producer must keep them distinct (Task 5 round 2 fixes the one
+path that conflated them: a `GET /models` transport failure published `[]`, which under this table would make
+a transient blip reject a real owner and answer `502` with zero upstream dials). Pin all four cells as named
+subtests, and pin the blip case explicitly: a node whose capacity record has `Models: null` must still be
+dispatched to on the strength of `EngineModels`.
 - Produces: proxy `Node` gains `Capacity noderec.EngineCapacity` (`json:"capacity,omitempty"`) and `nodeEqual` compares `Capacity.EqualConfig`; `func (p *proxy) nodeAdvertisesModel(profile engineProfile, node Node, model string) bool` keeps its signature and now consults the structured entries first, falling back to `Node.Models` **only** for a node whose `capacityByEngine` is absent (a pre-capacity peer); and a new `func (p *proxy) nodeSlotCeiling(profile engineProfile, node Node, model string) (int, bool)` returning `false` when the engine reports no ceiling. Task 13 deletes `Node.Models` and the fallback branch.
 
 - [ ] **Step 1: Write the failing tests**
