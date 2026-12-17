@@ -106,6 +106,24 @@ var llamaStatuses = []string{"loading", "loaded", "sleeping", "downloaded", "dow
 
 var state = engineState{SlotsHits: map[string]int{}, PropsHits: map[string]int{}}
 
+// routerBuildInfo reports the fake router's build the way llama-server does.
+// Update tests control it by writing <binary>.version-output; the capacity
+// reader does not care, so a missing or unparseable file still yields a
+// well-formed props document with a plausible build.
+func routerBuildInfo() string {
+	if raw, err := os.ReadFile(os.Args[0] + ".version-output"); err == nil {
+		value := strings.TrimPrefix(string(raw), "version: ")
+		if _, tagged, ok := strings.Cut(value, "(build "); ok {
+			value = tagged
+		}
+		var build int
+		if _, err := fmt.Sscanf(value, "%d", &build); err == nil {
+			return fmt.Sprintf("b%d-test", build)
+		}
+	}
+	return "fake-b11146"
+}
+
 func stateSnapshot() engineState {
 	modelsMu.Lock()
 	defer modelsMu.Unlock()
@@ -555,19 +573,6 @@ func main() {
 			_ = json.NewEncoder(w).Encode(map[string]string{"version": strings.TrimSpace(string(version))})
 		}
 	})
-	mux.HandleFunc("/props", func(w http.ResponseWriter, _ *http.Request) {
-		version, err := os.ReadFile(os.Args[0] + ".version-output")
-		var build int
-		if err == nil {
-			value := strings.TrimPrefix(string(version), "version: ")
-			if _, tagged, ok := strings.Cut(value, "(build "); ok {
-				value = tagged
-			}
-			if _, err := fmt.Sscanf(value, "%d", &build); err == nil {
-				_ = json.NewEncoder(w).Encode(map[string]string{"role": "router", "build_info": fmt.Sprintf("b%d-test", build)})
-			}
-		}
-	})
 	mux.HandleFunc("/api/tags", func(w http.ResponseWriter, r *http.Request) {
 		ms := make([]map[string]string, 0)
 		for _, n := range modelNames() {
@@ -705,6 +710,12 @@ func main() {
 	// GET /props answers in the router's own form unless a model parameter
 	// routes it to a child's cached props (server-models.cpp:1947-1971). The
 	// router form carries no capacity keys at all.
+	// One /props handler serves two readers. The capacity reader always asks for
+	// one model (?model=); the update check asks the router itself, and the
+	// update tests stage this binary's version through <binary>.version-output,
+	// so build_info must come from that file when it exists rather than being a
+	// constant. Two registrations of one pattern would panic ServeMux, so this is
+	// deliberately a single handler.
 	mux.HandleFunc("/props", func(w http.ResponseWriter, r *http.Request) {
 		s := stateSnapshot()
 		if !s.Known {
@@ -724,7 +735,7 @@ func main() {
 				"model_path":                  "none",
 				"default_generation_settings": map[string]any{"params": map[string]any{}, "n_ctx": 0},
 				"ui_settings":                 map[string]any{},
-				"build_info":                  "fake-b11146",
+				"build_info":                  routerBuildInfo(),
 				"cors_proxy_enabled":          false,
 			})
 			return
@@ -749,7 +760,7 @@ func main() {
 			"endpoint_slots":              true,
 			"endpoint_props":              false,
 			"endpoint_metrics":            s.Metrics,
-			"build_info":                  "fake-b11146",
+			"build_info":                  routerBuildInfo(),
 			"is_sleeping":                 m.Status == "sleeping",
 			"cors_proxy_enabled":          false,
 		})
