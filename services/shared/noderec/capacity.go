@@ -14,9 +14,19 @@ import (
 // the fields travel here before anything reads them. A nil pointer means the
 // engine did not report that fact — never zero.
 type ModelEntry struct {
-	Name       string `json:"name"`
-	Loaded     bool   `json:"loaded"`
-	Downloaded bool   `json:"downloaded"`
+	Name   string `json:"name"`
+	Loaded bool   `json:"loaded"`
+	// Downloaded is a fact, not a derivation, and nil means the reader that
+	// wrote this row does not report download state at all. It is a pointer
+	// because the capacity reader cannot honestly fill it: every row that
+	// reader emits names a resident model (its engine's /models surface lists
+	// loaded and sleeping models only), so `false` would assert the opposite of
+	// what is true and `true` would be the serializer inventing a fact instead
+	// of relaying one. A row for a downloaded-but-not-loaded model is written by
+	// a producer that read status.value == "downloaded" from the engine, and that
+	// producer sets this from what it read. Absence is never evidence a model is
+	// off disk: DirectoryNode.DownloadedByEngine is the disk inventory.
+	Downloaded *bool `json:"downloaded,omitempty"`
 	// SlotsShare is how many slots this model may use — the whole process pool
 	// for llama.cpp/vLLM, its own setting for Ollama/LM Studio, never greater
 	// than SlotsTotal. It is an allocation, not a count of this model's busy
@@ -123,12 +133,20 @@ func equalIntPtr(a, b *int) bool {
 	return (a == nil) == (b == nil) && (a == nil || *a == *b)
 }
 
+// equalBoolPtr compares a reported boolean fact, keeping "not reported" (nil)
+// distinct from a reported false — the same rule equalIntPtr states for numbers,
+// which is what lets a row that says nothing about download sit apart from one
+// that says the model is on disk and one that says it is not.
+func equalBoolPtr(a, b *bool) bool {
+	return (a == nil) == (b == nil) && (a == nil || *a == *b)
+}
+
 // equalModelEntryConfig compares the config facts of two model rows; InFlightEngine
 // is a live counter and deliberately absent here.
 func equalModelEntryConfig(a, b ModelEntry) bool {
 	return a.Name == b.Name &&
 		a.Loaded == b.Loaded &&
-		a.Downloaded == b.Downloaded &&
+		equalBoolPtr(a.Downloaded, b.Downloaded) &&
 		equalIntPtr(a.SlotsShare, b.SlotsShare) &&
 		equalIntPtr(a.ContextPerSlot, b.ContextPerSlot)
 }

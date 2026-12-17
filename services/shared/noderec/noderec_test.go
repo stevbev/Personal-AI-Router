@@ -341,11 +341,11 @@ func TestDirectoryNodeEquals_IgnoresQueueDepthAndSlotUsage(t *testing.T) {
 	// network republish; only the config facts in the record may.
 	a := DirectoryNode{CapacityByEngine: map[string]EngineCapacity{"ollama": {
 		Engine: "ollama", SlotsTotal: capacityPtr(8), SlotsInUse: capacityPtr(0), QueueLength: capacityPtr(0), ContextPool: capacityPtr(8192), ObservedAtUnix: 100,
-		Models: []ModelEntry{{Name: "model-a", Loaded: true, Downloaded: true, InFlightEngine: capacityPtr(0)}},
+		Models: []ModelEntry{{Name: "model-a", Loaded: true, Downloaded: capacityBool(true), InFlightEngine: capacityPtr(0)}},
 	}}}
 	b := DirectoryNode{CapacityByEngine: map[string]EngineCapacity{"ollama": {
 		Engine: "ollama", SlotsTotal: capacityPtr(8), SlotsInUse: capacityPtr(8), QueueLength: capacityPtr(5), ContextPool: capacityPtr(8192), ObservedAtUnix: 200,
-		Models: []ModelEntry{{Name: "model-a", Loaded: true, Downloaded: true, InFlightEngine: capacityPtr(3)}},
+		Models: []ModelEntry{{Name: "model-a", Loaded: true, Downloaded: capacityBool(true), InFlightEngine: capacityPtr(3)}},
 	}}}
 	assert.True(t, a.Equals(b))
 	assert.True(t, b.Equals(a))
@@ -353,11 +353,11 @@ func TestDirectoryNodeEquals_IgnoresQueueDepthAndSlotUsage(t *testing.T) {
 	// The peer reordering its model list is the same config.
 	c := DirectoryNode{CapacityByEngine: map[string]EngineCapacity{"ollama": {
 		Engine: "ollama", SlotsTotal: capacityPtr(8), SlotsInUse: capacityPtr(8), QueueLength: capacityPtr(5), ContextPool: capacityPtr(8192), ObservedAtUnix: 200,
-		Models: []ModelEntry{{Name: "model-b", Loaded: false, Downloaded: true}, {Name: "model-a", Loaded: true, Downloaded: true, InFlightEngine: capacityPtr(3)}},
+		Models: []ModelEntry{{Name: "model-b", Loaded: false, Downloaded: capacityBool(true)}, {Name: "model-a", Loaded: true, Downloaded: capacityBool(true), InFlightEngine: capacityPtr(3)}},
 	}}}
 	d := DirectoryNode{CapacityByEngine: map[string]EngineCapacity{"ollama": {
 		Engine: "ollama", SlotsTotal: capacityPtr(8), SlotsInUse: capacityPtr(8), QueueLength: capacityPtr(5), ContextPool: capacityPtr(8192), ObservedAtUnix: 200,
-		Models: []ModelEntry{{Name: "model-a", Loaded: true, Downloaded: true, InFlightEngine: capacityPtr(3)}, {Name: "model-b", Loaded: false, Downloaded: true}},
+		Models: []ModelEntry{{Name: "model-a", Loaded: true, Downloaded: capacityBool(true), InFlightEngine: capacityPtr(3)}, {Name: "model-b", Loaded: false, Downloaded: capacityBool(true)}},
 	}}}
 	assert.True(t, c.Equals(d))
 	assert.True(t, d.Equals(c))
@@ -367,10 +367,10 @@ func TestDirectoryNodeEquals_FiresWhenAModelBecomesResident(t *testing.T) {
 	// Residency is config, not a counter: LoadedByEngine already republishes on
 	// it today and routing reads it, so a model loading or unloading must fire.
 	resident := DirectoryNode{CapacityByEngine: map[string]EngineCapacity{"ollama": {
-		Engine: "ollama", Models: []ModelEntry{{Name: "model-a", Loaded: true, Downloaded: true}},
+		Engine: "ollama", Models: []ModelEntry{{Name: "model-a", Loaded: true, Downloaded: capacityBool(true)}},
 	}}}
 	evicted := DirectoryNode{CapacityByEngine: map[string]EngineCapacity{"ollama": {
-		Engine: "ollama", Models: []ModelEntry{{Name: "model-a", Loaded: false, Downloaded: true}},
+		Engine: "ollama", Models: []ModelEntry{{Name: "model-a", Loaded: false, Downloaded: capacityBool(true)}},
 	}}}
 	assert.False(t, resident.Equals(evicted))
 	assert.False(t, evicted.Equals(resident))

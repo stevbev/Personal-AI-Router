@@ -14,6 +14,10 @@ import (
 // capacityPtr builds the reported-counter pointers the capacity records carry.
 func capacityPtr(v int) *int { return &v }
 
+// capacityBool builds a reported boolean fact, so a test can keep "not reported"
+// (nil) apart from a reported false.
+func capacityBool(v bool) *bool { return &v }
+
 func TestEngineCapacity_DecodesAnAbsentCounterAsUnknownRatherThanZero(t *testing.T) {
 	// A record whose counters the engine never reported must decode to nil
 	// pointers. Nil means unknown; a decoded {} must never read as
@@ -28,9 +32,35 @@ func TestEngineCapacity_DecodesAnAbsentCounterAsUnknownRatherThanZero(t *testing
 
 	var entry ModelEntry
 	require.NoError(t, json.Unmarshal([]byte(`{"name":"model-a","loaded":true,"downloaded":true}`), &entry))
+	require.NotNil(t, entry.Downloaded, "a reported download fact must not decode as unknown")
+	assert.True(t, *entry.Downloaded)
 	assert.Nil(t, entry.SlotsShare)
 	assert.Nil(t, entry.ContextPerSlot)
 	assert.Nil(t, entry.InFlightEngine)
+
+	// A row from a reader that does not report download state carries no key at
+	// all, and must not decode as "not on disk": that claim belongs to
+	// DirectoryNode.DownloadedByEngine, not to a silence here.
+	var silent ModelEntry
+	require.NoError(t, json.Unmarshal([]byte(`{"name":"model-a","loaded":true}`), &silent))
+	assert.Nil(t, silent.Downloaded, "an absent download fact is unknown, never false")
+}
+
+func TestEngineCapacity_DistinguishesAnUnreportedDownloadFactFromReportedFalse(t *testing.T) {
+	// Downloaded is a config fact, so a peer that starts reporting it (or stops)
+	// is a change worth republishing — and a peer that says nothing must not be
+	// compared equal to one that says the model is off disk.
+	notReported := EngineCapacity{Engine: "ollama", Models: []ModelEntry{{Name: "model-a", Loaded: true}}}
+	offDisk := EngineCapacity{Engine: "ollama", Models: []ModelEntry{{Name: "model-a", Loaded: true, Downloaded: capacityBool(false)}}}
+	onDisk := EngineCapacity{Engine: "ollama", Models: []ModelEntry{{Name: "model-a", Loaded: true, Downloaded: capacityBool(true)}}}
+
+	assert.False(t, notReported.EqualConfig(offDisk), `"downloaded" absent is not "downloaded":false`)
+	assert.False(t, offDisk.EqualConfig(notReported))
+	assert.False(t, notReported.EqualConfig(onDisk))
+	assert.False(t, onDisk.EqualConfig(notReported))
+	assert.False(t, offDisk.EqualConfig(onDisk), "a model arriving on disk is a config change")
+	assert.False(t, onDisk.EqualConfig(offDisk))
+	assert.True(t, notReported.EqualConfig(notReported))
 }
 
 func TestEngineCapacity_DecodesAReportedZeroAsZero(t *testing.T) {
@@ -97,8 +127,8 @@ func TestEngineCapacity_EqualConfigIgnoresSlotUsageAndQueueDepthButNotTheCeiling
 		ContextPool:    capacityPtr(8192),
 		ObservedAtUnix: 100,
 		Models: []ModelEntry{
-			{Name: "model-a", Loaded: true, Downloaded: true, SlotsShare: capacityPtr(4), ContextPerSlot: capacityPtr(2048), InFlightEngine: capacityPtr(0)},
-			{Name: "model-b", Loaded: false, Downloaded: true},
+			{Name: "model-a", Loaded: true, Downloaded: capacityBool(true), SlotsShare: capacityPtr(4), ContextPerSlot: capacityPtr(2048), InFlightEngine: capacityPtr(0)},
+			{Name: "model-b", Loaded: false, Downloaded: capacityBool(true)},
 		},
 	}
 	busy := EngineCapacity{
@@ -109,8 +139,8 @@ func TestEngineCapacity_EqualConfigIgnoresSlotUsageAndQueueDepthButNotTheCeiling
 		ContextPool:    capacityPtr(8192),
 		ObservedAtUnix: 200,
 		Models: []ModelEntry{
-			{Name: "model-b", Loaded: false, Downloaded: true},
-			{Name: "model-a", Loaded: true, Downloaded: true, SlotsShare: capacityPtr(4), ContextPerSlot: capacityPtr(2048), InFlightEngine: capacityPtr(3)},
+			{Name: "model-b", Loaded: false, Downloaded: capacityBool(true)},
+			{Name: "model-a", Loaded: true, Downloaded: capacityBool(true), SlotsShare: capacityPtr(4), ContextPerSlot: capacityPtr(2048), InFlightEngine: capacityPtr(3)},
 		},
 	}
 	assert.True(t, idle.EqualConfig(busy))
@@ -133,8 +163,8 @@ func TestEngineCapacity_EqualConfigIgnoresSlotUsageAndQueueDepthButNotTheCeiling
 
 	residencyChanged := idle
 	residencyChanged.Models = []ModelEntry{
-		{Name: "model-a", Loaded: false, Downloaded: true, SlotsShare: capacityPtr(4), ContextPerSlot: capacityPtr(2048), InFlightEngine: capacityPtr(0)},
-		{Name: "model-b", Loaded: false, Downloaded: true},
+		{Name: "model-a", Loaded: false, Downloaded: capacityBool(true), SlotsShare: capacityPtr(4), ContextPerSlot: capacityPtr(2048), InFlightEngine: capacityPtr(0)},
+		{Name: "model-b", Loaded: false, Downloaded: capacityBool(true)},
 	}
 	assert.False(t, idle.EqualConfig(residencyChanged))
 	assert.False(t, residencyChanged.EqualConfig(idle))
