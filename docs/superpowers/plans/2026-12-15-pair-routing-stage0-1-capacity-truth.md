@@ -693,6 +693,17 @@ path that conflated them: a `GET /models` transport failure published `[]`, whic
 a transient blip reject a real owner and answer `502` with zero upstream dials). Pin all four cells as named
 subtests, and pin the blip case explicitly: a node whose capacity record has `Models: null` must still be
 dispatched to on the strength of `EngineModels`.
+
+**Ruling R38 — Task 9's proxy overlay must store every received capacity record and use `EqualConfig` only to
+decide whether to *act*, never whether to *keep*.** This is R36 wearing a different hat, and the plan's own
+Task 9 interface line invites the bug: "`nodeEqual` compares `Capacity.EqualConfig`". `EqualConfig` ignores
+`SlotsInUse`, `QueueLength`, `InFlightEngine` and `ObservedAtUnix`, so if the overlay's update path skips the
+store when `EqualConfig` says "unchanged", the proxy's counters freeze exactly as the scanner's did — and the
+saturation gate that motivated this stage reads a statue for the third time. Pin it the way Task 7 now pins it:
+a counter-only update must leave the stored record showing the new counters, while whatever action `nodeEqual`
+gates (re-subscribe, overlay rebuild) stays silent. Note both current `DirectoryNode.Equals` call sites
+(`directory.go:144` promote, `:223` local node-info) carry capacity through unchanged, so counter-blindness is
+not load-bearing there today — Task 9 is where this comparator next decides something real.
 - Produces: proxy `Node` gains `Capacity noderec.EngineCapacity` (`json:"capacity,omitempty"`) and `nodeEqual` compares `Capacity.EqualConfig`; `func (p *proxy) nodeAdvertisesModel(profile engineProfile, node Node, model string) bool` keeps its signature and now consults the structured entries first, falling back to `Node.Models` **only** for a node whose `capacityByEngine` is absent (a pre-capacity peer); and a new `func (p *proxy) nodeSlotCeiling(profile engineProfile, node Node, model string) (int, bool)` returning `false` when the engine reports no ceiling. Task 13 deletes `Node.Models` and the fallback branch.
 
 - [ ] **Step 1: Write the failing tests**

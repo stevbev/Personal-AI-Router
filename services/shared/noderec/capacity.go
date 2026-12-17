@@ -45,8 +45,10 @@ type ModelEntry struct {
 	// use. EqualConfig compares it for the same reason it compares SlotsShare.
 	ContextPerSlot *int `json:"contextPerSlot,omitempty"`
 	// InFlightEngine is how many of this model's requests the engine has in
-	// flight right now, a live counter: EqualConfig ignores it, so it never
-	// republishes the directory.
+	// flight right now, a live counter. EqualConfig ignores it, so it never
+	// republishes through DirectoryNode.Equals; the scanner's capacity fetch
+	// decides publication with Equal, which counts it, so a model that gains a
+	// request does reach subscribers.
 	InFlightEngine *int `json:"inFlightEngine,omitempty"`
 }
 
@@ -91,7 +93,12 @@ type EngineCapacity struct {
 // residency, download, slot share, and per-slot context. It ignores the live
 // counters — SlotsInUse, QueueLength, InFlightEngine — and ObservedAtUnix,
 // because DirectoryNode.Equals drives a directory republish over the network
-// and a queue-depth wobble on a 2 s fetch must never cause one. Loaded counts
+// and a queue-depth wobble on a 2 s fetch must never cause one. That limit is
+// about this comparator alone: the scanner's capacity fetch decides whether a
+// sweep republishes with Equal, which counts every one of them, so the live
+// numbers still travel. The rule this encodes is the one every capacity
+// consumer needs — store the whole sweep, and let a comparison like this decide
+// only whether to act on it, never whether to keep it. Loaded counts
 // as config, not as a counter: residency already republishes today through
 // LoadedByEngine and routing reads it. Model rows are compared by name in a
 // stable order, so a peer that reorders its list is not a change.
