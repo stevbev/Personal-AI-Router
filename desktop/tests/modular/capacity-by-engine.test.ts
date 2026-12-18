@@ -144,6 +144,87 @@ describe('capacity by engine in the desktop bridge', () => {
         expect(modelRows('llama-cpp')?.models.map(model => model.status)).toEqual(['idle', 'idle'])
     })
 
+    it('a download-stated flip inside capacity entries stores the record and reaches the renderer', () => {
+        const state = getModularBridgeState()
+        state.setSelfId('capacity-by-engine-self')
+
+        publishCapacity({ llamacpp: llamaCapacity([residentEntry(), idleEntry()]) })
+        vi.mocked(emitBridgePush).mockClear()
+
+        // `downloaded` is a config fact in `EngineCapacity.EqualConfig`, not a
+        // counter: the llama.cpp reader states false for a model whose file is
+        // still arriving (ruling R41), and a renderer gated only on name and
+        // residency would keep offering a delete for a model that is not on
+        // disk yet. Residency is deliberately unchanged — only the disk fact
+        // moved — so this is the pin for that one field.
+        publishCapacity({
+            llamacpp: llamaCapacity([residentEntry({ downloaded: false }), idleEntry()])
+        })
+
+        expect(emitBridgePush).toHaveBeenCalledWith(
+            'nodes:upsert',
+            expect.objectContaining({ id: nodeId })
+        )
+        expect(modelRows('llama-cpp')?.models.map(model => model.status)).toEqual([
+            'loaded',
+            'idle'
+        ])
+
+        // The store half: the same record again, byte for byte, is not a
+        // change. If the gated sweep had been dropped instead of stored, this
+        // re-publish would compare against the stale `downloaded: true` record
+        // and fire a second push for a node that said nothing new.
+        vi.mocked(emitBridgePush).mockClear()
+        publishCapacity({
+            llamacpp: llamaCapacity([residentEntry({ downloaded: false }), idleEntry()])
+        })
+
+        expect(emitBridgePush).not.toHaveBeenCalled()
+    })
+
+    it('a download fact the engine starts stating reaches the renderer while counters alone never do', () => {
+        const state = getModularBridgeState()
+        state.setSelfId('capacity-by-engine-self')
+
+        // A reader with no download surface leaves the field out, which parses
+        // as null — "not reported", never false. Three states must stay three
+        // statements, so absence → presence is a config move of its own.
+        publishCapacity({
+            llamacpp: llamaCapacity([
+                { name: 'resident.gguf', loaded: true },
+                { name: 'idle.gguf', loaded: false }
+            ])
+        })
+        vi.mocked(emitBridgePush).mockClear()
+
+        publishCapacity({ llamacpp: llamaCapacity([residentEntry(), idleEntry()]) })
+
+        expect(emitBridgePush).toHaveBeenCalledWith(
+            'nodes:upsert',
+            expect.objectContaining({ id: nodeId })
+        )
+        expect(modelRows('llama-cpp')?.models.map(model => model.status)).toEqual([
+            'loaded',
+            'idle'
+        ])
+
+        // And back again: stating nothing after having stated `true` is the
+        // same move in the other direction — a peer whose engine stopped
+        // answering the download question has not kept the last answer.
+        vi.mocked(emitBridgePush).mockClear()
+        publishCapacity({
+            llamacpp: llamaCapacity([
+                { name: 'resident.gguf', loaded: true },
+                { name: 'idle.gguf', loaded: false }
+            ])
+        })
+
+        expect(emitBridgePush).toHaveBeenCalledWith(
+            'nodes:upsert',
+            expect.objectContaining({ id: nodeId })
+        )
+    })
+
     it('a proxy event keeps the capacity records the broker reported', () => {
         const state = getModularBridgeState()
         state.setSelfId('capacity-by-engine-self')

@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -221,6 +222,129 @@ func TestNodeDetail_ResidencyComesFromCapacityEntriesNotTheNameLists(t *testing.
 		}
 		d.refreshModels()
 		assert.Empty(t, modelRowStates(d), "an empty inventory is authoritative, not silence")
+	})
+}
+
+// boolPtr states a boolean the way a capacity reader does: a stated fact, as
+// opposed to nil, which means the reader says nothing about it.
+func boolPtr(v bool) *bool { return &v }
+
+// TestNodeDetail_FollowNodeRepaintsOnCapacityConfigNotCounters pins both
+// directions of the open detail's capacity gate (ruling R36's
+// store-versus-act split, screen-local). A capacity-bearing peer republishes
+// every two seconds with fresh counters and a fresh receipt stamp, and a
+// detail screen that rebuilt its model table on each of those would flicker
+// and reset the cursor twice a second forever. A config fact moving is the
+// only thing allowed to repaint — including the download fact, which no
+// column of this table renders, so the gate is the only place it can show up.
+//
+// The table's content cannot show a rebuild of the same rows, so each case
+// also lands an out-of-band model on a second engine, the way a model push
+// does between two sweeps. That row appears only if the gate ran a rebuild,
+// which is exactly the fact under test.
+func TestNodeDetail_FollowNodeRepaintsOnCapacityConfigNotCounters(t *testing.T) {
+	const capacityEngine = "llamacpp"
+	const pushedEngine = "ollama"
+
+	// baseline is the record the screen opens with: one resident model whose
+	// download the reader states, under a slot ceiling of two.
+	baseline := noderec.EngineCapacity{
+		Engine:     capacityEngine,
+		SlotsTotal: intPtr(2),
+		Models: []noderec.ModelEntry{
+			{Name: "resident.gguf", Loaded: true, Downloaded: boolPtr(true)},
+		},
+	}
+
+	// newDetail returns a local detail whose capacity record states one
+	// resident model with a stated download, and whose table has been built
+	// once, so a rebuild is observable.
+	newDetail := func() *nodeDetail {
+		d := localDetail()
+		d.models = modelsResult{ModelsByEngine: map[string][]string{pushedEngine: {"old-model"}}}
+		d.node.capacityByEngine = map[string]noderec.EngineCapacity{capacityEngine: baseline}
+		d.refreshModels()
+		require.Equal(t, map[string]string{"resident.gguf": "yes", "old-model": "?"}, modelRowStates(d),
+			"setup: the table shows the record's row and the pushed model")
+		return d
+	}
+
+	// pushModel is the out-of-band model: a row that only a rebuild of the
+	// model table can put on screen.
+	pushModel := func(d *nodeDetail) {
+		d.models.ModelsByEngine[pushedEngine] = []string{"old-model", "new-model"}
+	}
+
+	// follow takes this detail's node with its capacity record replaced by
+	// next, which is how the Nodes tab's merge hands a fresh sweep over.
+	follow := func(d *nodeDetail, next noderec.EngineCapacity) {
+		row := d.node
+		row.capacityByEngine = map[string]noderec.EngineCapacity{capacityEngine: next}
+		d.followNode(row, true)
+	}
+
+	// sweep builds the next record from the one the screen opened with, moving
+	// only what the case names. Each case gets its own copy, so a mutation
+	// cannot leak into another case's baseline.
+	sweep := func(mutate func(*noderec.EngineCapacity)) noderec.EngineCapacity {
+		next := baseline
+		next.Models = slices.Clone(baseline.Models)
+		mutate(&next)
+		return next
+	}
+
+	t.Run("a stated download flip repaints", func(t *testing.T) {
+		d := newDetail()
+		pushModel(d)
+		// Residency, the slot ceiling and the model name are untouched: only
+		// the disk fact moved, which is what the llama.cpp reader states false
+		// for while a file is still arriving (ruling R41).
+		follow(d, sweep(func(c *noderec.EngineCapacity) {
+			c.Models[0].Downloaded = boolPtr(false)
+		}))
+
+		assert.Contains(t, modelRowStates(d), "new-model",
+			"a download fact is config, so the gate must rebuild the table")
+	})
+
+	t.Run("a download fact the reader starts stating repaints", func(t *testing.T) {
+		d := newDetail()
+		pushModel(d)
+		// nil is "this reader says nothing", never false, so absence becoming
+		// presence is a config move of its own.
+		follow(d, sweep(func(c *noderec.EngineCapacity) {
+			c.Models[0].Downloaded = nil
+		}))
+
+		assert.Contains(t, modelRowStates(d), "new-model",
+			`"not reported" is not "not downloaded", so the nil-to-stated move must repaint`)
+	})
+
+	t.Run("the slot ceiling repaints", func(t *testing.T) {
+		d := newDetail()
+		pushModel(d)
+		follow(d, sweep(func(c *noderec.EngineCapacity) { c.SlotsTotal = intPtr(4) }))
+
+		assert.Contains(t, modelRowStates(d), "new-model",
+			"the slot ceiling is config, so the gate must rebuild the table")
+	})
+
+	t.Run("a counters-only sweep does not repaint", func(t *testing.T) {
+		d := newDetail()
+		pushModel(d)
+		// Every live field moves and no config fact does — one busy sweep from
+		// a peer, the case the gate exists to swallow.
+		follow(d, sweep(func(c *noderec.EngineCapacity) {
+			c.SlotsInUse = intPtr(2)
+			c.QueueLength = intPtr(1)
+			c.ObservedAtUnix = 1766000002
+			c.Models[0].InFlightEngine = intPtr(2)
+		}))
+
+		states := modelRowStates(d)
+		assert.NotContains(t, states, "new-model",
+			"counters and the receipt stamp must not churn the model table")
+		assert.Equal(t, "yes", states["resident.gguf"], "the record's own row is still shown")
 	})
 }
 
