@@ -674,8 +674,9 @@ enriches node records with details from two services:
 - GPU, CPU, and memory inventory from node-info, over pinned mutual TLS for
   verified remote peers and private worker IPC for the local host
 - Its model list from engine-manager, over pinned mutual TLS for remote peers or
-  loopback HTTP for the local host, as a flat union, a per-engine breakdown, and
-  the per-engine set of models currently loaded in memory
+  loopback HTTP for the local host, as a per-engine breakdown, the per-engine
+  set of models currently loaded in memory, and the per-engine downloaded
+  inventory
 
 Authenticated node-info supplies the canonical peer's name, addresses, and
 registered ports as well as hardware. Scanner replaces only the successful

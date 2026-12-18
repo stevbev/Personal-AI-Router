@@ -192,7 +192,6 @@ describe('capacity by engine in the desktop bridge', () => {
                         name: 'capacity-host',
                         ipAddress: '192.0.2.70',
                         port: 14318,
-                        models: ['served'],
                         modelsByEngine: { vllm: ['served'] },
                         loadedByEngine: { vllm: ['served'] },
                         downloadedByEngine: { vllm: ['served', 'cached'] }
@@ -222,7 +221,6 @@ describe('capacity by engine in the desktop bridge', () => {
                         name: 'capacity-host',
                         ipAddress: '192.0.2.70',
                         port: 14318,
-                        models: ['served'],
                         modelsByEngine: { vllm: ['served'] },
                         loadedByEngine: { vllm: ['served'] },
                         downloadedByEngine: { vllm: ['served', 'cached'] },

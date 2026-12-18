@@ -66,7 +66,6 @@ describe('remote vLLM model rows', () => {
         const models = remoteModels(
             'remote-vllm-alias',
             {
-                models: ['qwen-api'],
                 modelsByEngine: { vllm: ['qwen-api'] },
                 loadedByEngine: { vllm: ['Qwen/Qwen3.5-4B'] },
                 downloadedByEngine: {
@@ -152,7 +151,6 @@ describe('remote vLLM model rows', () => {
         const models = remoteModels(
             'remote-vllm-predates-capacity',
             {
-                models: ['qwen-api'],
                 modelsByEngine: { vllm: ['qwen-api'] },
                 loadedByEngine: { vllm: ['Qwen/Qwen3.5-4B'] },
                 downloadedByEngine: { vllm: ['Qwen/Qwen3.5-4B'] }

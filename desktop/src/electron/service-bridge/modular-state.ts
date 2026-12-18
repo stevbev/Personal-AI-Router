@@ -223,22 +223,16 @@ interface ModularNode extends NodeHardware {
     // The service-ranked display address: prefer broker `ipAddress`, otherwise
     // use proxy `ip`. The UI displays this value without ranking addresses.
     reachableAddress: string
-    // The node's unified model list, enriched by the broker daemon from the
-    // peer's engine-manager `/v1/models` (models-http) and carried on
-    // `AvailableNode.models`. It replaces the retired per-engine proxy
-    // `models=` TXT as the remote-node model source; the local node still prefers
-    // engine-manager `list_models`. Kept as the flat node-level union for the
-    // fallback path (a peer that sends no per-engine attribution).
-    models: string[]
     // Per-engine attribution of the enriched model list, keyed by engine-manager
     // engine name ("ollama", "lmstudio", "llamacpp"), carried on
     // `AvailableNode.modelsByEngine`.
     // When present it is authoritative — {@link toEngineModels} attributes each
     // model to the engine that actually serves it, so a dual-engine node no
     // longer blanks its cards. A present engine key with [] is known empty; an
-    // empty object means no successful attribution (or a peer that predates
-    // per-engine attribution) and falls back to {@link models}. Mirrors
-    // noderec.DirectoryNode.EngineModels.
+    // empty object means no successful attribution. There is no flat node-level
+    // union beside it: every supported release attributes models per engine, and
+    // an engine that is neither attributed nor stated serves nothing this
+    // client can name. Mirrors noderec.DirectoryNode.EngineModels.
     modelsByEngine: Record<string, string[]>
     // Per-engine set of models currently loaded in memory, keyed by
     // engine-manager engine name ("ollama", "lmstudio", "llamacpp"), carried on
@@ -925,10 +919,9 @@ function parseProxyNode(params: JsonValue | undefined, engine: ProxyEngine): Mod
         // the broker last reported (see mergeNode).
         trusted: false,
         clustered: false,
-        // The proxy `node/*` payload no longer carries a model list (models-http
-        // moved it off the mDNS TXT to the broker's `AvailableNode.models`); a
-        // proxy-sourced node contributes engine presence only, never models.
-        models: [],
+        // The proxy `node/*` payload carries no model inventories at all (models-http
+        // moved them to the broker's enriched per-engine lists); a proxy-sourced
+        // node contributes engine presence only, never models.
         modelsByEngine: {},
         // A proxy `node/*` event carries no loaded-model state either; the
         // broker-enriched value is preserved across the proxy merge (see mergeNode).
@@ -1024,15 +1017,12 @@ function parseBrokerNode(params: JsonValue | undefined): ModularNode | null {
         memory: hardware?.memory ?? null,
         inferenceHardwareIds: hardware?.inferenceHardwareIds,
         telemetryTimestamp: hardware?.telemetryTimestamp,
-        // Broker `AvailableNode.models`: the node's model list, enriched by its
-        // daemon from the peer's engine-manager `/v1/models` (models-http). This
-        // is the remote-node model source now that the proxy `models=` TXT is
-        // retired. `omitempty` on the wire — absent when the node runs no engines.
-        models: stringArrayValue(obj.models),
-        // Broker `AvailableNode.modelsByEngine`: the same list attributed per
-        // engine. `omitempty` on the wire — an empty object (no engines, or a
-        // peer that predates per-engine attribution) drives the
-        // {@link modelsForEngine} fallback to the flat union.
+        // Broker `AvailableNode.modelsByEngine`: the model list attributed per
+        // engine, enriched by its daemon from the peer's engine-manager
+        // `/v1/models` (models-http). This is the remote-node model source now
+        // that the proxy `models=` TXT is retired. `omitempty` on the wire —
+        // absent when the node runs no engines or read no inventory, which
+        // leaves every engine card empty rather than guessing across engines.
         modelsByEngine: parseModelsByEngine(obj.modelsByEngine),
         // Broker `AvailableNode.loadedByEngine`: the per-engine set of models
         // loaded in memory, enriched from the peer's engine-manager
@@ -1095,7 +1085,6 @@ function sameNode(left: ModularNode, right: ModularNode): boolean {
         sameStringList(left.brokerAddresses, right.brokerAddresses) &&
         sameStringSet(left.proxyAddresses, right.proxyAddresses) &&
         sameHardwareInventory(left, right) &&
-        sameStringList(left.models, right.models) &&
         sameModelsByEngine(left.modelsByEngine, right.modelsByEngine) &&
         // A residency-only change (a model loaded/evicted with the installed set
         // unchanged) must still count as a node change so the loaded dot updates.
@@ -1111,10 +1100,10 @@ function sameNode(left: ModularNode, right: ModularNode): boolean {
 }
 
 /**
- * Compare two per-engine model maps. The attribution can change while the flat
- * union stays identical (e.g. a model that multiple engines now serve moved between
- * the per-engine buckets), so this must be checked independently of
- * {@link sameStringList} on `models` or a card would miss the re-attribution.
+ * Compare two per-engine model maps. The attribution can change in one engine's
+ * bucket while another's stays identical (a model that a second engine now also
+ * serves), so each bucket is compared on its own; there is no flat node-level
+ * union left to compare them against.
  */
 function sameModelsByEngine(
     left: Record<string, string[]>,
@@ -2350,26 +2339,21 @@ class ModularBridgeState {
     }
 
     /**
-     * Whether an engine is "active" on a node for the purpose of model
-     * attribution, resolved from the authoritative engine-manager running fact
-     * (`engineManagerFacts` for the local node, `remoteEngineFacts` from
-     * `engine:remote-get-installed`/mTLS for a clustered peer) with best-effort
-     * mDNS proxy `up` presence used only as a fallback.
+     * Whether an engine is "active" on a node, resolved from the authoritative
+     * engine-manager running fact (`engineManagerFacts` for the local node,
+     * `remoteEngineFacts` from `engine:remote-get-installed`/mTLS for a
+     * clustered peer) with best-effort mDNS proxy `up` presence used only as a
+     * fallback.
      *
-     * Remote peers prefer facts over proxy presence for attribution. Presence is
-     * per-engine but coarse — it only says the peer is reachable for that engine,
-     * not which engine actually serves a given model. For a pre-attribution peer
-     * that sends no `modelsByEngine`, whenever multiple engines are momentarily `up`,
-     * leaning on presence makes multiple engines look "active" at once, which defeats
-     * the single-active-engine attribution in {@link modelsForEngine} and blanks
-     * the model list. So once a peer's authoritative facts exist they are the sole
-     * truth; presence is used only when facts are absent (an unclustered peer, or
-     * one that has not been polled yet).
-     *
-     * The local node keeps the union: its models come from the `localManagerModels`
-     * cache in {@link discoveryModelsForNode}, and the presence fallback still
-     * preserves attribution for an externally-running engine that engine-manager
-     * has not adopted (fact `running: false`) but the daemon enriched with models.
+     * Presence is per-engine but coarse — it says the peer is reachable for
+     * that engine, not that the engine runs — so once a peer's authoritative
+     * facts exist they are the sole truth, and presence answers only when
+     * facts are absent (an unclustered peer, or one that has not been polled
+     * yet). It gates the local re-pull of engine-manager's `list_models` cache:
+     * a running engine whose inventory moved is worth re-reading. For an
+     * externally-running engine that engine-manager has not adopted (fact
+     * `running: false`) the presence fallback still asks, because that engine
+     * does answer over HTTP.
      */
     private engineActiveForModels(node: ModularNode, engine: ProxyEngine): boolean {
         const presenceUp = node.engines[engine].up
@@ -2381,21 +2365,24 @@ class ModularBridgeState {
     }
 
     /**
-     * Attribute a node's model list to one proxy engine. An engine whose
+     * Attribution a node's model list to one proxy engine. An engine whose
      * capacity record states its inventory is read entirely from the rows —
      * that is the whole precedence of the gate's decision table (ruling R35):
      * a record with rows is authoritative, `models: null` means not read and
      * defers, and an empty list is the engine's stated "serves nothing". With
      * no stated inventory, the backend's per-engine breakdown
      * (`AvailableNode.modelsByEngine`) is authoritative when present, so a
-     * dual-engine node attributes each model to the engine that serves it. A
-     * pre-attribution peer sends no map, so the flat `AvailableNode.models`
-     * union is attributed only when exactly one proxy engine is active (never
-     * cross-attributed when multiple run). The ladder is **exclusive**:
-     * capacity residency is ~2 s fresh and the name lists ~15 s, so a blended
-     * answer could report one model served and not served inside one render.
-     * Mirrors the precedence `noderec.DirectoryNode.EngineModels` documents
-     * with the capacity records in front.
+     * dual-engine node attributes each model to the engine that serves it, and
+     * a missing engine key means that engine serves nothing. The ladder is
+     * **exclusive**: capacity residency is ~2 s fresh and the name lists ~15 s,
+     * so a blended answer could report one model served and not served inside
+     * one render. There is nothing below the ladder: a former flat
+     * `AvailableNode.models` union stood here for a peer that sent no map, and
+     * every supported release sends attribution — and an unattributed union
+     * could contradict a stated-empty read, which is exactly the cell this
+     * screen must render as empty. Mirrors the precedence
+     * `noderec.DirectoryNode.EngineModels` documents with the capacity records
+     * in front.
      */
     private modelsForEngine(node: ModularNode, engine: ProxyEngine): string[] {
         const managerEngine = engineManagerName(engine)
@@ -2415,18 +2402,15 @@ class ModularBridgeState {
         // Per-engine attribution is authoritative when the node carries any:
         // return exactly this engine's models so a dual-engine node attributes
         // each model to the engine that serves it, and a missing key means this
-        // engine serves none (NOT the cross-engine union). Mirrors
+        // engine serves none (NOT a cross-engine answer). Mirrors
         // noderec.DirectoryNode.EngineModels.
         if (Object.keys(node.modelsByEngine).length > 0) {
             return node.modelsByEngine[managerEngine] ?? []
         }
-        // Fallback for a pre-attribution peer: the flat union is unattributed, so
-        // attribute it only when exactly one proxy engine is active on the node,
-        // and never cross-attribute when multiple run.
-        const active = PROXY_ENGINES.filter(candidate =>
-            this.engineActiveForModels(node, candidate)
-        )
-        return active.length === 1 && active[0] === engine ? node.models : []
+        // Neither rows nor attribution nor a disk inventory names this engine:
+        // it advertises nothing this client can show, and there is no
+        // engine-agnostic list behind this rung that could say otherwise.
+        return []
     }
 
     private toEngineModels(node: ModularNode, engine: ProxyEngine): EngineModels {
@@ -2456,10 +2440,10 @@ class ModularBridgeState {
 
     /**
      * Proxy-engine models for a node. The broker daemon enriches each node's
-     * model list from its engine-manager `/v1/models` (models-http) onto
-     * `AvailableNode.models`, which {@link parseBrokerNode} stamps node-level and
-     * {@link toEngineModels} attributes to a uniquely-active proxy engine — so
-     * discovery is a live, refresh-safe source for every node.
+     * model inventory from its engine-manager `/v1/models` (models-http) onto
+     * `AvailableNode.modelsByEngine`, which {@link parseBrokerNode} carries and
+     * {@link toEngineModels} attributes per engine — so discovery is a live,
+     * refresh-safe source for every node.
      *
      * For the **local** node we prefer engine-manager `list_models` whenever a
      * successful result is cached, including an explicit empty list. Cache
@@ -2994,7 +2978,6 @@ class ModularBridgeState {
         // or lose a cached model without changing the model it serves, including
         // while stopped, so its separate downloaded list must trigger a refresh.
         if (merged.id === this.selfId && existing) {
-            const unionChanged = !sameStringList(existing.models, merged.models)
             for (const engine of PROXY_ENGINES) {
                 const managerEngine = engineManagerName(engine)
                 const hadEngine = managerEngine in existing.modelsByEngine
@@ -3021,7 +3004,7 @@ class ModularBridgeState {
                 // presence only as the existing external-engine fallback.
                 if (
                     (this.engineActiveForModels(merged, engine) || canListWhileStopped) &&
-                    (unionChanged || attributionChanged || downloadedChanged)
+                    (attributionChanged || downloadedChanged)
                 ) {
                     this.onLocalDiscoveryModelsChanged?.(engine)
                 }
@@ -3137,10 +3120,9 @@ class ModularBridgeState {
             memory: existing.memory,
             inferenceHardwareIds: existing.inferenceHardwareIds,
             telemetryTimestamp: existing.telemetryTimestamp,
-            // A proxy event carries no model list (models-http); keep the
-            // broker-enriched `AvailableNode.models` (+ per-engine attribution and
-            // loaded set) we already merged.
-            models: existing.models,
+            // A proxy event carries no model inventory; keep the broker-enriched
+            // per-engine attribution (and loaded and downloaded sets) we already
+            // merged.
             modelsByEngine: existing.modelsByEngine,
             loadedByEngine: existing.loadedByEngine,
             downloadedByEngine: existing.downloadedByEngine,
