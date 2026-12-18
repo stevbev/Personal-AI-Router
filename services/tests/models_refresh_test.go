@@ -75,7 +75,7 @@ func TestModelsPeriodicRefresh_ConvergesWithoutMDNSChange(t *testing.T) {
 	// Require a successful empty inventory read, not just an unverified row
 	// whose model fields have never been populated.
 	pollForNode(t, stdin, msgs, cluster.peerUUID, 30*time.Second, func(n availableNode) bool {
-		return n.ID == instance && len(n.Models) == 0 && byEngineEqual(n.ModelsByEngine, emptyByEngine) &&
+		return n.ID == instance && byEngineEqual(n.ModelsByEngine, emptyByEngine) &&
 			byEngineEqual(n.LoadedByEngine, emptyByEngine)
 	})
 	t.Log("node discovered with an empty inventory; now serving models without an mDNS change")
@@ -97,7 +97,7 @@ func TestModelsPeriodicRefresh_ConvergesWithoutMDNSChange(t *testing.T) {
 		},
 	})
 	pollForNode(t, stdin, msgs, cluster.peerUUID, 45*time.Second, func(n availableNode) bool {
-		return n.ID == instance && modelsMatch(n.Models) && modelsByEngineMatch(n.ModelsByEngine) &&
+		return n.ID == instance && modelsByEngineMatch(n.ModelsByEngine) &&
 			loadedByEngineMatch(n.LoadedByEngine)
 	})
 
@@ -118,7 +118,7 @@ func TestModelsPeriodicRefresh_ConvergesWithoutMDNSChange(t *testing.T) {
 		},
 	})
 	pollForNode(t, stdin, msgs, cluster.peerUUID, 45*time.Second, func(n availableNode) bool {
-		return n.ID == instance && len(n.Models) == 0 && byEngineEqual(n.ModelsByEngine, emptyByEngine) &&
+		return n.ID == instance && byEngineEqual(n.ModelsByEngine, emptyByEngine) &&
 			byEngineEqual(n.LoadedByEngine, emptyByEngine)
 	})
 }

@@ -48,7 +48,7 @@ func TestDiscovery_EnrichesModelsThroughHTTP(t *testing.T) {
 	t.Cleanup(cleanup)
 
 	pollForNode(t, stdin, msgs, cluster.peerUUID, 30*time.Second, func(n availableNode) bool {
-		return n.ID == instance && modelsMatch(n.Models) && modelsByEngineMatch(n.ModelsByEngine) &&
+		return n.ID == instance && modelsByEngineMatch(n.ModelsByEngine) &&
 			loadedByEngineMatch(n.LoadedByEngine)
 	})
 }
@@ -89,19 +89,6 @@ func (c *interNodeCluster) startModelsPeer(t *testing.T, instance string, models
 		fmt.Sprintf("ni=%d", port), fmt.Sprintf("em=%d", port)}
 	registerTestAdvertisement(t, instance, nodeRecordService, testHostSeven, port, txt)
 	t.Logf("advertising %s with pinned node-info and models (port=%d, host=%s)", instance, port, testHostSeven)
-}
-
-func modelsMatch(models []string) bool {
-	want := []string{"llama3:8b", "qwen:0.5b", "org/router-model-GGUF:Q4_K_M"}
-	if len(models) != len(want) {
-		return false
-	}
-	for i := range want {
-		if models[i] != want[i] {
-			return false
-		}
-	}
-	return true
 }
 
 func modelsByEngineMatch(byEngine map[string][]string) bool {

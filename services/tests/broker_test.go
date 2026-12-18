@@ -55,7 +55,6 @@ type availableNode struct {
 	IPAddress            string                       `json:"ipAddress"`
 	Port                 int                          `json:"port"`
 	LastSeen             int64                        `json:"lastSeen"`
-	Models               []string                     `json:"models,omitempty"`
 	ModelsByEngine       map[string][]string          `json:"modelsByEngine,omitempty"`
 	LoadedByEngine       map[string][]string          `json:"loadedByEngine,omitempty"`
 	Info                 *noderec.NodeInfo            `json:"info,omitempty"`
