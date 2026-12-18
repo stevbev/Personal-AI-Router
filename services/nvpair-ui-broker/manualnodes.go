@@ -322,7 +322,11 @@ type proxyManualNode struct {
 	Port      int      `json:"port"`
 	Addresses []string `json:"addresses"`
 	TXT       []string `json:"txt,omitempty"`
-	Models    []string `json:"models,omitempty"`
+	// Models carries a manual node's user-declared models to the proxy's name
+	// inventory — R35's deferral source (row one: a manual node has no capacity
+	// record, so the name list is all anyone knows). Exception to the
+	// one-canonical-path rule, kept with the proxy's Node.Models retention.
+	Models []string `json:"models,omitempty"`
 }
 
 type manualProxyTarget struct {

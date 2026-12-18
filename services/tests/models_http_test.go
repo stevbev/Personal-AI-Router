@@ -3,7 +3,9 @@
 
 // Cross-process test for model inventory from a pinned cluster peer. Scanner
 // authenticates its node-info metadata, then fetches /v1/models over mTLS and
-// carries the flat, per-engine, and loaded inventories through the broker.
+// carries the per-engine and loaded inventories through the broker; the wire's
+// flat union is retired (Task 13), so attribution through modelsByEngine is
+// the only routing statement a peer makes.
 package tests
 
 import (
@@ -27,8 +29,9 @@ func TestDiscovery_EnrichesModelsThroughHTTP(t *testing.T) {
 	const instance = "xproc-models-1"
 	cluster := newInterNodeCluster(t)
 	cluster.startModelsPeer(t, instance, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// Flat union + per-engine attribution, exactly the shape engine-manager's
-		// ModelsResult serializes. The daemon must enrich both onto the node.
+		// The engine-manager API keeps its flat union (separate contract,
+		// not the directory wire); the scanner must map per-engine attribution
+		// onto the node, since the wire itself has no flat field anymore.
 		assert.NoError(t, json.NewEncoder(w).Encode(map[string]any{
 			"models": []string{"llama3:8b", "qwen:0.5b", "org/router-model-GGUF:Q4_K_M"},
 			"modelsByEngine": map[string][]string{

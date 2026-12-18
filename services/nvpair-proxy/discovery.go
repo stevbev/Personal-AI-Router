@@ -41,9 +41,14 @@ type Node struct {
 	Addresses []string `json:"addresses"`
 	TXT       []string `json:"txt"`
 	// Models is the latest model inventory carried by the broker's discovery
-	// snapshot. Model-bearing inference is eligible only when this list
-	// advertises the requested model; an empty list stays in discovery but is
-	// not an inference candidate until a later inventory update.
+	// snapshot, and it is a DEFERRAL source, not the authority: since R41 the
+	// capacity record is the engine's complete self-statement, and nodeAdvertisesModel
+	// consults this list only where capacity has no opinion — R35's first two
+	// rows (no record, or a record whose Models is nil), which is the permanent
+	// shape of Ollama, LM Studio, and vLLM nodes, plus manual and pre-attribution
+	// peers that carry no capacity at all. This retention is the sanctioned
+	// exception to the branch's one-canonical-path rule; the wire's flat union
+	// is gone, and capacity (below) outranks this wherever both speak.
 	Models []string `json:"models,omitempty"`
 	// IP is the single canonical LAN address a consumer should dial/display for
 	// this node, resolved via the shared netpick ranker: the node's
