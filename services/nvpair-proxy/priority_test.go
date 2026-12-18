@@ -153,6 +153,66 @@ func TestResolveCandidates_StillDispatchesToASoleOwnerInsteadOfReturningNoOwner(
 	})
 }
 
+// These two pins are the Task 13 survivors: they state the ownership rule for
+// the world where the four name inventories (models, modelsByEngine,
+// loadedByEngine, downloadedByEngine) no longer exist on a directory node, and
+// they are deliberately built with no name list at all so deleting those
+// fields cannot weaken them. A manual entry is still the vehicle because it is
+// the only non-pinned target resolveCandidates dials in a unit test, and
+// post-migration node/add-manual carries capacity rows (ModelEntry{Name: …})
+// exactly like these fixtures do.
+func TestResolveCandidates_AManualNodeStillOwnsItsModelsWithoutTheNameLists(t *testing.T) {
+	tc := ollamaCase(t)
+	node := prNode("manual-owner")
+	// No Models and no attribution of any kind: the record's rows are the
+	// node's only statement of what it serves. Counters stay nil — a manual
+	// entry has no capacity sweep, and a name row invents nothing.
+	node.Capacity = &noderec.EngineCapacity{
+		Engine: tc.profile.Name,
+		Models: []noderec.ModelEntry{{Name: tc.advertisedModel}},
+	}
+	disc := NewDiscovery()
+	disc.AddManual(node)
+	p := testProxy(tc.profile, disc, 11435)
+
+	require.Equal(t, []string{"manual-owner"}, candidateIDsForModel(p, tc.requestedModel),
+		"rows naming the model make this node an owner with no name list behind them")
+}
+
+func TestResolveCandidates_ReturnsNoOwnerForAModelNoCapacityRecordNames(t *testing.T) {
+	tc := ollamaCase(t)
+
+	t.Run("rows naming only other models leave the model unowned", func(t *testing.T) {
+		node := prNode("other-owner")
+		node.Capacity = &noderec.EngineCapacity{
+			Engine: tc.profile.Name,
+			Models: []noderec.ModelEntry{{Name: "another-model", Loaded: true}},
+		}
+		disc := NewDiscovery()
+		disc.AddManual(node)
+		p := testProxy(tc.profile, disc, 11435)
+
+		assert.Empty(t, candidateIDsForModel(p, tc.requestedModel),
+			"an engine that names what it serves rules this model out, name list or not")
+	})
+
+	t.Run("an inventory stated as empty leaves the model unowned", func(t *testing.T) {
+		// Models [] is "read, serves nothing" — the authoritative cell of the
+		// gate's table. A node claiming it owns nothing cannot own this model.
+		node := prNode("empty-owner")
+		node.Capacity = &noderec.EngineCapacity{
+			Engine: tc.profile.Name,
+			Models: []noderec.ModelEntry{},
+		}
+		disc := NewDiscovery()
+		disc.AddManual(node)
+		p := testProxy(tc.profile, disc, 11435)
+
+		assert.Empty(t, candidateIDsForModel(p, tc.requestedModel),
+			"an empty stated inventory is an exclusion, never a silent defer")
+	})
+}
+
 // TestResolveCandidates_EmptyReverts: an empty priority list reverts to the
 // default stable ID order.
 func TestResolveCandidates_RevertsToDefaultOrderForEmptyPriority(t *testing.T) {
