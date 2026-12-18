@@ -25,7 +25,6 @@ func TestApplyLocalInfo_UpdatesOnlyHardware(t *testing.T) {
 		IdentityVerification: noderec.IdentityLocal, Trusted: true,
 		Name: "workstation", IP: "192.0.2.20", ClusterUUID: "principal",
 		Services:       map[noderec.ServiceKey]noderec.ServiceStatus{noderec.ServiceEngineManager: {Port: 14322}},
-		Models:         []string{"current-model"},
 		ModelsByEngine: map[string][]string{"ollama": {"current-model"}},
 		LoadedByEngine: map[string][]string{"ollama": {"current-model"}},
 		LastSeen:       1,
@@ -57,7 +56,6 @@ func TestDirectory_IdenticalPeerRefreshPreservesModelsAndTimestamp(t *testing.T)
 		GPUs:               []GPUInfo{{Name: "GPU", UtilizationPercent: 61}},
 		CPU:                &CPUInfo{Name: "CPU"},
 		Memory:             &MemoryInfo{TotalBytes: 1024},
-		Models:             []string{"current-model"},
 		ModelsByEngine:     map[string][]string{"ollama": {"current-model"}},
 		LoadedByEngine:     map[string][]string{"ollama": {"current-model"}},
 		DownloadedByEngine: map[string][]string{"vllm": {"downloaded-model"}},
@@ -70,7 +68,7 @@ func TestDirectory_IdenticalPeerRefreshPreservesModelsAndTimestamp(t *testing.T)
 	require.NoError(t, err)
 	var refreshed noderec.DirectoryNode
 	require.NoError(t, json.Unmarshal(body, &refreshed))
-	refreshed.Models, refreshed.ModelsByEngine, refreshed.LoadedByEngine = nil, nil, nil
+	refreshed.ModelsByEngine, refreshed.LoadedByEngine = nil, nil
 	refreshed.DownloadedByEngine = nil
 	refreshed.LastSeen = 0
 	_, discovered, changed := dir.promote("", refreshed)
@@ -93,7 +91,6 @@ func TestDirectory_PeerRefreshClearsModelsWhenSourceChanges(t *testing.T) {
 					noderec.ServiceNodeInfo:      {Port: 14318},
 					noderec.ServiceEngineManager: {Port: 14322},
 				},
-				Models:             []string{"old-model"},
 				ModelsByEngine:     map[string][]string{"ollama": {"old-model"}},
 				LoadedByEngine:     map[string][]string{"ollama": {"old-model"}},
 				DownloadedByEngine: map[string][]string{"vllm": {"old-download"}},
@@ -102,7 +99,7 @@ func TestDirectory_PeerRefreshClearsModelsWhenSourceChanges(t *testing.T) {
 			refreshed := old
 			refreshed.Services = maps.Clone(old.Services)
 			refreshed.IPs = slices.Clone(old.IPs)
-			refreshed.Models, refreshed.ModelsByEngine, refreshed.LoadedByEngine = nil, nil, nil
+			refreshed.ModelsByEngine, refreshed.LoadedByEngine = nil, nil
 			refreshed.DownloadedByEngine = nil
 			changeSource(&refreshed)
 
@@ -112,7 +109,6 @@ func TestDirectory_PeerRefreshClearsModelsWhenSourceChanges(t *testing.T) {
 			assert.True(t, changed)
 			current, present := dir.get(old.HostUUID)
 			require.True(t, present)
-			assert.Empty(t, current.Models)
 			assert.Empty(t, current.ModelsByEngine)
 			assert.Empty(t, current.LoadedByEngine)
 			assert.Empty(t, current.DownloadedByEngine)

@@ -2972,10 +2972,11 @@ func subscribedToNode(p engineProfile, n noderec.DirectoryNode) (Node, bool) {
 		TXT:         n.AddressTXT(),
 		IP:          n.IP,
 		ClusterUUID: n.ClusterUUID,
-		// Filter on this node's Ollama models only, not the cross-engine union, so
-		// a model that a dual-engine node serves solely via LM Studio isn't
-		// accepted as an Ollama owner here (falls back to the union for a peer
-		// that sends no attribution — see DirectoryNode.EngineModels).
+		// Filter on this node's Ollama models only, not any cross-engine answer
+		// (see DirectoryNode.EngineModels), so a model that a dual-engine node
+		// serves solely via LM Studio isn't accepted as an Ollama owner here.
+		// A record with neither attribution nor a stated inventory projects no
+		// names at all; the capacity record below is its own second voice.
 		Models: append([]string(nil), n.EngineModels(p.Name)...),
 		// This engine's capacity record, or nil when the node states nothing about
 		// this engine's capacity. Selected by the map key rather than by the
@@ -2983,8 +2984,9 @@ func subscribedToNode(p engineProfile, n noderec.DirectoryNode) (Node, bool) {
 		// otherwise relayed exactly as the peer stated it, so nil rows and an empty
 		// row list stay the two different claims they are. The rows inside it are
 		// what the owner gate reads; the name list above stays in place as the
-		// fallback for every case where the engine stated no inventory (ruling R35),
-		// so dual-engine attribution and its nil-map fallback keep working exactly
+		// deferral authority wherever the engine stated no inventory — every
+		// Ollama or LM Studio engine and every pre-capacity peer, permanently
+		// (ruling R35) — so dual-engine attribution keeps deciding owners exactly
 		// as before.
 		Capacity: engineCapacity(p, n),
 	}, true

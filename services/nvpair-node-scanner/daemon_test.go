@@ -277,7 +277,6 @@ func TestReloadIdentity_UsesClusterIdentityUUIDAndRemovesOldRecord(t *testing.T)
 	// The directory must contain the new UUID and no longer contain the old one.
 	node, present := d.dir.get("cluster-principal-Y")
 	require.True(t, present)
-	assert.Equal(t, []string{"retained-model"}, node.Models)
 	assert.Equal(t, map[string][]string{"ollama": {"retained-model"}}, node.ModelsByEngine)
 	assert.Equal(t, map[string][]string{"ollama": {}}, node.LoadedByEngine)
 	_, present = d.dir.get("scanner-minted-X")
@@ -824,7 +823,6 @@ func TestDiscovery_FetchesModelsAfterAuthentication(t *testing.T) {
 	<-done
 	node, ok := f.daemon.dir.get("2abc3d03-84cc-4e2f-85ca-c2eae6594e7d")
 	require.True(t, ok)
-	assert.Equal(t, response.Models, node.Models)
 	assert.Equal(t, response.ModelsByEngine, node.ModelsByEngine)
 	assert.Equal(t, response.LoadedByEngine, node.LoadedByEngine)
 }
@@ -1187,7 +1185,7 @@ func TestDiscovery_TrustChangesRestoreUnverifiedObservations(t *testing.T) {
 			assert.Equal(t, f.raw.ID, observation.Name)
 			assert.False(t, observation.Trusted)
 			assert.Empty(t, observation.GPUs)
-			assert.Empty(t, observation.Models)
+			assert.Empty(t, observation.ModelsByEngine)
 
 			// Directory state alone is insufficient: broker subscribers need the
 			// verified removal followed by the unverified discovery.
@@ -1374,7 +1372,7 @@ func TestDiscovery_DiscardsModelResponseAfterSavedCertificateReplacement(t *test
 	before, ok := f.daemon.dir.get("2abc3d03-84cc-4e2f-85ca-c2eae6594e7d")
 	require.True(t, ok)
 	require.True(t, before.Trusted)
-	require.Empty(t, before.Models)
+	require.Empty(t, before.ModelsByEngine)
 	var output bytes.Buffer
 	f.daemon.codec = NewCodec(&output)
 	unblock()
@@ -1386,7 +1384,6 @@ func TestDiscovery_DiscardsModelResponseAfterSavedCertificateReplacement(t *test
 	assert.Empty(t, output.Bytes())
 	require.True(t, f.daemon.refreshNodeModels(before))
 	after, _ = f.daemon.dir.get("2abc3d03-84cc-4e2f-85ca-c2eae6594e7d")
-	assert.Equal(t, response.Models, after.Models)
 	assert.Equal(t, response.ModelsByEngine, after.ModelsByEngine)
 	assert.Equal(t, response.LoadedByEngine, after.LoadedByEngine)
 }
@@ -1398,9 +1395,9 @@ func TestRefreshNodeModels_AcceptsPinnedPeersWithMultipleAddresses(t *testing.T)
 	f.info.Peer.Services[noderec.ServiceEngineManager] = port
 	f.info.Peer.Addresses = []string{"127.0.0.1", "127.0.0.2"}
 	type modelResponse struct {
-		Models []string `json:"models"`
+		ByEngine map[string][]string `json:"modelsByEngine"`
 	}
-	response := modelResponse{Models: []string{"reported-model"}}
+	response := modelResponse{ByEngine: map[string][]string{"ollama": {"reported-model"}}}
 	f.respond = func(w http.ResponseWriter, r *http.Request) bool {
 		if r.URL.Path != "/v1/models" {
 			return false
@@ -1416,7 +1413,7 @@ func TestRefreshNodeModels_AcceptsPinnedPeersWithMultipleAddresses(t *testing.T)
 
 	node, present := f.daemon.dir.get(peerUUID)
 	require.True(t, present)
-	assert.Equal(t, response.Models, node.Models)
+	assert.Equal(t, response.ByEngine, node.ModelsByEngine)
 }
 
 func TestDiscovery_DiscardsModelsAfterSecondaryAddressChanges(t *testing.T) {
@@ -1431,9 +1428,9 @@ func TestDiscovery_DiscardsModelsAfterSecondaryAddressChanges(t *testing.T) {
 			// Only the secondary address reaches this peer's server.
 			f.info.Peer.Addresses = []string{primaryAddress, "127.0.0.1"}
 			type modelResponse struct {
-				Models []string `json:"models"`
+				ByEngine map[string][]string `json:"modelsByEngine"`
 			}
-			response := modelResponse{Models: []string{"reported-model"}}
+			response := modelResponse{ByEngine: map[string][]string{"ollama": {"reported-model"}}}
 			f.respond = func(w http.ResponseWriter, r *http.Request) bool {
 				if r.URL.Path != "/v1/models" {
 					return false
@@ -1479,7 +1476,7 @@ func TestDiscovery_DiscardsModelsAfterSecondaryAddressChanges(t *testing.T) {
 			after, present := f.daemon.dir.get(peerUUID)
 			require.True(t, present)
 			if wantAccepted {
-				assert.Equal(t, response.Models, after.Models)
+				assert.Equal(t, response.ByEngine, after.ModelsByEngine)
 				return
 			}
 			assert.Equal(t, before, after)
@@ -1499,13 +1496,13 @@ func TestDiscovery_DiscardsQueuedModelsForChangedAddresses(t *testing.T) {
 	f.info.Peer.Services[noderec.ServiceEngineManager] = port
 	f.info.Peer.Addresses = []string{primaryAddress, "127.0.0.1"}
 	type modelResponse struct {
-		Models []string `json:"models"`
+		ByEngine map[string][]string `json:"modelsByEngine"`
 	}
 	f.respond = func(w http.ResponseWriter, r *http.Request) bool {
 		if r.URL.Path != "/v1/models" {
 			return false
 		}
-		assert.NoError(t, json.NewEncoder(w).Encode(modelResponse{Models: []string{"obsolete-model"}}))
+		assert.NoError(t, json.NewEncoder(w).Encode(modelResponse{ByEngine: map[string][]string{"ollama": {"obsolete-model"}}}))
 		return true
 	}
 	f.discover(t)
@@ -1536,7 +1533,7 @@ func TestDiscovery_DiscardsQueuedModelsAfterReadmission(t *testing.T) {
 		if r.URL.Path != "/v1/models" {
 			return false
 		}
-		assert.NoError(t, json.NewEncoder(w).Encode(modelInventoryResponse{Models: []string{"reported-model"}}))
+		assert.NoError(t, json.NewEncoder(w).Encode(modelInventoryResponse{ByEngine: map[string][]string{"ollama": {"reported-model"}}}))
 		return true
 	}
 	f.discover(t)

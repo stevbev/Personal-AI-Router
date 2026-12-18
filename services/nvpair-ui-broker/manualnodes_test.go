@@ -249,7 +249,7 @@ func TestManualToEnriched_ExcludesUnverifiedHardwareFromServiceRecords(t *testin
 
 	assert.Nil(t, node.Info)
 	assert.Equal(t, "manual:configured", node.HostUUID)
-	assert.Equal(t, []string{modelName}, node.Models)
+	assert.Equal(t, map[string][]string{"ollama": {modelName}}, node.ModelsByEngine)
 }
 
 // The initial probe can publish the same hardware in both node/updated and

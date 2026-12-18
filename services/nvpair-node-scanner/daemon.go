@@ -1352,7 +1352,6 @@ func (d *daemon) fetchModels(ip string, port int, clusterUUID string) (modelInve
 		return modelInventory{}, false
 	}
 	var body struct {
-		Models             []string             `json:"models"`
 		ModelsByEngine     map[string][]string  `json:"modelsByEngine"`
 		LoadedByEngine     map[string][]string  `json:"loadedByEngine"`
 		DownloadedByEngine map[string][]string  `json:"downloadedByEngine"`
@@ -1363,7 +1362,7 @@ func (d *daemon) fetchModels(ip string, port int, clusterUUID string) (modelInve
 		return modelInventory{}, false
 	}
 	inventory := modelInventory{
-		models: body.Models, byEngine: body.ModelsByEngine, loadedByEngine: body.LoadedByEngine,
+		byEngine: body.ModelsByEngine, loadedByEngine: body.LoadedByEngine,
 		downloadedByEngine: body.DownloadedByEngine, aliases: body.ModelAliases,
 	}
 	if scheme == "https" {

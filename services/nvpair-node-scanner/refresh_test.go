@@ -119,14 +119,13 @@ func TestRefresh_PopulatesInitialEmptyInventory(t *testing.T) {
 
 	require.True(t, d.refreshNodeModels(target), "initial empty inventory should report a change once populated")
 	got, _ := d.dir.get("peer-A")
-	assert.Equal(t, []string{"llama3:8b", "qwen:0.5b"}, got.Models, "Models")
 	assert.Equal(t, map[string][]string{"ollama": {"llama3:8b"}, "lmstudio": {"qwen:0.5b"}}, got.ModelsByEngine, "ModelsByEngine")
 }
 
 func TestRefreshModels_FallsBackToASecondPublishedAddress(t *testing.T) {
 	d := newRefreshTestDaemon()
 	_, port := startModelsStub(t, http.StatusOK, map[string]any{
-		"models": []string{"reachable-model"},
+		"modelsByEngine": map[string][]string{"ollama": {"reachable-model"}},
 	})
 	const peerUUID = "peer-multihomed-models"
 	target := noderec.DirectoryNode{
@@ -142,7 +141,7 @@ func TestRefreshModels_FallsBackToASecondPublishedAddress(t *testing.T) {
 
 	require.True(t, d.refreshNodeModels(target), "model inventory did not refresh through the second published address")
 	got, _ := d.dir.get(peerUUID)
-	require.Equal(t, []string{"reachable-model"}, got.Models, "Models")
+	require.Equal(t, map[string][]string{"ollama": {"reachable-model"}}, got.ModelsByEngine, "ModelsByEngine")
 }
 
 // The owned engine-manager listens on loopback while the directory advertises
@@ -160,13 +159,13 @@ func TestRefreshSelf_DialsLoopback(t *testing.T) {
 
 	require.True(t, d.refreshNodeModels(target), "self model refresh should converge via loopback despite an unreachable advertised LAN address")
 	got, _ := d.dir.get("88243a2a-3c28-4e75-8bc5-1e0e8ee9a928")
-	assert.Equal(t, []string{"llama3:8b"}, got.Models, "self Models")
+	assert.Equal(t, map[string][]string{"ollama": {"llama3:8b"}}, got.ModelsByEngine, "self ModelsByEngine")
 	assert.Equal(t, unreachableLAN, got.IP, "self IP (%v)", unreachableLAN)
 }
 
 // Publishing local services must not wait for an engine-manager read before
 // owned hardware notifications and subsequent IPC can proceed. The publication
-// must retain flat, per-engine, and loaded model inventories together.
+// must retain the per-engine and loaded model inventories together.
 func TestPublishSelf_UsesCachedModelsWithoutWaitingForHTTP(t *testing.T) {
 	d := newSelfTestDaemon("bc3b42fd-0371-4038-89ff-34eff3ef7305", "192.0.2.1")
 	blockReads := make(chan struct{})
@@ -218,7 +217,6 @@ func TestPublishSelf_UsesCachedModelsWithoutWaitingForHTTP(t *testing.T) {
 
 	node, present := d.dir.get("bc3b42fd-0371-4038-89ff-34eff3ef7305")
 	require.True(t, present)
-	assert.Equal(t, []string{"retained-model"}, node.Models)
 	assert.Equal(t, map[string][]string{"ollama": {"retained-model"}}, node.ModelsByEngine)
 	assert.Equal(t, map[string][]string{"ollama": {"retained-model"}, "lmstudio": {}}, node.LoadedByEngine)
 	select {
@@ -258,18 +256,16 @@ func TestRefreshModels_ReportsDownloadsAndDeletionsButNotUnchangedInventory(t *t
 	require.True(t, d.refreshNodeModels(target), "a delete should report a change")
 	assert.False(t, d.refreshNodeModels(target), "re-reading the same post-delete inventory should not report a change")
 	got, _ := d.dir.get("peer-B")
-	assert.Equal(t, []string{"a"}, got.Models, "final Models")
+	assert.Equal(t, map[string][]string{"ollama": {"a"}}, got.ModelsByEngine, "final ModelsByEngine")
 
 	// Deleting the final model carries an explicit empty per-engine inventory.
 	// It must clear the stale model once and then remain stable.
 	stub.set(http.StatusOK, map[string]any{
-		"models":         []string{},
 		"modelsByEngine": map[string][]string{"ollama": {}},
 	})
 	require.True(t, d.refreshNodeModels(target), "deleting the last model should report a change")
 	assert.False(t, d.refreshNodeModels(target), "re-reading the same explicit empty inventory should not report a change")
 	got, _ = d.dir.get("peer-B")
-	assert.Empty(t, got.Models, "Models after last delete")
 	assert.Equal(t, map[string][]string{"ollama": {}}, got.ModelsByEngine, "ModelsByEngine after last delete")
 }
 
@@ -289,7 +285,7 @@ func TestRefreshReorderOnly_IsNotAChange(t *testing.T) {
 	assert.False(t, d.refreshNodeModels(target), "a mere reordering of the same models should not report a change")
 }
 
-// A failed refresh preserves both flat and per-engine inventories.
+// A failed refresh preserves the per-engine inventories.
 func TestRefreshFetchFailure_RetainsInventory(t *testing.T) {
 	d := newRefreshTestDaemon()
 	stub, port := startModelsStub(t, http.StatusOK, map[string]any{
@@ -303,12 +299,13 @@ func TestRefreshFetchFailure_RetainsInventory(t *testing.T) {
 	stub.set(http.StatusInternalServerError, nil)
 	assert.False(t, d.refreshNodeModels(target), "a failed fetch should not report a change")
 	got, _ := d.dir.get("peer-C")
-	assert.Equal(t, []string{"keep-me"}, got.Models, "Models after failure")
 	assert.Equal(t, map[string][]string{"ollama": {"keep-me"}}, got.ModelsByEngine, "ModelsByEngine after failure")
 }
 
-// A peer may attribute fewer models to engines than it includes in the union.
-func TestRefreshModels_PreservesInventoryForUnreportedEngines(t *testing.T) {
+// A peer's per-engine map is stored exactly as attributed: a model no engine
+// key claims is not carried anywhere else, because the record keeps no
+// cross-engine union — what an engine does not attribute is not listed.
+func TestRefreshModels_RecordsOnlyWhatThePeerAttributes(t *testing.T) {
 	d := newRefreshTestDaemon()
 	_, port := startModelsStub(t, http.StatusOK, map[string]any{
 		"models":         []string{"x", "y"},
@@ -317,8 +314,7 @@ func TestRefreshModels_PreservesInventoryForUnreportedEngines(t *testing.T) {
 	target := seedEMNode(d, "peer-D", "127.0.0.1", port)
 	require.True(t, d.refreshNodeModels(target), "initial populate should report a change")
 	got, _ := d.dir.get("peer-D")
-	assert.Equal(t, []string{"x", "y"}, got.Models, "Models")
-	assert.Equal(t, map[string][]string{"ollama": {"x"}}, got.ModelsByEngine, "ModelsByEngine")
+	assert.Equal(t, map[string][]string{"ollama": {"x"}}, got.ModelsByEngine)
 }
 
 // The same model fetch supplies the peer's installed and loaded inventories.
@@ -502,7 +498,7 @@ func TestRefreshModels_ConcurrentAuthenticatedPeers(t *testing.T) {
 			}
 			entered <- struct{}{}
 			<-release
-			inventory := modelInventoryResponse{Models: []string{"m"}}
+			inventory := modelInventoryResponse{ByEngine: map[string][]string{"ollama": {"m"}}}
 			assert.NoError(t, json.NewEncoder(w).Encode(inventory))
 			return true
 		}
@@ -524,18 +520,18 @@ func TestRefreshModels_ConcurrentAuthenticatedPeers(t *testing.T) {
 	}
 	for _, uuid := range []string{"8f990228-f327-4f91-801b-ca34b9fb1352", "3931123f-59bb-48f3-885f-0c589f79685f"} {
 		node, _ := first.daemon.dir.get(uuid)
-		assert.Equal(t, []string{"m"}, node.Models, "peer %s", uuid)
+		assert.Equal(t, map[string][]string{"ollama": {"m"}}, node.ModelsByEngine, "peer %s", uuid)
 	}
 }
 
 type modelInventoryResponse struct {
-	Models []string `json:"models"`
+	ByEngine map[string][]string `json:"modelsByEngine"`
 }
 
 func TestApplyModels_DoesNotRestoreRemovedNode(t *testing.T) {
 	d := newDirectory()
 
-	_, changed, ok := d.applyModels("ghost", "127.0.0.1", 14322, modelInventory{models: []string{"a"}})
+	_, changed, ok := d.applyModels("ghost", "127.0.0.1", 14322, modelInventory{byEngine: map[string][]string{"ollama": {"a"}}})
 	assert.False(t, ok)
 	assert.False(t, changed)
 	_, present := d.get("ghost")
@@ -547,19 +543,19 @@ func TestApplyModels_RejectsChangedEndpoint(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			d := newDirectory()
 			d.upsert(noderec.DirectoryNode{
-				HostUUID: "peer-E",
-				IP:       "10.0.0.9",
-				Services: map[noderec.ServiceKey]noderec.ServiceStatus{noderec.ServiceEngineManager: {Port: 14322}},
-				Models:   []string{"old"},
+				HostUUID:       "peer-E",
+				IP:             "10.0.0.9",
+				Services:       map[noderec.ServiceKey]noderec.ServiceStatus{noderec.ServiceEngineManager: {Port: 14322}},
+				ModelsByEngine: map[string][]string{"ollama": {"old"}},
 			})
 
-			_, changed, ok := d.applyModels("peer-E", ip, port, modelInventory{models: []string{"new"}})
+			_, changed, ok := d.applyModels("peer-E", ip, port, modelInventory{byEngine: map[string][]string{"ollama": {"new"}}})
 
 			assert.False(t, ok)
 			assert.False(t, changed)
 			node, present := d.get("peer-E")
 			require.True(t, present)
-			assert.Equal(t, []string{"old"}, node.Models)
+			assert.Equal(t, map[string][]string{"ollama": {"old"}}, node.ModelsByEngine)
 		})
 	}
 	test("address changes", "127.0.0.1", 14322)

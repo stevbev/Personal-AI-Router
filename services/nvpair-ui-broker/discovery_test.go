@@ -124,7 +124,7 @@ func TestDiscoveryStore_PreservesHardwareAgeAcrossModelUpdates(t *testing.T) {
 	}, observedAt)
 	require.True(t, ok)
 
-	node.Models = []string{"new model"}
+	node.ModelsByEngine = map[string][]string{"ollama": {"new model"}}
 
 	store.Upsert(node, sourceScanner)
 
@@ -133,7 +133,7 @@ func TestDiscoveryStore_PreservesHardwareAgeAcrossModelUpdates(t *testing.T) {
 	afterRead := time.Now()
 	require.Len(t, snapshot, 1)
 	require.NotNil(t, snapshot[0].Info)
-	assert.Equal(t, []string{"new model"}, snapshot[0].Models)
+	assert.Equal(t, map[string][]string{"ollama": {"new model"}}, snapshot[0].ModelsByEngine)
 	assert.Equal(t, []GPUInfo{{Name: "GPU"}}, snapshot[0].Info.GPUs)
 	assert.Equal(t, observedAt.UnixMilli(), snapshot[0].Info.ObservedAt)
 
@@ -225,7 +225,8 @@ func TestDiscoveryStore_FillsMissingScannerHardwareFromMatchingManualRecord(t *t
 	store.Upsert(EnrichedNode{
 		ID: "scanner", HostUUID: "f8fe68b4-c4cb-4197-8fa9-c8bbd45f144e", DiscoveryRecordID: "pin:peer",
 		IdentityVerification: noderec.IdentityPinned, Trusted: true,
-		Addresses: []string{"192.0.2.20"}, Port: 14318, Models: []string{"scanner model"},
+		Addresses: []string{"192.0.2.20"}, Port: 14318,
+		ModelsByEngine: map[string][]string{"ollama": {"scanner model"}},
 	}, sourceScanner)
 	observedAt := time.Now().Add(-3 * time.Second)
 	store.Upsert(manualToEnriched(manualNodeStatus{
@@ -245,7 +246,7 @@ func TestDiscoveryStore_FillsMissingScannerHardwareFromMatchingManualRecord(t *t
 	assert.Equal(t, "f8fe68b4-c4cb-4197-8fa9-c8bbd45f144e", nodes[0].HostUUID)
 	assert.Equal(t, "192.0.2.20", nodes[0].IPAddress)
 	assert.Equal(t, 14318, nodes[0].Port)
-	assert.Equal(t, []string{"scanner model"}, nodes[0].Models)
+	assert.Equal(t, map[string][]string{"ollama": {"scanner model"}}, nodes[0].ModelsByEngine)
 
 	require.NotNil(t, nodes[0].Info)
 	assert.Equal(t, []GPUInfo{{Name: "manual GPU"}}, nodes[0].Info.GPUs)
@@ -255,7 +256,7 @@ func TestDiscoveryStore_FillsMissingScannerHardwareFromMatchingManualRecord(t *t
 	// Display fallback must not supply the scheduler with full hardware.
 	scheduling := store.SchedulingSnapshot()
 	require.Len(t, scheduling, 1)
-	assert.Equal(t, []string{"scanner model"}, scheduling[0].Models)
+	assert.Equal(t, map[string][]string{"ollama": {"scanner model"}}, scheduling[0].ModelsByEngine)
 	assert.Nil(t, scheduling[0].Info)
 }
 
@@ -789,7 +790,6 @@ func TestDiscoveryStore_CarriesEveryModelListFromTheScanner(t *testing.T) {
 		Trusted:              true,
 		HostUUID:             "2abc3d03-84cc-4e2f-85ca-c2eae6594e7d",
 		Name:                 "f8fe68b4-c4cb-4197-8fa9-c8bbd45f144e",
-		Models:               []string{"qwen-api"},
 		ModelsByEngine:       map[string][]string{"vllm": {"qwen-api"}},
 		LoadedByEngine:       map[string][]string{"vllm": {"Qwen/Qwen3.5-4B"}},
 		DownloadedByEngine:   map[string][]string{"vllm": {"Qwen/Qwen3.5-4B", "mistralai/Ministral-3-3B-Instruct-2512"}},
@@ -797,7 +797,6 @@ func TestDiscoveryStore_CarriesEveryModelListFromTheScanner(t *testing.T) {
 
 	snap := s.Snapshot()
 	require.Len(t, snap, 1)
-	assert.Equal(t, []string{"qwen-api"}, snap[0].Models)
 	assert.Equal(t, map[string][]string{"vllm": {"qwen-api"}}, snap[0].ModelsByEngine)
 	assert.Equal(t, map[string][]string{"vllm": {"Qwen/Qwen3.5-4B"}}, snap[0].LoadedByEngine)
 	assert.Equal(t, map[string][]string{"vllm": {"Qwen/Qwen3.5-4B", "mistralai/Ministral-3-3B-Instruct-2512"}}, snap[0].DownloadedByEngine)

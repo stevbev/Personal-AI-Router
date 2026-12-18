@@ -77,10 +77,10 @@ func TestNodeInfo_PeerMetadataIsOptionalOnTheWire(t *testing.T) {
 	test("peer node inventory", &PeerMetadata{Name: "workstation", Addresses: []string{"192.0.2.20"}, Services: map[ServiceKey]int{ServiceNodeInfo: 14318}})
 }
 
-func TestEngineModels_PrefersPerEngineInventoryAndFallsBackToLegacyModels(t *testing.T) {
-	// Attribution present: each engine gets exactly its own list, never the union.
+func TestEngineModels_PrefersStatedCapacityRowsThenPerEngineAttribution(t *testing.T) {
+	// Attribution present: each engine gets exactly its own list, never a
+	// cross-engine union.
 	attributed := DirectoryNode{
-		Models: []string{"a", "b", "c"},
 		ModelsByEngine: map[string][]string{
 			"ollama":   {"a", "b"},
 			"lmstudio": {"c"},
@@ -93,10 +93,39 @@ func TestEngineModels_PrefersPerEngineInventoryAndFallsBackToLegacyModels(t *tes
 	// NOT the cross-engine union (the whole point of per-engine attribution).
 	assert.Empty(t, attributed.EngineModels("llamacpp"), "EngineModels(missing engine, attribution present)")
 
-	// No attribution at all (pre-attribution / mixed-version peer): fall back to
-	// the flat union so a single-engine consumer doesn't regress to no inventory.
-	legacy := DirectoryNode{Models: []string{"a", "b", "c"}}
-	assert.Equal(t, []string{"a", "b", "c"}, legacy.EngineModels("ollama"), "EngineModels with nil ModelsByEngine")
+	// A capacity record that states its inventory is the engine's answer even
+	// where the name lists disagree: rows win, including a stated empty
+	// inventory, which is the engine saying it serves nothing.
+	stated := DirectoryNode{
+		ModelsByEngine: map[string][]string{"ollama": {"stale-a"}},
+		CapacityByEngine: map[string]EngineCapacity{
+			"ollama": {Engine: "ollama", Models: []ModelEntry{{Name: "row-a", Loaded: true}}},
+		},
+	}
+	assert.Equal(t, []string{"row-a"}, stated.EngineModels("ollama"))
+	statedEmpty := DirectoryNode{
+		ModelsByEngine: map[string][]string{"ollama": {"stale-a"}},
+		CapacityByEngine: map[string]EngineCapacity{
+			"ollama": {Engine: "ollama", Models: []ModelEntry{}},
+		},
+	}
+	assert.Empty(t, statedEmpty.EngineModels("ollama"), `"models":[] is the engine's stated "serves nothing"`)
+
+	// A record that states no inventory (Models nil — a failed read, or an
+	// engine with no capacity surface) defers to attribution: ruling R35's
+	// "not read" is not an exclusion.
+	unread := DirectoryNode{
+		ModelsByEngine: map[string][]string{"ollama": {"kept-a"}},
+		CapacityByEngine: map[string]EngineCapacity{
+			"ollama": {Engine: "ollama", SlotsTotal: capacityPtr(4)},
+		},
+	}
+	assert.Equal(t, []string{"kept-a"}, unread.EngineModels("ollama"))
+
+	// Neither attribution nor a stated inventory answers: there is nothing to
+	// report. The former flat-union fallback carried no per-engine claim and
+	// described only peers predating attribution itself.
+	assert.Empty(t, DirectoryNode{}.EngineModels("ollama"))
 }
 
 func TestParseTXT_ExtractsNodeIdentityAndServices(t *testing.T) {
@@ -231,7 +260,6 @@ func TestDirectoryNode_EqualsComparesValues(t *testing.T) {
 		GPUs:               []GPUInfo{{Name: "GPU", VramBytes: 1024}},
 		CPU:                &CPUInfo{Name: "CPU", Cores: 8},
 		Memory:             &MemoryInfo{TotalBytes: 4096},
-		Models:             []string{"model-a"},
 		ModelsByEngine:     map[string][]string{"ollama": {"model-a"}},
 		LoadedByEngine:     map[string][]string{"ollama": {"model-a"}},
 		DownloadedByEngine: map[string][]string{"vllm": {"downloaded-model"}},
@@ -257,7 +285,6 @@ func TestDirectoryNode_EqualsDistinguishesRecordChanges(t *testing.T) {
 	}
 	test("verification changes", DirectoryNode{IdentityVerification: IdentityUnverified}, DirectoryNode{IdentityVerification: IdentityPinned})
 	test("address order changes", DirectoryNode{IPs: []string{"192.0.2.20", "192.0.2.21"}}, DirectoryNode{IPs: []string{"192.0.2.21", "192.0.2.20"}})
-	test("model list changes", DirectoryNode{Models: []string{"model-a"}}, DirectoryNode{Models: []string{"model-b"}})
 	test("model attribution changes", DirectoryNode{ModelsByEngine: map[string][]string{"ollama": {"model-a"}}}, DirectoryNode{ModelsByEngine: map[string][]string{"lmstudio": {"model-a"}}})
 	test("loaded models change", DirectoryNode{LoadedByEngine: map[string][]string{"ollama": {"model-a"}}}, DirectoryNode{LoadedByEngine: map[string][]string{"ollama": {"model-b"}}})
 	test("downloaded models change", DirectoryNode{DownloadedByEngine: map[string][]string{"vllm": {"model-a"}}}, DirectoryNode{DownloadedByEngine: map[string][]string{"vllm": {"model-b"}}})
@@ -305,7 +332,6 @@ func TestDirectoryNode_EqualsDistinguishesAbsentAndEmptyValues(t *testing.T) {
 	test("GPUs", DirectoryNode{}, DirectoryNode{GPUs: []GPUInfo{}})
 	test("CPU", DirectoryNode{}, DirectoryNode{CPU: &CPUInfo{}})
 	test("memory", DirectoryNode{}, DirectoryNode{Memory: &MemoryInfo{}})
-	test("models", DirectoryNode{}, DirectoryNode{Models: []string{}})
 	test("models by engine", DirectoryNode{}, DirectoryNode{ModelsByEngine: map[string][]string{}})
 	test("loaded models by engine", DirectoryNode{}, DirectoryNode{LoadedByEngine: map[string][]string{}})
 	test("downloaded models by engine", DirectoryNode{}, DirectoryNode{DownloadedByEngine: map[string][]string{}})

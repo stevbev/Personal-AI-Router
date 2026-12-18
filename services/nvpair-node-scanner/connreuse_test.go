@@ -48,7 +48,9 @@ func TestModelsClient_ReusesPeerConnections(t *testing.T) {
 			http.Error(w, "forbidden", http.StatusForbidden)
 			return
 		}
-		assert.NoError(t, json.NewEncoder(w).Encode(map[string]any{"models": []string{"m"}}))
+		assert.NoError(t, json.NewEncoder(w).Encode(map[string]any{
+			"modelsByEngine": map[string][]string{"ollama": {"m"}},
+		}))
 	})
 	ts := httptest.NewUnstartedServer(mux)
 	ts.Config.ConnState = func(_ net.Conn, state http.ConnState) {
@@ -73,7 +75,7 @@ func TestModelsClient_ReusesPeerConnections(t *testing.T) {
 	for i := range rounds {
 		inventory, ok := d.fetchModels("localhost", port, "5088aeab-21ea-4eec-8df5-75e2f4fa017b")
 		require.True(t, ok, "round %d", i)
-		assert.Equal(t, []string{"m"}, inventory.models, "round %d", i)
+		assert.Equal(t, map[string][]string{"ollama": {"m"}}, inventory.byEngine, "round %d", i)
 	}
 
 	mu.Lock()

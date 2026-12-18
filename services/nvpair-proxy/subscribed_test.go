@@ -101,7 +101,7 @@ func TestSubscribedToNode_ProjectsDiscoveryFields(t *testing.T) {
 			HostUUID:             hostUUID,
 			Name:                 "host-a",
 			IP:                   address,
-			Models:               []string{modelName},
+			ModelsByEngine:       map[string][]string{tc.profile.Name: {modelName}},
 			Services: map[noderec.ServiceKey]noderec.ServiceStatus{
 				tc.profile.DiscoveryService: {Port: tc.profile.FacadePort},
 			},
@@ -112,6 +112,17 @@ func TestSubscribedToNode_ProjectsDiscoveryFields(t *testing.T) {
 		require.Equal(t, tc.profile.FacadePort, got.Port, "unexpected projection (%v)", got)
 		require.Equal(t, address, got.IP, "unexpected projection (%v)", got)
 		require.Equal(t, []string{modelName}, got.Models, "unexpected projection (%v)", got)
+
+		// A record with neither attribution nor a stated inventory carries no
+		// per-engine claim at all, so the projection carries none either. Every
+		// supported release attributes models per engine; this is what a peer
+		// predating attribution itself projects, and nothing on the wire can
+		// resurrect a cross-engine name for it.
+		unattributed := withService
+		unattributed.ModelsByEngine = nil
+		got, ok = subscribedToNode(tc.profile, unattributed)
+		require.True(t, ok, "an unattributed record still routes to its engine endpoint")
+		assert.Nil(t, got.Models, "no attribution and no stated inventory project no name list")
 
 		noIP := withService
 		noIP.IP = ""
@@ -156,7 +167,6 @@ func TestSubscribedToNode_ProjectsDiscoveryFields(t *testing.T) {
 			HostUUID:             "c31483af-5b20-4681-8e9f-435911b72271",
 			Name:                 "host-d",
 			IP:                   "10.0.0.7",
-			Models:               []string{ownModel, otherModel},
 			ModelsByEngine: map[string][]string{
 				tc.profile.Name: {ownModel},
 				other.Name:      {otherModel},

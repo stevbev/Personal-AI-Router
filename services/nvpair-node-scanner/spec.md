@@ -442,8 +442,9 @@ the engine is stopped, for example `{"downloadedByEngine":{"vllm":["Qwen/Qwen3.5
 
 Scanner compares model lists without depending on their order. A present engine entry
 with an empty list reports no models for that engine; a missing entry means
-no inventory was supplied for it. Omitted per-engine maps leave the combined
-model list available without supplying per-engine details.
+no inventory was supplied for it. The record keeps no engine-agnostic combined
+model list: an engine neither attributed nor stated by a capacity record simply
+lists nothing.
 
 Hardware and model updates preserve each other's fields. Scanner accepts a result
 into records or caches only while the target record, the service's address and port,

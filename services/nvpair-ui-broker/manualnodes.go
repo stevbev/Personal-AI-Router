@@ -261,7 +261,6 @@ func manualToEnriched(s manualNodeStatus, receivedAt time.Time) EnrichedNode {
 		HostUUID:             hostUUID,
 		Host:                 s.Address,
 		Port:                 s.NodeInfoPort,
-		Models:               mergeModels(s.OllamaModels, s.LMStudioModels),
 		ModelsByEngine:       manualModelsByEngine(s),
 	}
 	if s.IdentityVerification == noderec.IdentityPinned {
@@ -311,25 +310,6 @@ func manualModelsByEngine(s manualNodeStatus) map[string][]string {
 		return nil
 	}
 	return byEngine
-}
-
-// mergeModels unions per-engine model lists into one de-duplicated,
-// order-preserving slice, so a manual node surfaces its models on
-// AvailableNode.models the same way a discovered node does. Manual nodes are
-// probed directly by nvpair-manual-nodes (models arrive on the status), rather than
-// enriched over engine-manager's em HTTP endpoint like discovered nodes.
-func mergeModels(lists ...[]string) []string {
-	seen := map[string]bool{}
-	var out []string
-	for _, l := range lists {
-		for _, m := range l {
-			if m != "" && !seen[m] {
-				seen[m] = true
-				out = append(out, m)
-			}
-		}
-	}
-	return out
 }
 
 // proxyManualNode is the node/add-manual payload the broker hands

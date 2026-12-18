@@ -101,16 +101,13 @@ type AvailableNode struct {
 	// a cluster-uuid), independent of whether we are paired with it. A client
 	// uses it to suppress an invite that an already-clustered peer would reject.
 	Clustered bool `json:"clustered,omitempty"`
-	// Models is the node's advertised model list, enriched by the daemon from the
-	// peer's engine-manager /v1/models endpoint (models-http). Omitted when the
-	// node advertises no engines or none are running.
-	Models []string `json:"models,omitempty"`
-	// ModelsByEngine attributes Models to the engine that serves each model,
-	// keyed by engine-manager engine name (e.g. "ollama", "lmstudio"). Additive:
-	// Models stays the flat de-duplicated union for consumers that only need the
-	// node-level set; this is the per-engine breakdown a consumer needs to show a
-	// remote node's models under the correct engine (the UI's engine card).
-	// Omitted when no engine reports models.
+	// ModelsByEngine attributes the node's models to the engine that serves
+	// each model, keyed by engine-manager engine name (e.g. "ollama",
+	// "lmstudio"). It is the deferral answer for engines whose capacity record
+	// states no inventory — every engine on a pre-capacity peer, and Ollama or
+	// LM Studio permanently (ruling R35) — so the per-engine name lists keep
+	// traveling to clients beside the records that outrank them. Omitted when
+	// no engine reports models.
 	ModelsByEngine map[string][]string `json:"modelsByEngine,omitempty"`
 	// LoadedByEngine names the models currently resident in memory per engine
 	// (normally a subset of ModelsByEngine), enriched by the daemon from the

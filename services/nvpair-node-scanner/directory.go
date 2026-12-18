@@ -126,7 +126,7 @@ func (d *directory) promote(candidateID string, n noderec.DirectoryNode) (remove
 	old, present := d.nodes[n.HostUUID]
 	if present {
 		if sameModelSource(old, n) {
-			n.Models, n.ModelsByEngine, n.LoadedByEngine = old.Models, old.ModelsByEngine, old.LoadedByEngine
+			n.ModelsByEngine, n.LoadedByEngine = old.ModelsByEngine, old.LoadedByEngine
 			n.DownloadedByEngine = old.DownloadedByEngine
 			n.Aliases = old.Aliases
 			// Capacity arrives from that same endpoint on its own 2 s fetch,
@@ -255,8 +255,7 @@ func (d *directory) applyModels(hostUUID, ip string, emPort int, inventory model
 	if !has || n.IP != ip || em.Port != emPort {
 		return n, false, false
 	}
-	if sameStringSet(n.Models, inventory.models) &&
-		sameByEngine(n.ModelsByEngine, inventory.byEngine) &&
+	if sameByEngine(n.ModelsByEngine, inventory.byEngine) &&
 		sameByEngine(n.LoadedByEngine, inventory.loadedByEngine) &&
 		sameByEngine(n.DownloadedByEngine, inventory.downloadedByEngine) &&
 		sameAliases(n.Aliases, inventory.aliases) {

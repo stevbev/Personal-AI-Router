@@ -60,13 +60,13 @@ type EnrichedNode struct {
 	// a client suppress an invite that would be rejected by an already-clustered
 	// peer.
 	Clustered bool `json:"clustered,omitempty"`
-	// Models is the node's model list, enriched by the daemon from the peer's
-	// engine-manager /v1/models endpoint (models-http).
-	Models []string `json:"models,omitempty"`
-	// ModelsByEngine attributes Models to the engine serving each model, keyed by
-	// engine-manager engine name (e.g. "ollama", "lmstudio"). Additive alongside
-	// the flat Models union; carried through to AvailableNode for per-engine
-	// consumers.
+	// ModelsByEngine attributes the node's models to the engine serving each
+	// one, keyed by engine-manager engine name (e.g. "ollama", "lmstudio"),
+	// enriched by the daemon from the peer's engine-manager /v1/models
+	// endpoint. Carried through to AvailableNode for per-engine consumers; it
+	// is the deferral answer wherever a capacity record states no inventory
+	// (ruling R35), so it keeps traveling for as long as a peer can lack a
+	// capacity reader.
 	ModelsByEngine map[string][]string `json:"modelsByEngine,omitempty"`
 	// LoadedByEngine names the models currently resident in memory per engine
 	// (normally a subset of ModelsByEngine), enriched by the daemon from the
@@ -115,7 +115,6 @@ func directoryToEnriched(n noderec.DirectoryNode) EnrichedNode {
 		TXT:                  txt,
 		Trusted:              n.Trusted,
 		Clustered:            n.Clustered(),
-		Models:               n.Models,
 		ModelsByEngine:       n.ModelsByEngine,
 		LoadedByEngine:       n.LoadedByEngine,
 		DownloadedByEngine:   n.DownloadedByEngine,
@@ -461,7 +460,6 @@ func (sn storedNode) toAvailable(includeHardware bool) AvailableNode {
 		LastSeen:             sn.lastSeen.Unix(),
 		Trusted:              n.Trusted && n.IdentityVerification != noderec.IdentityUnverified,
 		Clustered:            n.Clustered,
-		Models:               n.Models,
 		ModelsByEngine:       n.ModelsByEngine,
 		LoadedByEngine:       n.LoadedByEngine,
 		DownloadedByEngine:   n.DownloadedByEngine,

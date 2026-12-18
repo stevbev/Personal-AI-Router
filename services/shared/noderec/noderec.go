@@ -26,7 +26,8 @@
 //   - Engine-manager serves model lists at em /v1/models, keeping lists that
 //     can exceed the DNS per-string limit out of TXT. Scanner reads the owned
 //     engine-manager over loopback HTTP and verified peers over pinned mTLS,
-//     then adds the accepted inventory to DirectoryNode.Models.
+//     then adds the accepted inventory to the per-engine fields it keeps:
+//     ModelsByEngine, LoadedByEngine, DownloadedByEngine, and Aliases.
 package noderec
 
 import (
@@ -675,17 +676,23 @@ type DirectoryNode struct {
 	GPUs        []GPUInfo                    `json:"gpus,omitempty"`
 	CPU         *CPUInfo                     `json:"cpu,omitempty"`
 	Memory      *MemoryInfo                  `json:"memory,omitempty"`
-	Models      []string                     `json:"models,omitempty"` // enriched from engine-manager's em /v1/models
 	// ModelsByEngine attributes the enriched model list to the engine that
 	// serves each model, keyed by engine-manager engine name (e.g. "ollama",
-	// "lmstudio"). Models is the flat de-duplicated union of these lists and is
-	// retained unchanged for consumers that only need the node-level set (e.g.
-	// the proxies' model-owner routing); ModelsByEngine is the additive, opt-in
-	// attribution a per-engine consumer (the UI's engine card) needs. Enriched
-	// from engine-manager's em /v1/models modelsByEngine field. A present engine
-	// key with [] means its inventory was successfully queried and is empty; a
-	// missing key means it was not running/queryable. Omitted when no engine
-	// inventory was successfully reported.
+	// "lmstudio"). Enriched from engine-manager's em /v1/models modelsByEngine
+	// field. A present engine key with [] means its inventory was successfully
+	// queried and is empty; a missing key means it was not running/queryable.
+	// Omitted when no engine inventory was successfully reported. These
+	// per-engine name lists are the deferral authority wherever a capacity
+	// record states nothing: an Ollama or LM Studio engine has no capacity
+	// reader at all (so its record carries no rows permanently), every engine
+	// on a pre-capacity peer has no record, and an inventory read that failed
+	// says "not read" rather than "serves nothing" (ruling R35's deferral rows
+	// — mixed-version compatibility for as long as such a peer can join, not a
+	// legacy path). A record that does state an inventory wins outright; see
+	// EngineModels. The former flat `models` union beside these lists carried
+	// no per-engine attribution, could contradict an authoritative empty
+	// read, and was consulted only for peers predating attribution itself;
+	// it is deleted, and every supported release sends attribution.
 	ModelsByEngine map[string][]string `json:"modelsByEngine,omitempty"`
 	// LoadedByEngine names the models currently resident in memory on this node,
 	// per engine (normally a subset of ModelsByEngine). Enriched from
@@ -711,10 +718,12 @@ type DirectoryNode struct {
 	// never a merge. An engine key present means its record was read; a missing
 	// key means it was not read or the engine is not queryable. Within a present
 	// record, Models [] means the inventory was read and serves nothing, and a
-	// nil pointer means the counter was not reported, never zero. Until the
-	// inventories migrate (it is their eventual home), the legacy per-engine
-	// fields above keep traveling beside it on their own cadence as their own
-	// fields. Omitted when no engine reports a record.
+	// nil pointer means the counter was not reported, never zero. Where a
+	// record states an inventory it is the engine's self-statement and the
+	// only answer — EngineModels consults nothing else — and where it states
+	// none, the per-engine name lists above answer for as long as any peer can
+	// lack a reader or a record (ruling R35). Omitted when no engine reports a
+	// record.
 	CapacityByEngine map[string]EngineCapacity `json:"capacityByEngine,omitempty"`
 	// Aliases are the cluster model aliases configured on the node announcing
 	// this one: caller-side synonyms for another model's wire name. They ride
@@ -773,7 +782,6 @@ func (n DirectoryNode) Equals(other DirectoryNode) bool {
 		(n.CPU == nil || n.CPU.Name == other.CPU.Name && n.CPU.Cores == other.CPU.Cores) &&
 		(n.Memory == nil) == (other.Memory == nil) &&
 		(n.Memory == nil || n.Memory.TotalBytes == other.Memory.TotalBytes) &&
-		equalSlice(n.Models, other.Models) &&
 		(n.ModelsByEngine == nil) == (other.ModelsByEngine == nil) &&
 		maps.EqualFunc(n.ModelsByEngine, other.ModelsByEngine, equalSlice[string]) &&
 		(n.LoadedByEngine == nil) == (other.LoadedByEngine == nil) &&
@@ -831,20 +839,31 @@ func (n DirectoryNode) HasService(s ServiceKey) bool {
 }
 
 // EngineModels returns the models a single engine serves on this node, by
-// engine-manager engine name (e.g. "ollama", "lmstudio"). It prefers the
-// per-engine attribution in ModelsByEngine so a consumer that reasons about one
-// engine (a proxy ranking model owners for its own engine, or the UI's engine
-// card) never conflates another engine's models. When the node carries
-// attribution but no entry for this engine, that engine authoritatively serves
-// nothing and the result is empty — NOT the cross-engine union. Only when the
-// node carries no attribution at all (ModelsByEngine nil — a pre-attribution or
-// mixed-version peer) does it fall back to the flat Models union, so a consumer
-// never regresses to "no inventory" against an older peer.
+// engine-manager engine name (e.g. "ollama", "lmstudio"). A capacity record
+// that states its inventory (Models non-nil, ruling R35) is the engine's own
+// self-statement and the whole answer — its rows are consulted before the
+// name lists, and a model absent from a stated inventory is served by no
+// means. Otherwise the per-engine attribution in ModelsByEngine answers, so a
+// consumer that reasons about one engine never conflates another engine's
+// models, and a present engine key with an empty list still means that engine
+// serves nothing — the result is empty, NOT a cross-engine union. When the
+// node carries neither rows nor attribution there is nothing to report: the
+// flat cross-engine union that used to stand behind this fallback described
+// no engine in particular and was only ever consulted for a peer predating
+// the attribution beside it, and attribution has been on the wire in every
+// supported release since.
 func (n DirectoryNode) EngineModels(engine string) []string {
+	if capacity, ok := n.CapacityByEngine[engine]; ok && capacity.Models != nil {
+		names := make([]string, 0, len(capacity.Models))
+		for _, entry := range capacity.Models {
+			names = append(names, entry.Name)
+		}
+		return names
+	}
 	if n.ModelsByEngine != nil {
 		return n.ModelsByEngine[engine]
 	}
-	return n.Models
+	return nil
 }
 
 // SubscribeParams filters a subscription to nodes advertising any of the listed
