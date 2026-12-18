@@ -292,7 +292,6 @@ func newNodeDetail(client *rpc.Client, node nodeRow) *nodeDetail {
 	// A remote node's models are already in the discovery snapshot the broker
 	// enriched, so the list is populated before any request completes.
 	d.models = modelsResult{
-		Models:             node.models,
 		ModelsByEngine:     node.modelsByEngine,
 		LoadedByEngine:     node.loadedByEngine,
 		DownloadedByEngine: node.downloadedByEngine,
@@ -441,7 +440,7 @@ func (d *nodeDetail) followNode(row nodeRow, found bool) {
 		d.node = row
 		if d.remote() {
 			d.models = modelsResult{
-				Models: row.models, ModelsByEngine: row.modelsByEngine,
+				ModelsByEngine:     row.modelsByEngine,
 				LoadedByEngine:     row.loadedByEngine,
 				DownloadedByEngine: row.downloadedByEngine,
 			}
@@ -2083,32 +2082,25 @@ func (d *nodeDetail) refreshModels() {
 		}
 	}
 
-	// A node can report models without saying which engine serves each one —
-	// noderec documents the unattributed case as live, for a peer that predates
-	// attribution or is running a different version. Building rows only from the
-	// per-engine map showed those nodes as having no models at all, and the
-	// empty-state hint then blamed a stopped engine for what is a data-shape
-	// difference. Fall back to the flat union rather than regressing to nothing.
-	if len(d.modelRows) == 0 && len(d.models.Models) > 0 {
-		models := append([]string(nil), d.models.Models...)
-		slices.Sort(models)
-		for _, m := range models {
-			d.modelRows = append(d.modelRows, detailModelRow{model: m})
-		}
-	}
-
+	// There is no fallback below this ladder. A flat cross-engine union used to
+	// stand here and fill in a node whose per-engine maps were silent, and that
+	// is precisely the case a stated-empty capacity record creates: the engine
+	// says "I serve nothing" on its fast clock while a slower name sweep still
+	// carries yesterday's model, and the union resurrected the old name beside a
+	// screen that had just rendered the authoritative empty. A model that is
+	// neither in a stated inventory nor attributed to an engine is not served
+	// by any means this record can name, so the list stays empty until the
+	// engine or the sweep says otherwise.
 	rows := make([]table.Row, 0, len(d.modelRows))
 	for _, r := range d.modelRows {
-		engine := d.engineLabel(r.engine)
-		if r.engine == "" {
-			// The node reported the model but not which engine serves it.
-			engine = "unknown"
-		}
+		// Every row sits under an engine: the ladder above only builds rows
+		// while iterating a named engine, and a model no engine can claim
+		// never reaches a row at all.
 		loaded := "?"
 		if r.loadKnown {
 			loaded = yesNo(r.loaded)
 		}
-		rows = append(rows, table.Row{r.model, engine, loaded})
+		rows = append(rows, table.Row{r.model, d.engineLabel(r.engine), loaded})
 	}
 	// Put the cursor back on whatever was highlighted. This list is sorted and
 	// rebuilt wholesale on every engine:models-changed and every discovery

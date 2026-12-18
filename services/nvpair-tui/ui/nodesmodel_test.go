@@ -174,12 +174,12 @@ func TestMerge_DeduplicatesAcrossFeeds(t *testing.T) {
 	const manualID = "m1"
 	rows := mergeNodes(nodeFeeds{
 		discovered: []availableNode{{
-			HostUUID:  hostUUID,
-			Name:      hostName,
-			IPAddress: address,
-			LastSeen:  seenAgo(time.Second),
-			Trusted:   true,
-			Models:    []string{"llama3.2", "qwen3"},
+			HostUUID:       hostUUID,
+			Name:           hostName,
+			IPAddress:      address,
+			LastSeen:       seenAgo(time.Second),
+			Trusted:        true,
+			ModelsByEngine: map[string][]string{"ollama": {"llama3.2", "qwen3"}},
 		}},
 		members: []clusterNode{{
 			NodeUUID: hostUUID,
@@ -385,18 +385,16 @@ func intPtr(v int) *int { return &v }
 // model the node advertises, exactly as the old name list said it was (ruling
 // R41 made the rows the engine's full statement), and hiding slot counts says
 // nothing about listing models. A record carrying only counters (vLLM, which
-// has no per-model rows) falls back to that engine's name list, and the flat
-// union — present here with a deliberately wrong size — never decides a count
-// while per-engine truth is on the wire.
+// has no per-model rows) falls back to that engine's name list. The record
+// carries no cross-engine union at all, so an engine neither stated nor
+// attributed can only add zero to the count.
 func TestNodeRow_ModelCountCountsDistinctModelsFromCapacityRecords(t *testing.T) {
 	rows := mergeNodes(nodeFeeds{
 		discovered: []availableNode{{
-			HostUUID:  "peer",
-			Name:      "peer-host",
-			IPAddress: "10.0.0.2",
-			Port:      14318,
-			// A stale flat summary, wrong-sized on purpose.
-			Models:         []string{"served"},
+			HostUUID:       "peer",
+			Name:           "peer-host",
+			IPAddress:      "10.0.0.2",
+			Port:           14318,
 			ModelsByEngine: map[string][]string{"vllm": {"served"}, "ollama": {"cold.gguf"}},
 			CapacityByEngine: map[string]noderec.EngineCapacity{
 				"llamacpp": {
@@ -415,4 +413,31 @@ func TestNodeRow_ModelCountCountsDistinctModelsFromCapacityRecords(t *testing.T)
 	// hot.gguf and cold.gguf from the rows, served from the vLLM name list;
 	// ollama's cold.gguf is the same model name again and must not double-count.
 	assert.Equal(t, 3, findRow(t, rows, "peer-host").modelCount())
+}
+
+// TestNodeRow_ModelCount_ListsNothingWhenTheRecordStatesEmpty is the count
+// half of the authoritative-empty guarantee: the Nodes list and the detail
+// screen must tell the same story. A stated-empty inventory outranks every
+// slower field — the served-name sweep, the loaded list, and the disk
+// inventory are all seeded with stale names here — and the flat union that
+// used to stand behind the count no longer exists anywhere to resurrect a
+// model the engine has disowned.
+func TestNodeRow_ModelCount_ListsNothingWhenTheRecordStatesEmpty(t *testing.T) {
+	rows := mergeNodes(nodeFeeds{
+		discovered: []availableNode{{
+			HostUUID:           "peer",
+			Name:               "peer-host",
+			IPAddress:          "10.0.0.3",
+			Port:               14318,
+			ModelsByEngine:     map[string][]string{"llamacpp": {"stale.gguf"}},
+			LoadedByEngine:     map[string][]string{"llamacpp": {"stale.gguf"}},
+			DownloadedByEngine: map[string][]string{"llamacpp": {"gone.gguf"}},
+			CapacityByEngine: map[string]noderec.EngineCapacity{
+				"llamacpp": {Engine: "llamacpp", Models: []noderec.ModelEntry{}},
+			},
+		}},
+	})
+
+	assert.Equal(t, 0, findRow(t, rows, "peer-host").modelCount(),
+		`"models":[] states the engine serves nothing; no slower field may outvote it`)
 }

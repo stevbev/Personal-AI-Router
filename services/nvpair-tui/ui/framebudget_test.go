@@ -159,7 +159,7 @@ func TestNodeDetail_NeverOverflowsItsBudget(t *testing.T) {
 		for i := range models {
 			models[i] = "model-" + string(rune('a'+i%26))
 		}
-		d.models = modelsResult{Models: models, ModelsByEngine: map[string][]string{"ollama": models}}
+		d.models = modelsResult{ModelsByEngine: map[string][]string{"ollama": models}}
 		d.SetSize(w, budget)
 		d.refreshEngines()
 		d.refreshModels()
@@ -575,7 +575,7 @@ func TestNodeDetail_StaysInBudgetWhenShort(t *testing.T) {
 		for i := range models {
 			models[i] = "model-" + string(rune('a'+i))
 		}
-		d.models = modelsResult{Models: models, ModelsByEngine: map[string][]string{"ollama": models}}
+		d.models = modelsResult{ModelsByEngine: map[string][]string{"ollama": models}}
 		d.SetSize(w, budget)
 		d.refreshEngines()
 		d.refreshModels()

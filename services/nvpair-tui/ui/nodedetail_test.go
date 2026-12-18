@@ -92,16 +92,16 @@ func remoteDetail() *nodeDetail {
 func TestRemoteDetail_FollowsDiscoveryModels(t *testing.T) {
 	v := newNodesView(nil)
 	v.SetSize(100, 30)
-	peer := availableNode{HostUUID: "peer", Name: "peer-host", Models: []string{"old-model"}}
+	peer := availableNode{HostUUID: "peer", Name: "peer-host",
+		ModelsByEngine: map[string][]string{"ollama": {"old-model"}}}
 	v.Update(discoveryPush(t, peer))
 	v.openDetail()
 	require.NotNil(t, v.detail)
 
-	peer.Models = []string{"old-model", "new-model"}
 	peer.ModelsByEngine = map[string][]string{"ollama": {"old-model", "new-model"}}
 	v.Update(discoveryPush(t, peer))
 
-	require.Len(t, v.detail.models.Models, 2)
+	require.Len(t, v.detail.models.ModelsByEngine["ollama"], 2)
 	assert.Contains(t, v.View(), "new-model")
 }
 
@@ -110,18 +110,19 @@ func TestRemoteDetail_FollowsDiscoveryModels(t *testing.T) {
 func TestRemoteDetail_IgnoresOtherNodesDiscovery(t *testing.T) {
 	v := newNodesView(nil)
 	v.SetSize(100, 30)
-	peer := availableNode{HostUUID: "peer", Name: "peer-host", Models: []string{"mine"}}
+	peer := availableNode{HostUUID: "peer", Name: "peer-host",
+		ModelsByEngine: map[string][]string{"ollama": {"mine"}}}
 	v.Update(discoveryPush(t, peer))
 	v.openDetail()
 	require.NotNil(t, v.detail)
 
 	v.Update(discoveryPush(t, peer, availableNode{
-		HostUUID: "somebody-else",
-		Name:     "other-host",
-		Models:   []string{"theirs"},
+		HostUUID:       "somebody-else",
+		Name:           "other-host",
+		ModelsByEngine: map[string][]string{"ollama": {"theirs"}},
 	}))
 
-	assert.Equal(t, []string{"mine"}, v.detail.models.Models)
+	assert.Equal(t, []string{"mine"}, v.detail.models.ModelsByEngine["ollama"])
 }
 
 // TestUnreportedLoadStateIsUnknown is the regression guard for "not loaded"
@@ -206,7 +207,15 @@ func TestNodeDetail_ResidencyComesFromCapacityEntriesNotTheNameLists(t *testing.
 	t.Run("a record read as serving nothing lists nothing", func(t *testing.T) {
 		// The 502-cell of the gate's decision table: an empty list is the
 		// engine's own read statement, and treating it as silence would keep
-		// the stale name-list rows alive.
+		// the stale name-list rows alive. Every slower field carries a stale
+		// name on purpose, and none may resurrect one: the served list, the
+		// loaded list, and the disk inventory are all seeded here, and there
+		// is no longer a flat union anywhere on the wire to fall back to.
+		d.models = modelsResult{
+			ModelsByEngine:     map[string][]string{engine: {"stale.gguf"}},
+			LoadedByEngine:     map[string][]string{engine: {"stale.gguf"}},
+			DownloadedByEngine: map[string][]string{engine: {"gone.gguf"}},
+		}
 		d.node.capacityByEngine = map[string]noderec.EngineCapacity{
 			engine: {Engine: engine, Models: []noderec.ModelEntry{}},
 		}
@@ -245,7 +254,6 @@ func TestRemoteDetail_KeepsTheDownloadedModelsOfAStoppedVLLMPeer(t *testing.T) {
 func TestModelRows_MarkTheCachedModelLoadedWhenVLLMServesItUnderAnAlias(t *testing.T) {
 	d := localDetail()
 	d.models = modelsResult{
-		Models:             []string{"qwen-api"},
 		ModelsByEngine:     map[string][]string{"vllm": {"qwen-api"}},
 		LoadedByEngine:     map[string][]string{"vllm": {"Qwen/Qwen3.5-4B"}},
 		DownloadedByEngine: map[string][]string{"vllm": {"Qwen/Qwen3.5-4B", "mistralai/Ministral-3-3B-Instruct-2512"}},
@@ -300,16 +308,19 @@ func TestLocalDetail_IgnoresDiscoveryModels(t *testing.T) {
 	v.openDetail()
 	require.NotNil(t, v.detail)
 	d := v.detail
-	d.models = modelsResult{Models: []string{"authoritative"}}
+	d.models = modelsResult{ModelsByEngine: map[string][]string{"llamacpp": {"authoritative"}}}
 	d.refreshModels()
 
 	v.Update(discoveryPush(t, availableNode{
-		HostUUID: "self",
-		Name:     "this-host",
-		Models:   []string{"stale-summary"},
+		HostUUID:       "self",
+		Name:           "this-host",
+		ModelsByEngine: map[string][]string{"ollama": {"stale-summary"}},
 	}))
 
-	assert.Equal(t, []string{"authoritative"}, d.models.Models, "local detail took models from discovery")
+	assert.Equal(t, []string{"authoritative"}, d.models.ModelsByEngine["llamacpp"],
+		"local detail kept the engine:models inventory")
+	assert.NotContains(t, d.models.ModelsByEngine["ollama"], "stale-summary",
+		"local detail must not take models from discovery")
 }
 
 // TestLocalDetail_ResidencyFollowsCapacityThroughDiscovery pins that this
@@ -2052,7 +2063,7 @@ func TestHiddenLists_IgnoreTheirActionKeys(t *testing.T) {
 	d := localDetail()
 	d.engines = []engineStatus{{Engine: "ollama", DisplayName: "Ollama", Installed: true, Running: true}}
 	models := []string{"model-a", "model-b", "model-c"}
-	d.models = modelsResult{Models: models, ModelsByEngine: map[string][]string{"ollama": models}}
+	d.models = modelsResult{ModelsByEngine: map[string][]string{"ollama": models}}
 	d.refreshEngines()
 	d.refreshModels()
 
@@ -2283,7 +2294,7 @@ func TestDetail_ResizesWhenHardwareArrives(t *testing.T) {
 	for i := range models {
 		models[i] = "model-" + string(rune('a'+i%26))
 	}
-	d.models = modelsResult{Models: models, ModelsByEngine: map[string][]string{"ollama": models}}
+	d.models = modelsResult{ModelsByEngine: map[string][]string{"ollama": models}}
 	d.SetSize(100, budget)
 	d.refreshEngines()
 	d.refreshModels()

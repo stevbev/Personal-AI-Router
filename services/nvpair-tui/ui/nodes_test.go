@@ -281,8 +281,8 @@ func TestNodesView_FollowsManualPromotionAfterLateEntryAssociation(t *testing.T)
 		HostUUID: "host", DiscoveryRecordID: "peer:host",
 		IdentityVerification: noderec.IdentityPinned, Name: "lab",
 		IPAddress: "192.0.2.10", Port: 14318, Trusted: true,
-		Models: []string{"peer-model"}, ModelsByEngine: map[string][]string{"ollama": {"peer-model"}},
-		Info: &noderec.NodeInfo{HostUUID: "host", GPUs: []noderec.GPUInfo{{Name: "Verified GPU"}}},
+		ModelsByEngine: map[string][]string{"ollama": {"peer-model"}},
+		Info:           &noderec.NodeInfo{HostUUID: "host", GPUs: []noderec.GPUInfo{{Name: "Verified GPU"}}},
 	}))
 
 	assert.Equal(t, []string{"entry"}, v.detail.node.manualIDs)
@@ -290,7 +290,7 @@ func TestNodesView_FollowsManualPromotionAfterLateEntryAssociation(t *testing.T)
 	assert.Equal(t, membershipMember, v.detail.node.membership)
 	assert.Contains(t, v.View(), "Verified GPU")
 	assert.NotContains(t, v.View(), "Preview GPU")
-	assert.Equal(t, []string{"peer-model"}, v.detail.models.Models)
+	assert.Equal(t, []string{"peer-model"}, v.detail.models.ModelsByEngine["ollama"])
 }
 
 // UI ticks preserve receipt time. A new hardware event replaces it, so the

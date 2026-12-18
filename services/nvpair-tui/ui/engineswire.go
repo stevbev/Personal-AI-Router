@@ -51,8 +51,9 @@ func (e engineStatus) label() string {
 // so a client never has to poll to know what is loaded. DownloadedByEngine is
 // the disk inventory, including while stopped. RequestableByEngine is broker
 // loader capability and is intentionally ignored here; it is not residency.
+// The wire's flat `models` union is decoded nowhere: every consumer here
+// reasons per engine, and a list that attributes nothing describes no engine.
 type modelsResult struct {
-	Models             []string            `json:"models"`
 	ModelsByEngine     map[string][]string `json:"modelsByEngine"`
 	LoadedByEngine     map[string][]string `json:"loadedByEngine"`
 	DownloadedByEngine map[string][]string `json:"downloadedByEngine"`

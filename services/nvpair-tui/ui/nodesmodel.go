@@ -126,7 +126,6 @@ type nodeRow struct {
 	info           *noderec.NodeInfo
 	infoReceivedAt time.Time
 
-	models             []string
 	modelsByEngine     map[string][]string
 	loadedByEngine     map[string][]string
 	downloadedByEngine map[string][]string
@@ -148,8 +147,9 @@ type nodeRow struct {
 // the old name lists and R41 keeps it in the rows, and the display limit here
 // hides slot counts, not listed models. A node whose engines carry no rows —
 // Ollama and LM Studio permanently, every engine on a pre-capacity peer — is
-// counted from the per-engine lists; only a node with no attribution at all
-// falls back to the flat union.
+// counted from the per-engine lists; a node with neither rows nor attribution
+// advertises nothing, because the directory keeps no cross-engine union to
+// count instead.
 func (n nodeRow) modelCount() int {
 	engines := make(map[string]struct{}, len(n.capacityByEngine)+len(n.modelsByEngine))
 	for engine := range n.capacityByEngine {
@@ -158,10 +158,7 @@ func (n nodeRow) modelCount() int {
 	for engine := range n.modelsByEngine {
 		engines[engine] = struct{}{}
 	}
-	if len(engines) == 0 {
-		return len(n.models)
-	}
-	seen := make(map[string]struct{}, len(n.models))
+	seen := make(map[string]struct{}, len(engines))
 	for engine := range engines {
 		for _, name := range n.engineModelNames(engine) {
 			seen[name] = struct{}{}
@@ -173,10 +170,11 @@ func (n nodeRow) modelCount() int {
 // engineModelNames is one engine's model list under the exclusive ladder: the
 // capacity rows when the record states its inventory (Models non-nil), the
 // per-engine name list otherwise — a missing key there means this engine
-// serves nothing, NOT the cross-engine union — and the flat union only when
-// the node carries no attribution at all. Within a present record, Models nil
-// means "not read" and defers; an empty list is the engine's authoritative
-// "serves nothing" and does not (ruling R35's table).
+// serves nothing, NOT a cross-engine answer. Within a present record, Models
+// nil means "not read" and defers; an empty list is the engine's authoritative
+// "serves nothing" and does not (ruling R35's table). There is no union
+// behind the ladder: the record keeps no cross-engine list, so an engine
+// that neither states rows nor is attributed simply has nothing to report.
 func (n nodeRow) engineModelNames(engine string) []string {
 	if record, ok := n.capacityByEngine[engine]; ok && record.Models != nil {
 		names := make([]string, 0, len(record.Models))
@@ -185,10 +183,7 @@ func (n nodeRow) engineModelNames(engine string) []string {
 		}
 		return names
 	}
-	if n.modelsByEngine != nil {
-		return n.modelsByEngine[engine]
-	}
-	return n.models
+	return n.modelsByEngine[engine]
 }
 
 // sameCapacityConfig reports whether two per-engine capacity maps state the
@@ -237,7 +232,6 @@ func mergeNodes(in nodeFeeds) []nodeRow {
 		row.address = d.IPAddress
 		row.addresses = candidateAddresses(d)
 		row.port = d.Port
-		row.models = d.Models
 		row.modelsByEngine = d.ModelsByEngine
 		row.loadedByEngine = d.LoadedByEngine
 		row.downloadedByEngine = d.DownloadedByEngine
