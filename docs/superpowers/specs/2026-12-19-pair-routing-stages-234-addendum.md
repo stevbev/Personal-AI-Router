@@ -65,8 +65,8 @@ and the SDD ledger; T14-* IDs refer to it)
    exactly the signal the later stages need, and Class A already carries
    `loaded`.
 5. **`observedPeakPair` is unbounded until proxy restart** (ledger OBL-32).
-   Stage 2 makes observed peaks load-bearing (they stand in where no ceiling
-   exists), so **bound or rotate them before stage 2's checkpoint**.
+   Bound it before stage 2's checkpoint as an idle-TTL drop (resolution 4.1);
+   peaks stay advisory and proxy-local — they never become a scheduler input.
 6. **Measurement plumbing first**: fold the baseline's log-tabulation parser
    into `scripts/` (OBL-31) as stage 2's first task — every checkpoint,
    including §8's dispatch-distribution metric, depends on it.
@@ -89,8 +89,12 @@ predicted-seconds (curve `[MY CALL]`); never-empty rule kept verbatim;
 saturated** (unknown ceiling still waits; release-intent bullet required);
 Class A event wake on `engine:models-changed` for peer-visible residency;
 amendment-1 timeout primitive; amendment-4 keepalive-from-cache;
-amendment-5 peak-pair bound; OBL-31 parser; per-key `schedulerwire`
-snapshot identity (stage-1 plan marked it stage 2).
+amendment-5 peak-pair bound as an idle TTL (advisory only per 4.1);
+OBL-31 parser; per-key `schedulerwire` snapshot identity (stage-1 plan
+marked it stage 2); provider key `(nodeID, engine, nativeName)` plus
+manual/discovered dedupe **before** the per-key ledger (resolution 4.5);
+OBL-20 scanner-emit fix off `peerMu` (resolution 4.3); generation-scoped
+`saturated` + `retryAfter` fields on the priority frame (resolution 4.4).
 **Checkpoint 1**: §8 dispatch distribution + 429/502 counts + wasted
 dispatch rate on the updated cluster.
 
@@ -128,7 +132,75 @@ pagination — **resolves the user's "availability endpoint" ask inside this
 branch**; **[OPEN] token UX: proposal — read-only token shown once in
 Settings → Service with rotate/revoke, no network exposure.**
 
-## 4. What the builder still must not do
+## 4. Builder-check resolutions (coordinator's calls, 2026-12-19)
+
+A builder check against spec+addendum surfaced nine questions; five were
+decidable here and are settled as follows. The remaining four (cross-engine
+model identity, engine capacity coverage, the availability endpoint's shape,
+and checkpoint evidence policy) are requester decisions recorded in §5.
+
+4.1 **`observedPeak` is advisory, proxy-local, never a ceiling.** It never
+counts as a *known* ceiling for the §6.9 429 gate and gets no proxy→broker→
+scheduler path in this branch. Unknown-ceiling owners stay unconstrained by
+the scheduler **per spec** (§6.3 unknown-ceiling policy) — so amendment 2's
+claim about M8 narrows honestly: stage 2's scheduler constraint fixes the
+spread across *known-ceiling* owners only. A peak of 0 (fresh restart) means
+unconstrained, never blackholed. The unbounded-growth fix is an idle TTL drop
+(entries untouched for one hour); a live peak never rotates out.
+
+4.2 **Amendment 1 splits into two primitives; no new bound where capacity is
+unknown.** (i) *Capacity reads*: per-model proxied reads get a bounded
+timeout with **row-granular staleness** — one hung `/slots?model=` ages that
+model's row toward unknown; the sweep publishes the other rows normally. The
+"failed sweep publishes nothing" whole-sweep behavior is retained for
+connection-level failure only. (ii) *Inference attempts*: the discriminator
+is the Class A counter set. On a **known-ceiling** node reporting free slots
+but returning zero bytes, silence past `T = max(45 s, 4 × rolling TTFB for
+that node+model)` fails the attempt and stamps the genuine-unresponsive
+cooldown (§6.11(1) forbids the stamp only for *known-saturated* nodes —
+silent-and-empty is exactly the no-response evidence the demotion is for).
+On **unknown-ceiling** nodes nothing changes: the existing 180 s
+first-content cap plus failover governs, because a cold load genuinely
+cannot be told from a queue wait from outside the engine, and §6.9 requires
+waiting. F1's client-facing harm shrinks via 4.4's backpressure and honest
+changelog instead of a blind bound.
+
+4.3 **The shipped single 2 s directory channel IS the §6.4 transport.**
+Stage 1's implementation (ceilings and counters on the directory channel,
+delivered to proxy/TUI/scheduler, receipt-time aging) supersedes the spec's
+two-channel split; building the second channel now would be a redundant
+subsystem. Spec §6.4/§5 Class-A/B wording is restated accordingly: stage 3's
+"Class B fetch" task shrinks to *carrying the new facts* (KV-cache usage,
+`enabled/awaiting_model/serving_model` for C1–C4) on the existing channel.
+Consequence accepted: **OBL-20 becomes stage-2 work** — the scanner must stop
+emitting capacity into a synchronous stdio write while holding `peerMu`, now
+that the cadence is 2 s per node.
+
+4.4 **The 429 is the scheduler's decision, executed by the proxy.** The
+scheduler is the only process holding both the owner set and ceilings, so the
+per-`(engine, model)` priority frame gains two generation-scoped fields
+(§6.5.1 rules apply): `saturated` (true only when *every* owner has a known
+ceiling and zero free slots — unknown never implies saturated) and a
+`retryAfter` hint. The proxy 429s only on that marker and echoes the hint in
+`Retry-After`; stage 2's hint is `queue_depth × default_service_time` with
+`default_service_time` a small engine-class table [MY CALL], refined from
+observed service time once stage 3's estimates exist. No hardcoded `"1"`
+survives.
+
+4.5 **The `(nodeID, engine, nativeName)` provider key and manual/discovered
+dedupe land in stage 2, before the per-key ledger.** §6.2.1 calls it worth
+adopting regardless, and owner counts are load-bearing the moment stage 2
+mints per-key reservations and the `saturated` marker — a manual entry
+shadowing a discovered record double-counts one GPU and can make "every
+owner full" true about half-empty hardware (anti-goal #1 by a side door).
+
+## 5. Requester decisions from the builder check
+
+Pending: the four open items (cross-engine identity scope, engine capacity
+coverage, availability endpoint shape, checkpoint evidence policy) will be
+recorded here verbatim when the requester answers them.
+
+## 6. What the builder still must not do
 
 - No PAIR-managed queue (§6.9.1 decided; reopen conditions only).
 - No deletion of the three name maps (R35 permanent).
