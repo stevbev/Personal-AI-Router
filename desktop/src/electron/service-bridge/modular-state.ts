@@ -613,7 +613,7 @@ function pendingEngineOpIdleTimeoutMs(status: EngineProcessStatus): number {
  * residency comes from the rows' `loaded` flag alone and the name lists are
  * not consulted — the ladder is exclusive so the same model can never be
  * called resident and idle inside one render. Otherwise the
- * `ModularNode.loadedByEngine` name list (enriched from the backend's
+ * `ModularNode.loadedByEngine` name list (enriched from the engine's
  * per-engine `loadedByEngine`, whose keys use the engine-manager's spelling)
  * answers — which is the dominant path, since Ollama and LM Studio have no
  * rows at all.
@@ -2365,12 +2365,12 @@ class ModularBridgeState {
     }
 
     /**
-     * Attribution a node's model list to one proxy engine. An engine whose
+     * Attributing a node's model list to one proxy engine. An engine whose
      * capacity record states its inventory is read entirely from the rows —
      * that is the whole precedence of the gate's decision table (ruling R35):
      * a record with rows is authoritative, `models: null` means not read and
      * defers, and an empty list is the engine's stated "serves nothing". With
-     * no stated inventory, the backend's per-engine breakdown
+     * no stated inventory, the engine's per-engine breakdown
      * (`AvailableNode.modelsByEngine`) is authoritative when present, so a
      * dual-engine node attributes each model to the engine that serves it, and
      * a missing engine key means that engine serves nothing. The ladder is
