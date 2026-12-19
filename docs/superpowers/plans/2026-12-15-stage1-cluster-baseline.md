@@ -53,7 +53,8 @@ cannot, because the cluster could not produce the state.
 
 **Negative finding F1 (rolling-upgrade hazard, corrected after peer-log
 root-cause):** a burst against the two-owner model produced correct
-capacity-aware *routing* — the hub admitted 4 (its slot ceiling) and forwarded
+least-in-flight *routing* across the two advertising owners — the hub kept
+four attempts local and forwarded
 4 to canopus — but every request the old-build peer held went to a
 client-visible hang. canopus's ingress logs prove the requests **arrived and
 were forwarded to its local engine** (`cluster ingress upstream error
@@ -63,7 +64,7 @@ throughout. Later tests completed via the same path: one request **200 in
 2.6 s**, one **200 after 71.9 s**, one never within 120 s. The failure class
 is therefore *not* transport (new→old mTLS forwarding is verified working) but
 the **old-build owner's cold/slow engine with no telemetry**: with no capacity
-map, the hub cannot exclude the peer, cannot see saturation or wake state, and
+map, the hub cannot exclude the peer, cannot see its load or wake state, and
 waits silently while the engine holds the connection. Stage-2 sizing must
 assume deferral-regime owners are latency-capable by hundreds of ms to
 tens-of-seconds-or-worse, with no signal to gate on.
@@ -83,7 +84,8 @@ tens-of-seconds-or-worse, with no signal to gate on.
   2.6–72+ s; a responsive two-owner share needs both nodes current, and the
   run stopped before updates. The distribution decision machinery is proven;
   steady-state share and per-owner ttfb percentiles are not.
-- **Peak vs ceiling**: hub-side `observedPeak` map tracked concurrency per
+- **Peak vs ceiling**: hub-side `observedPeak` map (reporting only — no
+  gating ships this stage) tracked concurrency per
   owner correctly — `arcturus peak=1`, `canopus peak=2` for the test model,
   both within `slotsTotal=4`; `cooling=null`, `reservations=[]` throughout;
   **no peak-above-ceiling events** (the stage-1 bug tripwire) observed. The
@@ -146,7 +148,10 @@ confirmed the model never left memory. Therefore:
 
 Stage 1's load-bearing claims held on hardware: capacity rows arrive fresh and
 complete from reporting engines; the owner gate prefers capacity-backed
-evidence and defers correctly to name lists; saturation admits up to ceiling;
+evidence and defers correctly to name lists; the in-flight ledger balances
+owners and `observedPeak` reports concurrency per owner honestly — but
+capacity-gated admission is stage 2 by plan (OBL-27), so nothing in stage 1
+filters on ceilings;
 rejections are honest and counted; no queue was observed anywhere. The two
 open evidence gaps are both cluster-limited, not code-suspect: a clean
 two-owner dispatch-share (needs both owners current) and cold-row emission
