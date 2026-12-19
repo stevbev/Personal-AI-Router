@@ -2085,9 +2085,12 @@ func (f *facade) handleHTTP(w http.ResponseWriter, r *http.Request) {
 
 // resolveCandidates returns the ordered list of nodes to try for the current
 // request. A model-bearing request first filters a request-local node copy to
-// advertised owners. A user-selected eligible node then leads, followed by
-// scheduler priority and stable ID fallback. The failover loop walks the
-// resulting owner list until a node returns a usable response.
+// advertised owners. A manual entry and the discovered record of the same
+// machine then collapse to one candidate — the manual entry's, because the
+// operator authored its address — so routing sees one provider per machine.
+// A user-selected eligible node then leads, followed by scheduler priority and
+// stable ID fallback. The failover loop walks the resulting owner list until a
+// node returns a usable response.
 //
 // A node that resolves to this proxy's own listen address is dropped
 // (self-forward guard): with the proxy on Ollama's default :11434, a
@@ -2127,15 +2130,29 @@ func (f *facade) resolveCandidates(model string) []candidate {
 	slices.SortFunc(nodes, func(a, b Node) int {
 		return cmp.Compare(a.ID, b.ID)
 	})
-	byID := make(map[string]Node, len(nodes))
+	// Collapse manual/discovered twins before the fan-out: the same machine can
+	// reach this proxy twice — once as the user's manual entry, once as its
+	// discovered record — and routing must see one provider, not two. One
+	// candidate per provider identity survives, in stage-1 order.
+	nodes, twinAliases := collapseProviderTwins(nodes, f.discovery.IsManual)
+	byID := make(map[string]Node, len(nodes)+len(twinAliases))
 	for _, n := range nodes {
 		byID[n.ID] = n
 	}
+	// A dropped twin's ID keeps resolving to the surviving candidate. The
+	// scheduler's priority list, a user's node selection, and the node/* events
+	// already emitted are keyed by IDs this proxy announced — including the
+	// dropped twin's — so without the alias a priority entry for it would
+	// silently stop leading and a selection of it would stop working.
+	for aliasID, survivor := range twinAliases {
+		byID[aliasID] = survivor
+	}
 
 	out := make([]candidate, 0, len(nodes))
-	// Dedup by resolved backend host: the same physical node can appear under two
-	// IDs (e.g. a manually-added entry and its relay-discovered record), and
-	// routing to the same Ollama twice is wasteful.
+	// Dedup by resolved backend host: providers the identity collapse above
+	// kept apart (distinct IDs, distinct host UUIDs) can still resolve to the
+	// same backend host:port — two manual entries aimed at one machine, say —
+	// and routing to the same Ollama twice is wasteful.
 	seenHost := make(map[string]bool, len(nodes))
 	// placed tracks node IDs already considered so the priority-ordered and
 	// fallback passes don't reconsider one (scheduler ordering).
@@ -2240,6 +2257,53 @@ func (f *facade) resolveCandidates(model string) []candidate {
 	// placement readable has to have just been read or shaped here.
 	p.logRoutingSnapshotIfDue()
 	return out
+}
+
+// collapseProviderTwins reduces a stage-1-ordered node set to one node per
+// provider identity (providerIdentity), keeping the survivors in their input
+// order. A manual entry and the discovered record of the same machine are one
+// provider to routing and to the owner counting that reads capacity; letting
+// both through would count one machine twice.
+//
+// The survivor is the manual entry when the set holds one: the operator
+// authored its address, and it is the address the user meant when they added
+// the node. Otherwise the higher ID wins — a deterministic tie-break for two
+// records of like provenance, which cannot be told apart any other way.
+//
+// aliases maps every dropped node's ID to its surviving set-mate, so IDs the
+// outside world already knows keep resolving to the surviving candidate.
+func collapseProviderTwins(nodes []Node, isManual func(string) bool) ([]Node, map[string]Node) {
+	survivor := make(map[string]Node, len(nodes))
+	for _, n := range nodes {
+		id := providerIdentity(n)
+		prev, ok := survivor[id]
+		if ok && !twinBeats(n, prev, isManual) {
+			continue
+		}
+		survivor[id] = n
+	}
+	survivors := make([]Node, 0, len(nodes))
+	aliases := make(map[string]Node)
+	for _, n := range nodes {
+		if kept := survivor[providerIdentity(n)]; kept.ID == n.ID {
+			survivors = append(survivors, n)
+		} else {
+			aliases[n.ID] = kept
+		}
+	}
+	return survivors, aliases
+}
+
+// twinBeats reports whether a takes its identity's group from b: a manual
+// entry always beats a discovered record, and two records of like provenance
+// are ordered by ID, highest first, so the choice never depends on map
+// iteration order.
+func twinBeats(a, b Node, isManual func(string) bool) bool {
+	aManual, bManual := isManual(a.ID), isManual(b.ID)
+	if aManual != bManual {
+		return aManual
+	}
+	return a.ID > b.ID
 }
 
 // candidateIDList names the candidates in dispatch order. The resolved debug
@@ -2959,11 +3023,14 @@ func subscribedToNode(p engineProfile, n noderec.DirectoryNode) (Node, bool) {
 	// value, so routing survives a PC rename and never conflates two same-named
 	// machines. Host stays the hostname (display / dial name). A relay
 	// DirectoryNode always carries a hostUuid (the scanner guarantees it at the
-	// browse boundary), so there is no name fallback here.
+	// browse boundary), so there is no name fallback here. The same value is
+	// also stamped into the explicit HostUUID field, so providerIdentity reads
+	// the identity itself rather than depending on the ID's convention.
 	return Node{
-		ID:   n.HostUUID,
-		Host: n.Name,
-		Port: svc.Port,
+		ID:       n.HostUUID,
+		HostUUID: n.HostUUID,
+		Host:     n.Name,
+		Port:     svc.Port,
 		// The node's whole ranked address list, not just its canonical one: a
 		// multi-homed peer's best address from its own vantage point may be a
 		// direct-connect link this host cannot reach, and routing needs somewhere

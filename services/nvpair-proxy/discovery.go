@@ -35,7 +35,17 @@ type Node struct {
 	// Local is set only by the broker-owned local inventory projection, never by JSON.
 	Local bool `json:"-"`
 
-	ID        string   `json:"id"`
+	ID string `json:"id"`
+	// HostUUID is the stable per-host UUID of the machine this node runs on —
+	// the identity the discovery feed keys a host by. Relay-fed records always
+	// carry it (subscribedToNode also uses it as the node's ID); a manual entry
+	// carries it once the broker's hardware probe has authenticated the machine,
+	// and stays empty until then. Empty is "unknown identity", not "identity X":
+	// providerIdentity falls back to the node's ID, and the twin collapse in
+	// resolveCandidates never merges on an unknown identity. Decoding a producer
+	// that does not send the field leaves it empty — the intended
+	// decode-compatible shape of an additive wire field.
+	HostUUID  string   `json:"hostUuid,omitempty"`
 	Host      string   `json:"host"`
 	Port      int      `json:"port"`
 	Addresses []string `json:"addresses"`
@@ -89,6 +99,20 @@ type Node struct {
 	// removed. Internal routing metadata, not part of the proxy's outward node
 	// contract.
 	ClusterUUID string `json:"-"`
+}
+
+// providerIdentity returns the identity that makes two Node values entries for
+// the same provider: the host's UUID when the node carries one, else the node's
+// own ID. The fallback is deliberately the ID and never "": an unknown host
+// identity must not merge with anything, and every node's ID is distinct within
+// the merged discovery set. Used by resolveCandidates' twin collapse and by any
+// owner counting that must see a manual entry shadowing a discovered record of
+// the same machine as one provider.
+func providerIdentity(n Node) string {
+	if n.HostUUID != "" {
+		return n.HostUUID
+	}
+	return n.ID
 }
 
 // withPrimaryIP returns a copy of the node with IP resolved by the shared ranker
