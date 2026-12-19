@@ -94,7 +94,8 @@ OBL-31 parser; per-key `schedulerwire` snapshot identity (stage-1 plan
 marked it stage 2); provider key `(nodeID, engine, nativeName)` plus
 manual/discovered dedupe **before** the per-key ledger (resolution 4.5);
 OBL-20 scanner-emit fix off `peerMu` (resolution 4.3); generation-scoped
-`saturated` + `retryAfter` fields on the priority frame (resolution 4.4).
+`saturated` + `retryAfter` fields on the priority frame (resolution 4.4);
+vLLM per-model capacity rows and the LM Studio reader (R-B).
 **Checkpoint 1**: §8 dispatch distribution + 429/502 counts + wasted
 dispatch rate on the updated cluster.
 
@@ -114,7 +115,8 @@ the connection cancel generation in llama.cpp (measurable on the hub now),
 Ollama, vLLM (only if engines run for the checkpoint; otherwise recorded
 unknown).
 **Checkpoint 2**: per-node aggregate throughput vs solo rate; estimate-error
-distribution; fraction of decisions with unknown estimates.
+distribution; fraction of decisions with unknown estimates. Runs against
+the R-D multi-engine cluster; stand-up is a planned task in this group.
 
 **Stage 4 — Placement extras.** §6.10 context gate soft→hard (token estimate;
 llama.cpp `/tokenize` only; never a tokenizer dependency); VRAM cold-load
@@ -129,15 +131,14 @@ preemption: proposal is skip** (no referent yet by §6.9.1 logic);
 §6.12 agent-facing read surface: loopback, per-user token, models × nodes ×
 free slots × context with sample counts and unknown markers, frame-cap
 pagination — **resolves the user's "availability endpoint" ask inside this
-branch**; **[OPEN] token UX: proposal — read-only token shown once in
+branch**, per-engine scope only, no merged cross-engine catalog (R-C); **[OPEN] token UX: proposal — read-only token shown once in
 Settings → Service with rotate/revoke, no network exposure.**
 
 ## 4. Builder-check resolutions (coordinator's calls, 2026-12-19)
 
 A builder check against spec+addendum surfaced nine questions; five were
-decidable here and are settled as follows. The remaining four (cross-engine
-model identity, engine capacity coverage, the availability endpoint's shape,
-and checkpoint evidence policy) are requester decisions recorded in §5.
+decidable here and are settled as follows. The remaining four were requester
+decisions, answered 2026-12-19 and recorded in §5.
 
 4.1 **`observedPeak` is advisory, proxy-local, never a ceiling.** It never
 counts as a *known* ceiling for the §6.9 429 gate and gets no proxy→broker→
@@ -194,11 +195,41 @@ mints per-key reservations and the `saturated` marker — a manual entry
 shadowing a discovered record double-counts one GPU and can make "every
 owner full" true about half-empty hardware (anti-goal #1 by a side door).
 
-## 5. Requester decisions from the builder check
+## 5. Requester decisions from the builder check (2026-12-19)
 
-Pending: the four open items (cross-engine identity scope, engine capacity
-coverage, availability endpoint shape, checkpoint evidence policy) will be
-recorded here verbatim when the requester answers them.
+R-A **Cross-engine identity is out of scope for this branch.** Routing
+identity is same-engine name equality: stage 2's keys are
+`(engine, nativeName)`, and owner counts, reservations and the `saturated`
+marker are per-engine facts. The spec §12.2 fallback (option (c)) is
+accepted here knowingly, and the changelog states that PAIR does not
+connect a model across engines. Any future alias layer resolves *before*
+these keys, so adopting it later re-keys nothing. The dormant alias
+substrate (storage without resolution) stays as it is — not extended, not
+deleted (its dead wire constants are already OBL-32).
+
+R-B **Capacity coverage: llama.cpp (shipped) plus vLLM per-model rows plus
+an LM Studio reader land on this branch**, as stage 2 reader tasks — the
+constraint system constrains only what reports, and the requester wants
+more than llama.cpp covered. vLLM's rows come from state the reader
+already fetches (one model per process, so the rows are the served model
+carrying the counters' slot usage); LM Studio needs a new reader (native
+API / `lms`). Custom engines and Ollama keep reporting unknown;
+custom-engine detection stays a follow-up. The changelog states coverage
+per engine.
+
+R-C **The availability endpoint ships per-engine** (§6.12 surface:
+loopback, per-user token, models × owning nodes × free slots with
+unknown-markers and frame-cap pagination). No cross-engine merged catalog
+on this branch — it would need the blocked global-facade-routing catalog,
+and R-A identity is its precondition anyway.
+
+R-D **Checkpoints run against a full multi-engine cluster.** Checkpoint 1
+may run on the two branch-build llama.cpp owners. Before checkpoint 2 and
+the stage-3 spike, the cluster gains branch-build Ollama and vLLM owners
+(and LM Studio wherever a checkpoint host runs it); metrics whose engine
+is not stood up are recorded as explicit unknowns, never guessed. Cluster
+stand-up is a planned task in the stage-3 group, not an ad-hoc
+prerequisite.
 
 ## 6. What the builder still must not do
 
