@@ -46,6 +46,25 @@ func setEngineState(t *testing.T, ex *Executor, engine string, body map[string]a
 	require.NoError(t, resp.Body.Close())
 }
 
+// setLMStudioState paints the fake engine's LM Studio native capacity rows
+// via its /testctl/lmstudio endpoint, standing in for whatever the engine's
+// GET /api/v1/models answers about parallel, queued, context and running
+// counts at the moment a reader looks. A fact left unpainted is omitted from
+// the answer — the older-build shape the reader must keep unknown, never
+// zero.
+func setLMStudioState(t *testing.T, ex *Executor, engine string, rows []map[string]any) {
+	t.Helper()
+	st, err := ex.Status(engine)
+	require.NoError(t, err, "status")
+	raw, err := json.Marshal(map[string]any{"models": rows})
+	require.NoError(t, err)
+	postURL := fmt.Sprintf("http://127.0.0.1:%d/testctl/lmstudio", st.Port)
+	resp, err := http.Post(postURL, "application/json", bytes.NewReader(raw))
+	require.NoError(t, err, "set LM Studio state")
+	require.Equal(t, http.StatusOK, resp.StatusCode, "POST /testctl/lmstudio — the fake must serve the LM Studio capacity shape")
+	require.NoError(t, resp.Body.Close())
+}
+
 // getFromFake GETs one path on the running fake engine and returns its status
 // and body verbatim, so assertions can be made about the exact document the
 // reader would parse — including the trailing line of the /metrics text.

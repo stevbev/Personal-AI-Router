@@ -108,7 +108,7 @@ func (e *Executor) readEngineState(ctx context.Context, port int, path string, o
 // bearing: an engine PAIR did not start was never PAIR's to interrogate, so
 // it reports no capacity surface and every counter stays nil — which is a
 // complete answer, not a failure. Engines whose surface this stage does not
-// read (Ollama, LM Studio, Strata) answer the same empty sample.
+// read (Ollama, Strata) answer the same empty sample.
 func (e *Executor) readEngineCapacity(ctx context.Context, engine string, port int, adopted bool) (engineCapacitySample, error) {
 	if adopted {
 		slog.Debug("engine capacity not read", "engine", engine, "reason", "no capacity surface (adopted engine)")
@@ -119,6 +119,8 @@ func (e *Executor) readEngineCapacity(ctx context.Context, engine string, port i
 		return e.readLlamaCppCapacity(ctx, engine, port)
 	case "vllm":
 		return e.readVLLMCapacity(ctx, engine, port)
+	case "lmstudio":
+		return e.readLMStudioCapacity(ctx, engine, port)
 	default:
 		slog.Debug("engine capacity not read", "engine", engine, "reason", "no capacity surface")
 		return engineCapacitySample{ObservedAt: time.Now()}, nil
@@ -211,7 +213,7 @@ func (s engineCapacitySample) toWire(engine string) noderec.EngineCapacity {
 	// at all is set by the caller that omits an engine, an empty non-nil list
 	// here is "inventory read, this engine serves nothing", and nil is
 	// "inventory not read" — which is what an engine whose surface this stage
-	// does not read (Ollama, LM Studio, an adopted process) publishes, and what a
+	// does not read (Ollama, an adopted process) publishes, and what a
 	// running engine whose inventory read failed publishes. Mapping an empty map
 	// to nil would turn the first into the second one hop later, so a healthy
 	// engine serving nothing would look like a broken reader.
