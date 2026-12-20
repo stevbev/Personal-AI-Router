@@ -1755,6 +1755,59 @@ func (f *facade) handleHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// awaitSlotFor is the bounded-in-flight wait for one attempt's candidate
+	// (§6.9.1's load-bearing fifth): it holds the attempt while PAIR's own
+	// ledger for the candidate's (node, model) already carries the ceiling's
+	// claims, and reports false when the wait ended without a slot — the
+	// dispatch deadline or a client that has gone — so the caller can end the
+	// request the way the loop's own bounds would end it. Waiting never
+	// rejects; there is no status to invent here.
+	//
+	// The count is the ledger before this request takes its own reservation:
+	// the request's claim on the candidate is dropped for the wait and retaken
+	// through the canonical path after it, because counting a request's own
+	// reservation would deadlock a ceiling-1 owner against itself. An unknown
+	// ceiling — no fresh record stating SlotsTotal — is no bound, and the
+	// attempt proceeds untouched (the stage-1 path).
+	awaitSlotFor := func(cand candidate) bool {
+		if !isInf || model == "" {
+			return true
+		}
+		ceiling, known := freshSlotCeiling(cand.node, time.Now())
+		if !known {
+			return true
+		}
+		key := schedulerwire.ModelKey{Engine: f.profile.Name, Model: model}
+		if frame, ok := p.modelFrame(f, model); ok {
+			// The ledger's identity is the applied frame's key, the same rule
+			// the reservation path follows.
+			key = frame.Key()
+		}
+		resMu.Lock()
+		ownClaim := held.held && held.nodeID == cand.id
+		if ownClaim {
+			p.releaseReservation(held)
+			held = reservation{}
+		}
+		resMu.Unlock()
+		// The wait is bounded by the request's own dispatch deadline, and the
+		// request context aborts it when the client has gone.
+		waitCtx, cancelWait := context.WithDeadline(r.Context(), deadline)
+		err := p.awaitLocalSlot(waitCtx, cand.id, key, ceiling)
+		cancelWait()
+		if err != nil {
+			return false
+		}
+		if ownClaim {
+			// Retake through the canonical path: the claim lands back on the
+			// candidate, under exactly the rules that took it before the wait.
+			resMu.Lock()
+			_, held = p.reserveCandidate(f, model, []candidate{cand})
+			resMu.Unlock()
+		}
+		return true
+	}
+
 	for !committed {
 		if dispatches >= maxDispatches {
 			break
@@ -1797,6 +1850,13 @@ func (f *facade) handleHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		cand := round[next]
 		next++
+		// Bounded in-flight (§6.9.1): hold the attempt at the candidate's
+		// stated ceiling before it claims the node. A wait that ended without
+		// a slot leaves the request to the loop's normal bounds — the
+		// exhaustion answer below — rather than inventing a rejection.
+		if !awaitSlotFor(cand) {
+			break
+		}
 		dispatches++
 		// The node under inspection for this request's exhaustion answer:
 		// set at dispatch, so even a dial failure counts as having been
@@ -2530,6 +2590,81 @@ func (p *Proxy) saturatedVerdict(f *facade, model string, candidates []candidate
 		return p.saturationRetryAfter(f.profile.Name, cand.id, model, cand.node.Capacity.QueueLength), cand.id, true
 	}
 	return 0, "", false
+}
+
+// slotWaitPollInterval is how often a waiter on a bounded (node, model) cell
+// re-reads the ledger. Polling is the sanctioned simple path: every release
+// site (releaseReservation, moveReservation, clearPairDispatchLocked) mutates
+// under priorityMu, so a waiter that re-reads there cannot miss a release the
+// way a subscription could. The interval only bounds wake-up latency.
+//
+// A var (not a const) only so a test can shorten it; production never
+// reassigns it.
+var slotWaitPollInterval = 250 * time.Millisecond
+
+// awaitLocalSlot is §6.9.1's bounded fifth: the wait that keeps PAIR's own
+// dispatches for one (node, model) within the ceiling the node states. It
+// returns nil once the ledger holds fewer claims than the ceiling, and
+// otherwise waits — re-reading the ledger on a poll — until ctx ends the
+// wait. ctx carries the request's dispatch deadline and the client's
+// departure, so an error means the request moves on the way it always would
+// (failover, or the normal exhaustion answer): waiting, never rejecting.
+//
+// A ceiling that was never stated is no bound: ceiling <= 0 returns at once,
+// and the call site does not call this for an unknown ceiling at all.
+//
+// The count is the ledger as this request finds it — the caller's own claim
+// is the caller's to drop before waiting and retake after, because counting a
+// request's own reservation would deadlock a ceiling-1 owner against itself.
+func (p *Proxy) awaitLocalSlot(ctx context.Context, nodeID string, key schedulerwire.ModelKey, ceiling int) error {
+	if ceiling <= 0 {
+		// An unstated ceiling is unknown, and unknown is never a bound:
+		// the stage-1 path, untouched.
+		return nil
+	}
+	// Read the interval once, on this goroutine: the wait must not depend on
+	// a value that could change under it mid-wait (the same discipline the
+	// discovery watcher follows).
+	pollEvery := slotWaitPollInterval
+	for {
+		p.priorityMu.RLock()
+		inFlight := p.modelReservations[nodeModelReservation{nodeID: nodeID, key: key}] +
+			p.pairInFlight[dispatchPair{engine: key.Engine, nodeID: nodeID, model: key.Model}]
+		p.priorityMu.RUnlock()
+		if inFlight < ceiling {
+			return nil
+		}
+		t := time.NewTimer(pollEvery)
+		select {
+		case <-t.C:
+			t.Stop()
+		case <-ctx.Done():
+			t.Stop()
+			return ctx.Err()
+		}
+	}
+}
+
+// freshSlotCeiling returns the ceiling the node's capacity record states —
+// SlotsTotal, the slot pool every dispatch contends for — when the record is
+// fresh enough to be believed, and known=false for everything else: no
+// record, no stated ceiling, no receipt stamp, a stated zero, or a record
+// aged past capacityFreshness. It is nodeKnownFull's freshness discipline
+// read for a bound instead of a verdict: an aged record is unknown, never a
+// frozen bound — a dead producer must cost an opinion, not freeze one.
+func freshSlotCeiling(n Node, now time.Time) (int, bool) {
+	c := n.Capacity
+	if c == nil || c.SlotsTotal == nil || c.ObservedAtUnix <= 0 {
+		return 0, false
+	}
+	if now.Sub(time.Unix(c.ObservedAtUnix, 0)) > capacityFreshness {
+		return 0, false
+	}
+	if *c.SlotsTotal <= 0 {
+		// A stated zero is no bound: the same unknown as an unstated one.
+		return 0, false
+	}
+	return *c.SlotsTotal, true
 }
 
 // reservation is one in-flight dispatch this proxy has made since the last
