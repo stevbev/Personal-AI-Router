@@ -15,9 +15,11 @@
 // The rows follow from that split: vLLM serves one model per process, so
 // the GET /v1/models inventory names the row, the row's allocation is the
 // same launch-derived ceiling, its per-slot context is --max-model-len from
-// the same argv, and its in-flight count is the running gauge. An unreadable
-// inventory leaves Models nil — never the empty list that would claim "serves
-// nothing" — while the counters, which do not depend on the inventory, survive.
+// the same argv, and its in-flight count is the running gauge. Models is
+// allocated only when the inventory answers with at least one nameable id:
+// an unreadable, empty or nameless inventory leaves it nil — never the
+// empty list that would claim "serves nothing" — while the counters, which
+// do not depend on the inventory, survive.
 //
 // vllm:gpu_cache_usage_perc is deliberately not read: VRAM occupancy never
 // ranks anything (spec), and a number nothing may use would be dead code.
@@ -71,9 +73,10 @@ func (e *Executor) readVLLMCapacity(ctx context.Context, engine string, port int
 		}
 	}
 
-	// The inventory: Models stays nil until /v1/models has answered, because
-	// an empty non-nil map is the claim "the inventory was read and this
-	// engine serves nothing", which a failing read has no right to make.
+	// The inventory: Models stays nil until /v1/models has answered with at
+	// least one nameable row, because an empty non-nil map is the claim "the
+	// inventory was read and this engine serves nothing", which a failing
+	// read — or an empty or nameless list — has no right to make.
 	var inventory vllmModelsDoc
 	if err := e.readEngineState(ctx, port, "/v1/models", &inventory); err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
@@ -81,17 +84,20 @@ func (e *Executor) readVLLMCapacity(ctx context.Context, engine string, port int
 		}
 		slog.Debug("vLLM model inventory unreadable", "engine", engine, "error", err)
 	} else {
-		sample.Models = map[string]modelCapacity{}
+		rows := map[string]modelCapacity{}
 		for _, row := range inventory.Data {
 			if row.ID == "" {
 				// A nameless row is not a claim anything can route to.
 				continue
 			}
-			sample.Models[row.ID] = modelCapacity{
+			rows[row.ID] = modelCapacity{
 				Loaded:         true, // the process is serving it
 				SlotsShare:     sample.SlotsTotal,
 				ContextPerSlot: modelLen,
 			}
+		}
+		if len(rows) > 0 {
+			sample.Models = rows
 		}
 	}
 

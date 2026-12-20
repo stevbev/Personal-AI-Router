@@ -146,29 +146,6 @@ func setState(next engineState) {
 	state = next
 }
 
-// lmStudioRow is one model's row of the LM Studio native capacity shape, as
-// /testctl/lmstudio paints it and GET /api/v1/models answers it. Every
-// capacity fact is a pointer, so an unpainted fact is omitted from the
-// answer — the older-build shape a reader must keep unknown, never zero.
-type lmStudioRow struct {
-	ID            string `json:"id"`
-	Loaded        *bool  `json:"loaded,omitempty"`
-	Parallel      *int   `json:"parallel,omitempty"`
-	Queued        *int   `json:"queued,omitempty"`
-	ContextLength *int   `json:"contextLength,omitempty"`
-	Running       *int   `json:"running,omitempty"`
-}
-
-// lmStudioPainted is the LM Studio capacity picture a test paints with
-// /testctl/lmstudio. nil means "not painted": GET /api/v1/models then
-// answers its default loaded-models shape (key + loaded_instances), which
-// is what the manifest's loaded_models action filters on. Guarded by
-// lmStudioMu, like the maps above.
-var (
-	lmStudioMu      sync.Mutex
-	lmStudioPainted []lmStudioRow
-)
-
 // recordHit counts one per-model capacity-surface query the engine received,
 // whether or not it went on to answer it, so /testctl/calls shows which surfaces
 // a reader touched. The maps inside engineState are shared with the snapshot, so
@@ -708,19 +685,9 @@ func main() {
 	})
 	// LM Studio native REST v1 models API: /api/v1/models lists every model with
 	// a loaded_instances array, so the loaded_models nonempty-array row filter
-	// has something to match on. Once /testctl/lmstudio has painted capacity
-	// rows, those answer instead — the capacity reader's shape (id, loaded,
-	// parallel, queued, contextLength, running), with unpainted facts omitted
-	// from the document, which is how an older build stays unknown.
+	// has something to match on. This is also the LM Studio capacity reader's
+	// surface: the recorded shape (key + loaded_instances) is all it decodes.
 	mux.HandleFunc("/api/v1/models", func(w http.ResponseWriter, r *http.Request) {
-		lmStudioMu.Lock()
-		painted := lmStudioPainted
-		lmStudioMu.Unlock()
-		if painted != nil {
-			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(map[string]any{"models": painted})
-			return
-		}
 		modelsMu.Lock()
 		data := make([]map[string]any, 0, len(models))
 		for n := range models {
@@ -999,26 +966,6 @@ func main() {
 			loaded[n] = true
 		}
 		modelsMu.Unlock()
-		w.WriteHeader(http.StatusOK)
-	})
-	// Test-control: paint the LM Studio capacity rows GET /api/v1/models
-	// answers, from {"models":[{id, loaded, parallel, queued, contextLength,
-	// running}...]}. A fact left out of a painted row stays out of the
-	// answer — the older-build shape a reader must keep unknown, never zero.
-	// An empty painted list is "the inventory was read and this engine
-	// serves nothing"; an unpainted engine answers its default
-	// loaded-models shape. Not part of any engine's real API.
-	mux.HandleFunc("/testctl/lmstudio", func(w http.ResponseWriter, r *http.Request) {
-		var body struct {
-			Models []lmStudioRow `json:"models"`
-		}
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-			http.Error(w, "testctl/lmstudio: "+err.Error(), http.StatusBadRequest)
-			return
-		}
-		lmStudioMu.Lock()
-		lmStudioPainted = body.Models
-		lmStudioMu.Unlock()
 		w.WriteHeader(http.StatusOK)
 	})
 	mux.HandleFunc("/v1/chat/completions", func(w http.ResponseWriter, r *http.Request) {

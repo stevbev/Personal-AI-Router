@@ -828,69 +828,129 @@ func TestReadVLLMCapacity_UnreadableInventoryLeavesRowsNil(t *testing.T) {
 
 // LM Studio is managed in command mode: st.proc stays nil and argv is off
 // the table, so every fact comes from the engine's own HTTP surface. The
-// native list states a per-model load config; the models that state a
-// ceiling agree on it, and that agreement is the engine-level ceiling.
+// recorded shape (the manifest's key field + the loaded_instances residency
+// filter — see enginestate_lmstudio.go's provenance record) states a
+// model's name and residency and nothing else, so the rows carry Name and
+// Loaded while every capacity fact stays unknown, never zero. Name+loaded
+// rows are the full R-B coverage: a row is the ownership claim.
 func TestReadLMStudioCapacity_BuildsRowsFromNativeAPI(t *testing.T) {
 	ex := llamaTestExecutor(t, "lmstudio")
 	markRunning(t, ex, "lmstudio", nil) // command mode: no process handle, no argv
 	ex.client = capacityTransport(t, map[string]capacityRoute{
 		"/api/v1/models": ok(`{"models":[` +
-			`{"id":"lmstudio/qwen3-4b","loaded":true,"parallel":4,"queued":1,"contextLength":4096,"running":2},` +
-			`{"id":"lmstudio/llama-3.2-1b","loaded":false}` +
+			`{"key":"qwen3-4b","type":"llm","loaded_instances":[{"id":"qwen3-4b","config":{}}]},` +
+			`{"key":"llama3.2-1b","type":"llm","loaded_instances":[]}` +
 			`]}`),
 	}, nil)
 
 	sample, err := ex.readEngineCapacity(context.Background(), "lmstudio", 1235, false)
 	require.NoError(t, err)
-	requireReported(t, "SlotsTotal (the stated parallels agree)", sample.SlotsTotal, 4)
-	requireReported(t, "QueueLength (Σ queued over the models that state one)", sample.QueueLength, 1)
-	requireUnknown(t, "SlotsInUse (the reader states no engine-wide usage figure)", sample.SlotsInUse)
-	requireUnknown(t, "ContextPool (no surface reports a process-wide pool)", sample.ContextPool)
+	// The recorded shape states no capacity fact, so no counter is reported.
+	requireUnknown(t, "SlotsTotal (the recorded shape states no parallel)", sample.SlotsTotal)
+	requireUnknown(t, "SlotsInUse (the recorded shape states no usage)", sample.SlotsInUse)
+	requireUnknown(t, "QueueLength (the recorded shape states no queue)", sample.QueueLength)
+	requireUnknown(t, "ContextPool", sample.ContextPool)
+	requireUnknown(t, "ContextPerSlot", sample.ContextPerSlot)
 
-	require.Len(t, sample.Models, 2, "every listed model carries a row")
-	warm := sample.Models["lmstudio/qwen3-4b"]
-	require.True(t, warm.Loaded)
-	requireReported(t, "Models[lmstudio/qwen3-4b].SlotsShare (its load config)", warm.SlotsShare, 4)
-	requireReported(t, "Models[lmstudio/qwen3-4b].ContextPerSlot (its loaded context)", warm.ContextPerSlot, 4096)
-	requireReported(t, "Models[lmstudio/qwen3-4b].InFlightEngine (the build states a running count)", warm.InFlightEngine, 2)
+	require.Len(t, sample.Models, 2, "every listed model carries a row: the row is the ownership claim")
+	warm := sample.Models["qwen3-4b"]
+	require.True(t, warm.Loaded, "a nonempty loaded_instances is the recorded residency fact")
+	require.Nil(t, warm.Downloaded, "the LM Studio reader never sees a download state")
+	requireUnknown(t, "Models[qwen3-4b].SlotsShare (the recorded shape states none)", warm.SlotsShare)
+	requireUnknown(t, "Models[qwen3-4b].ContextPerSlot (the recorded shape states none)", warm.ContextPerSlot)
+	requireUnknown(t, "Models[qwen3-4b].InFlightEngine (the recorded shape states none)", warm.InFlightEngine)
 
-	cold := sample.Models["lmstudio/llama-3.2-1b"]
-	require.False(t, cold.Loaded, "an unloaded model is not resident")
-	requireUnknown(t, "Models[lmstudio/llama-3.2-1b].SlotsShare (no load config is stated for it)", cold.SlotsShare)
-	requireUnknown(t, "Models[lmstudio/llama-3.2-1b].ContextPerSlot", cold.ContextPerSlot)
-	requireUnknown(t, "Models[lmstudio/llama-3.2-1b].InFlightEngine", cold.InFlightEngine)
+	cold := sample.Models["llama3.2-1b"]
+	require.False(t, cold.Loaded, "an empty loaded_instances is not resident")
+	requireUnknown(t, "Models[llama3.2-1b].SlotsShare", cold.SlotsShare)
+	requireUnknown(t, "Models[llama3.2-1b].ContextPerSlot", cold.ContextPerSlot)
+	requireUnknown(t, "Models[llama3.2-1b].InFlightEngine", cold.InFlightEngine)
 }
 
-// An older build answers the list in the OpenAI shape and states nothing
-// about capacity. The rows keep the ownership claim — a listed model is
-// served by this engine — while every capacity fact stays unknown, never a
-// zero a constraint could act on.
+// A readable answer in a shape the reader does not know stays unknown:
+// Models nil, never a list of zero-claim rows and never Loaded:false
+// floors. This is the shapeless-but-readable ruling — an older build (or
+// anything else fronting the port) that answers the OpenAI shape, or an
+// envelope with no models array, is not an inventory the reader may turn
+// into the authoritative "serves nothing" the empty list would claim.
 func TestReadLMStudioCapacity_OlderBuildStaysUnknown(t *testing.T) {
-	ex := llamaTestExecutor(t, "lmstudio")
-	markRunning(t, ex, "lmstudio", nil)
-	ex.client = capacityTransport(t, map[string]capacityRoute{
-		"/api/v1/models": ok(`{"object":"list","data":[` +
-			`{"id":"lmstudio/qwen3-4b","loaded":true},` +
-			`{"id":"lmstudio/llama-3.2-1b","loaded":false}` +
-			`]}`),
-	}, nil)
+	cases := []struct {
+		name string
+		body string
+	}{
+		{"an OpenAI-shaped list is not the recorded shape", `{"object":"list","data":[{"id":"qwen3-4b","loaded":true}]}`},
+		{"a null models array is not an answer", `{"models":null}`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ex := llamaTestExecutor(t, "lmstudio")
+			markRunning(t, ex, "lmstudio", nil)
+			ex.client = capacityTransport(t, map[string]capacityRoute{
+				"/api/v1/models": ok(tc.body),
+			}, nil)
 
-	sample, err := ex.readEngineCapacity(context.Background(), "lmstudio", 1235, false)
-	require.NoError(t, err)
-	requireUnknown(t, "SlotsTotal (nothing states a ceiling)", sample.SlotsTotal)
-	requireUnknown(t, "SlotsInUse", sample.SlotsInUse)
-	requireUnknown(t, "QueueLength (nothing states a queue)", sample.QueueLength)
-	requireUnknown(t, "ContextPool", sample.ContextPool)
-	requireUnknown(t, "ContextPerSlot (engine-level)", sample.ContextPerSlot)
+			sample, err := ex.readEngineCapacity(context.Background(), "lmstudio", 1235, false)
+			require.NoError(t, err, "a readable answer in an unknown shape is an unknown answer, not a failed sweep")
+			require.Nil(t, sample.Models, "an unknown shape stays nil, never a list of zero-claim rows")
+		})
+	}
+}
 
-	require.Len(t, sample.Models, 2, "the list is still the inventory: rows keep the ownership claim")
-	require.True(t, sample.Models["lmstudio/qwen3-4b"].Loaded)
-	require.False(t, sample.Models["lmstudio/llama-3.2-1b"].Loaded)
-	for name, row := range sample.Models {
-		requireUnknown(t, "Models["+name+"].SlotsShare", row.SlotsShare)
-		requireUnknown(t, "Models["+name+"].ContextPerSlot", row.ContextPerSlot)
-		requireUnknown(t, "Models["+name+"].InFlightEngine", row.InFlightEngine)
-		require.Nil(t, row.Downloaded, "the LM Studio reader never sees a download state")
+// The pin for the ruling's naming rule: a row that cannot be named never
+// converts the inventory into []. Only a well-formed recorded-shape answer
+// with at least one nameable row may allocate; an empty list, a row without
+// a key, or a null element all leave Models nil, because the empty non-nil
+// map is the wire's "inventory read, this engine serves nothing".
+func TestReadLMStudioCapacity_UnnameableRowsLeaveModelsNil(t *testing.T) {
+	cases := []struct {
+		name string
+		body string
+	}{
+		{"an empty recorded list", `{"models":[]}`},
+		{"a row with no key", `{"models":[{"type":"llm","loaded_instances":[]}]}`},
+		{"a null element", `{"models":[null]}`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ex := llamaTestExecutor(t, "lmstudio")
+			markRunning(t, ex, "lmstudio", nil)
+			ex.client = capacityTransport(t, map[string]capacityRoute{
+				"/api/v1/models": ok(tc.body),
+			}, nil)
+
+			sample, err := ex.readEngineCapacity(context.Background(), "lmstudio", 1235, false)
+			require.NoError(t, err)
+			require.Nil(t, sample.Models, "zero nameable rows stay nil, never the serves-nothing []")
+		})
+	}
+}
+
+// The same naming rule on the vLLM side: an empty data list, a null data
+// list, or rows without an id leave Models nil. The counters do not depend
+// on the inventory and survive all three.
+func TestReadVLLMCapacity_UnnameableInventoryLeavesModelsNil(t *testing.T) {
+	cases := []struct {
+		name string
+		body string
+	}{
+		{"an empty data list", `{"object":"list","data":[]}`},
+		{"a null data list", `{"data":null}`},
+		{"a row with no id", `{"object":"list","data":[{"object":"model"}]}`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ex := llamaTestExecutor(t, "vllm")
+			markRunning(t, ex, "vllm", []string{"/opt/venv/bin/vllm", "serve", "--model", "/models/qwen", "--max-num-seqs", "256"})
+			ex.client = capacityTransport(t, map[string]capacityRoute{
+				"/v1/models": ok(tc.body),
+				"/metrics":   ok("vllm:num_requests_running{model_name=\"qwen\"} 5.0\n"),
+			}, nil)
+
+			sample, err := ex.readEngineCapacity(context.Background(), "vllm", 8000, false)
+			require.NoError(t, err)
+			require.Nil(t, sample.Models, "zero nameable rows stay nil, never the serves-nothing []")
+			requireReported(t, "SlotsInUse (the counters survive)", sample.SlotsInUse, 5)
+		})
 	}
 }
 
@@ -972,34 +1032,46 @@ func TestReadEngineCapacity_ReadsTheFakeEngineServingItsRecordedRouterShape(t *t
 // drives the LM Studio reader against the fake engine process itself, the
 // same end-to-end proof the llama.cpp reader has: reader and fake must agree
 // over real HTTP and the real readEngineCapacity dispatch, not merely with
-// each other through a route table.
+// each other through a route table. The fake's DEFAULT /api/v1/models
+// handler renders the repo's recorded shape (key + loaded_instances) from
+// its model registry, so the test paints that registry through the same
+// test-control routes the model-listing tests use — no invented capacity
+// fields — and the reader must see exactly what the registry knowledge
+// records: rows named and loaded-or-not, every capacity fact unknown.
 func TestReadEngineCapacity_ReadsTheFakeEngineServingItsLMStudioCapacityShape(t *testing.T) {
 	m := testEngineManifest(fakeEngineBin)
 	m.Engine = "lmstudio"
 	ex := newTestExecutor(t, m)
 	t.Cleanup(func() { _ = ex.Stop("lmstudio") })
 	require.NoError(t, ex.Start(context.Background(), "lmstudio"), "start")
-	setLMStudioState(t, ex, "lmstudio", []map[string]any{
-		{"id": "lmstudio/qwen3-4b", "loaded": true, "parallel": 4, "queued": 1, "contextLength": 4096, "running": 2},
-		{"id": "lmstudio/llama-3.2-1b", "loaded": false},
-	})
+	// Widen the registry to two models and keep one resident, so the default
+	// rendering holds a loaded row and an unloaded row.
+	paintFakeModelRegistry(t, ex, "lmstudio", []string{"gemma-3-4b"}, []string{"llama3.2:1b"})
 	st := engineStatusPort(t, ex, "lmstudio")
+
+	// The fake's answer, verbatim: the recorded shape and nothing else.
+	code, body := getFromFake(t, ex, "lmstudio", "/api/v1/models")
+	require.Equal(t, http.StatusOK, code, "GET /api/v1/models")
+	require.Contains(t, body, `"key"`, "the recorded shape names rows by key: %s", body)
+	require.Contains(t, body, `"loaded_instances"`, "the recorded shape states residency by loaded_instances: %s", body)
 
 	sample, err := ex.readEngineCapacity(context.Background(), "lmstudio", st.Port, false)
 	require.NoError(t, err)
-	requireReported(t, "SlotsTotal (the painted parallels agree)", sample.SlotsTotal, 4)
-	requireReported(t, "QueueLength (Σ queued)", sample.QueueLength, 1)
-	require.Len(t, sample.Models, 2, "every painted model carries a row")
-	warm := sample.Models["lmstudio/qwen3-4b"]
-	require.True(t, warm.Loaded)
-	requireReported(t, "Models[lmstudio/qwen3-4b].SlotsShare", warm.SlotsShare, 4)
-	requireReported(t, "Models[lmstudio/qwen3-4b].ContextPerSlot", warm.ContextPerSlot, 4096)
-	requireReported(t, "Models[lmstudio/qwen3-4b].InFlightEngine", warm.InFlightEngine, 2)
-	cold := sample.Models["lmstudio/llama-3.2-1b"]
-	require.False(t, cold.Loaded)
-	requireUnknown(t, "Models[lmstudio/llama-3.2-1b].SlotsShare (nothing stated for it)", cold.SlotsShare)
-	requireUnknown(t, "Models[lmstudio/llama-3.2-1b].ContextPerSlot", cold.ContextPerSlot)
-	requireUnknown(t, "Models[lmstudio/llama-3.2-1b].InFlightEngine", cold.InFlightEngine)
+	require.Len(t, sample.Models, 2, "every registered model carries a row")
+	warm := sample.Models["llama3.2:1b"]
+	require.True(t, warm.Loaded, "the resident model's loaded_instances is nonempty")
+	require.Nil(t, warm.Downloaded, "the reader never sees a download state")
+	cold := sample.Models["gemma-3-4b"]
+	require.False(t, cold.Loaded, "a registered model with no instance is not resident")
+	// The recorded shape states no capacity fact: every figure stays unknown.
+	requireUnknown(t, "SlotsTotal", sample.SlotsTotal)
+	requireUnknown(t, "SlotsInUse", sample.SlotsInUse)
+	requireUnknown(t, "QueueLength", sample.QueueLength)
+	for name, row := range sample.Models {
+		requireUnknown(t, "Models["+name+"].SlotsShare", row.SlotsShare)
+		requireUnknown(t, "Models["+name+"].ContextPerSlot", row.ContextPerSlot)
+		requireUnknown(t, "Models["+name+"].InFlightEngine", row.InFlightEngine)
+	}
 }
 
 func TestReadEngineCapacity_TreatsAMissingMetricsEndpointAsNoOpinion(t *testing.T) {

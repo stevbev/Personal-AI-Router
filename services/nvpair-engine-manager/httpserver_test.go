@@ -428,8 +428,9 @@ func TestEngineCapacityHandler_OmitsUnreportedCountersInsteadOfSendingZero(t *te
 
 	t.Run("an engine whose inventory was never read stays distinguishable", func(t *testing.T) {
 		ex := llamaTestExecutor(t, "vllm")
-		// vLLM answers /metrics but this stage reads no model inventory for it,
-		// so its Models is nil. The two states must not collide on the wire.
+		// vLLM answers /metrics, but its /v1/models inventory read fails here
+		// (no route painted), so its Models is nil — an UNREAD inventory, not
+		// an empty one. The two states must not collide on the wire.
 		markRunning(t, ex, "vllm", []string{"/opt/venv/bin/vllm", "serve", "--model", "/models/qwen", "--max-num-seqs", "256"})
 		ex.client = capacityTransport(t, map[string]capacityRoute{
 			"/metrics": ok("vllm:num_requests_running{model_name=\"qwen\"} 5.0\nvllm:num_requests_waiting 2.0\n"),

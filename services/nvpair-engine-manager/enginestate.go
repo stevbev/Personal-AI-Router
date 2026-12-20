@@ -213,9 +213,12 @@ func (s engineCapacitySample) toWire(engine string) noderec.EngineCapacity {
 	// at all is set by the caller that omits an engine, an empty non-nil list
 	// here is "inventory read, this engine serves nothing", and nil is
 	// "inventory not read" — which is what an engine whose surface this stage
-	// does not read (Ollama, an adopted process) publishes, and what a
-	// running engine whose inventory read failed publishes. Mapping an empty map
-	// to nil would turn the first into the second one hop later, so a healthy
+	// does not read (Ollama, an adopted process) publishes, what a running
+	// engine whose inventory read failed publishes, and what an inventory
+	// answer yielding no nameable rows publishes (the vLLM/LM Studio readers
+	// never turn a shapeless or keyless answer into the serves-nothing claim;
+	// see readLMStudioCapacity's provenance record). Mapping an empty map to
+	// nil would turn the first into the second one hop later, so a healthy
 	// engine serving nothing would look like a broken reader.
 	if s.Models != nil {
 		record.Models = make([]noderec.ModelEntry, 0, len(s.Models))

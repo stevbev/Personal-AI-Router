@@ -46,23 +46,31 @@ func setEngineState(t *testing.T, ex *Executor, engine string, body map[string]a
 	require.NoError(t, resp.Body.Close())
 }
 
-// setLMStudioState paints the fake engine's LM Studio native capacity rows
-// via its /testctl/lmstudio endpoint, standing in for whatever the engine's
-// GET /api/v1/models answers about parallel, queued, context and running
-// counts at the moment a reader looks. A fact left unpainted is omitted from
-// the answer — the older-build shape the reader must keep unknown, never
-// zero.
-func setLMStudioState(t *testing.T, ex *Executor, engine string, rows []map[string]any) {
+// paintFakeModelRegistry widens the fake engine's model registry (one
+// /api/pull per name) and replaces its resident set (one /testctl/loaded),
+// so a test can shape what the fake's DEFAULT /api/v1/models handler renders
+// — the repo's recorded LM Studio shape (key + loaded_instances) — without
+// inventing capacity fields the recording does not have.
+func paintFakeModelRegistry(t *testing.T, ex *Executor, engine string, models, loaded []string) {
 	t.Helper()
 	st, err := ex.Status(engine)
 	require.NoError(t, err, "status")
-	raw, err := json.Marshal(map[string]any{"models": rows})
+	for _, name := range models {
+		raw, err := json.Marshal(map[string]string{"name": name})
+		require.NoError(t, err)
+		resp, err := http.Post(fmt.Sprintf("http://127.0.0.1:%d/api/pull", st.Port), "application/json", bytes.NewReader(raw))
+		require.NoError(t, err, "pull %s", name)
+		_, err = io.ReadAll(resp.Body) // the pull answer is an NDJSON status stream
+		require.NoError(t, err)
+		require.NoError(t, resp.Body.Close())
+		require.Equal(t, http.StatusOK, resp.StatusCode, "POST /api/pull for %s", name)
+	}
+	raw, err := json.Marshal(map[string][]string{"names": loaded})
 	require.NoError(t, err)
-	postURL := fmt.Sprintf("http://127.0.0.1:%d/testctl/lmstudio", st.Port)
-	resp, err := http.Post(postURL, "application/json", bytes.NewReader(raw))
-	require.NoError(t, err, "set LM Studio state")
-	require.Equal(t, http.StatusOK, resp.StatusCode, "POST /testctl/lmstudio — the fake must serve the LM Studio capacity shape")
+	resp, err := http.Post(fmt.Sprintf("http://127.0.0.1:%d/testctl/loaded", st.Port), "application/json", bytes.NewReader(raw))
+	require.NoError(t, err, "set loaded")
 	require.NoError(t, resp.Body.Close())
+	require.Equal(t, http.StatusOK, resp.StatusCode, "POST /testctl/loaded")
 }
 
 // getFromFake GETs one path on the running fake engine and returns its status
