@@ -99,6 +99,11 @@ type modelState struct {
 	Busy     int
 	Nctx     int
 	Deferred int
+	// SlotsDelayMS parks the model's /slots answer for that long, per request
+	// — a stand-in for a child whose slot task queues silently. Test-only,
+	// like the whole state surface: a capacity reader's per-read bound is the
+	// only thing that cuts such a read short.
+	SlotsDelayMS int
 }
 
 // llamaStatuses are the status.value spellings recorded at
@@ -811,6 +816,16 @@ func main() {
 			routerError(w, http.StatusBadRequest, "model is not loaded", "invalid_request")
 			return
 		}
+		if m.SlotsDelayMS > 0 {
+			// A parked child: the answer queues silently. The sleep honors the
+			// request context, so a read abandoned by the reader's per-read
+			// bound does not leave a handler goroutine parked for the delay.
+			select {
+			case <-time.After(time.Duration(m.SlotsDelayMS) * time.Millisecond):
+			case <-r.Context().Done():
+				return
+			}
+		}
 		slots := make([]map[string]any, 0, max(m.Slots, 0))
 		for id := range max(m.Slots, 0) {
 			slot := map[string]any{"id": id, "n_ctx": m.Nctx, "speculative": false, "is_processing": id < m.Busy}
@@ -900,18 +915,21 @@ func main() {
 	// report; "known": false takes all four read surfaces away at once. A
 	// status outside llamaStatuses is refused with the state untouched, so a
 	// typo in a test cannot quietly invent a fifth status for a reader to
-	// trip over. Not part of any engine's real API.
+	// trip over. A model may carry "slots_delay_ms", which parks its /slots
+	// answer per request — the parked-child stand-in the per-read bound is
+	// tested against. Not part of any engine's real API.
 	mux.HandleFunc("/testctl/state", func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
 			Known   *bool `json:"known"`
 			Metrics *bool `json:"metrics"`
 			Models  []struct {
-				Name     string `json:"name"`
-				Status   string `json:"status"`
-				Slots    int    `json:"slots"`
-				Busy     int    `json:"busy"`
-				Nctx     int    `json:"n_ctx"`
-				Deferred int    `json:"deferred"`
+				Name         string `json:"name"`
+				Status       string `json:"status"`
+				Slots        int    `json:"slots"`
+				Busy         int    `json:"busy"`
+				Nctx         int    `json:"n_ctx"`
+				Deferred     int    `json:"deferred"`
+				SlotsDelayMS int    `json:"slots_delay_ms"`
 			} `json:"models"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
@@ -928,7 +946,7 @@ func main() {
 			if busy > slots {
 				busy = slots
 			}
-			next.Models = append(next.Models, modelState{Name: m.Name, Status: m.Status, Slots: slots, Busy: busy, Nctx: m.Nctx, Deferred: max(m.Deferred, 0)})
+			next.Models = append(next.Models, modelState{Name: m.Name, Status: m.Status, Slots: slots, Busy: busy, Nctx: m.Nctx, Deferred: max(m.Deferred, 0), SlotsDelayMS: max(m.SlotsDelayMS, 0)})
 		}
 		setState(next)
 		w.WriteHeader(http.StatusOK)

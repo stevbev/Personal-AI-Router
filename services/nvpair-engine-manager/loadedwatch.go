@@ -100,17 +100,18 @@ func (e *Executor) watchLoaded(ctx context.Context) {
 // fan-out gets 4 s / (1 + 2·models) per round-trip — about 1.3 s with one
 // loaded model, 800 ms with two, 570 ms with three, 235 ms with eight. Each of
 // those round-trips is itself a router → child → router proxy, they are issued
-// one after another, and PAIR bounds none of them per request: /slots is
-// answered by a task in the child's own queue, so its latency is the busy
-// child's loop latency, and /metrics renders a full Prometheus document for
-// that child. So an engine with a handful of loaded children can be
-// slow-but-alive and never finish a sweep. (Nothing here is a model that has
-// to wake: a sleeping model is read from cached props and is never asked for
-// its slots, and one still loading is skipped before any request
-// (enginestate_llamacpp.go:113), so neither adds latency or a wake-up.) That
-// is a capacity blackout with a healthy engine on the other side, and it is why
-// the first missed sweep is said at Warn below and the ones after it at Debug,
-// counted — see startCapacitySweep.
+// one after another. Amendment 1(i) gave each per-model read its own bound
+// (capacityReadTimeout, enginestate_llamacpp.go), which cuts a single hung
+// read short and ages that one row instead of running the sweep out — but
+// with many loaded children the sweep budget still bites first (235 ms per
+// round-trip at eight models is far under the 2 s per-read bound), so such an
+// engine can be slow-but-alive and never finish a sweep. (Nothing here is a
+// model that has to wake: a sleeping model is read from cached props and is
+// never asked for its slots, and one still loading is skipped before any
+// request (enginestate_llamacpp.go:138), so neither adds latency or a wake-up.)
+// That is a capacity blackout with a healthy engine on the other side, and it
+// is why the first missed sweep is said at Warn below and the ones after it at
+// Debug, counted — see startCapacitySweep.
 const capacitySweepTimeout = 4 * time.Second
 
 // watchCapacity keeps the executor's capacity cache (enginestate.go) fresh for
@@ -198,6 +199,55 @@ func (e *Executor) startCapacitySweep(ctx context.Context) {
 		slog.Debug("capacity sweep incomplete; keeping the previous sample",
 			"consecutive", streak, "timeout", capacitySweepTimeout, "error", err)
 	}()
+}
+
+// capacityRow is one model's last successfully observed in-flight count, and
+// the time that observation was made. It is the retention behind amendment
+// 1(i)'s row-granular staleness: when a model's per-model read times out on
+// its own bound (capacityReadTimeout), the sweep's row for that model keeps
+// this value with the age of this observation.
+type capacityRow struct {
+	inFlight   int
+	observedAt time.Time
+}
+
+// noteCapacityInFlight records a successfully read in-flight count and
+// stamps the observation. The llama.cpp reader calls it for every resident
+// model whose usage source answered: the busy rows of a loaded child's
+// /slots, and the implied zero of a sleeping child's props.
+func (e *Executor) noteCapacityInFlight(engine, model string, inFlight int) {
+	e.capacityRowsMu.Lock()
+	defer e.capacityRowsMu.Unlock()
+	if e.capacityRows == nil {
+		e.capacityRows = map[string]map[string]capacityRow{}
+	}
+	rows, ok := e.capacityRows[engine]
+	if !ok {
+		rows = map[string]capacityRow{}
+		e.capacityRows[engine] = rows
+	}
+	rows[model] = capacityRow{inFlight: inFlight, observedAt: time.Now()}
+}
+
+// retainedCapacityInFlight returns the last successfully observed in-flight
+// count for one model — for a sweep whose read of that model timed out —
+// together with the age of that observation. A nil value means the model was
+// never successfully observed: there is nothing to keep, and unknown beats
+// wrong.
+//
+// A failed read never writes here: repeated timeouts keep the value and its
+// original observation time, so the row's age keeps growing instead of being
+// restamped fresh by each failed sweep. That is what "the row ages toward
+// unknown" rests on — the age travels with the value, and only a successful
+// read replaces both.
+func (e *Executor) retainedCapacityInFlight(engine, model string) (value *int, age time.Duration) {
+	e.capacityRowsMu.Lock()
+	defer e.capacityRowsMu.Unlock()
+	row, ok := e.capacityRows[engine][model]
+	if !ok {
+		return nil, 0
+	}
+	return intPtr(row.inFlight), time.Since(row.observedAt)
 }
 
 // modelLists is the watcher's baseline: the last-good value of each per-engine

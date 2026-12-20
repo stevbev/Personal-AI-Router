@@ -229,6 +229,15 @@ type Executor struct {
 	// engine's opMu or mu, keeping the opMu → mu order untouched.
 	capacityMu sync.Mutex
 	capacity   map[string]engineCapacitySample
+	// capacityRows holds, per engine and model, the last successfully
+	// observed in-flight count and when that observation was made — the
+	// retention behind row-granular staleness (amendment 1(i)): a model whose
+	// per-model read times out keeps its row's value with its own age, and
+	// only a successful read overwrites either. The capacity sweep's reader
+	// is the only writer and reader; capacityRowsMu is a leaf like
+	// capacityMu.
+	capacityRowsMu sync.Mutex
+	capacityRows   map[string]map[string]capacityRow
 	// capacityPollInterval is the cadence of the capacity watch
 	// (loadedwatch.go). It is deliberately its own field rather than a second
 	// reading of loadedPollInterval: --loaded-poll-sec tunes the residency

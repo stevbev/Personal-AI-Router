@@ -328,8 +328,10 @@ func TestWatchCapacity_AHungSweepDoesNotDelayTheResidencyWatchOrItsModelsChanged
 		return capacityCeiling(h) != nil && h.gate.hitCount("/api/ps") > 0
 	})
 
-	// Wedge the capacity surface, then change what the engine has resident.
-	h.gate.gateOn("/slots", false)
+	// Wedge the engine's inventory surface — the connection-level one, since
+	// amendment 1(i) turned a hung per-model read into an aged row with a
+	// published sweep — then change what the engine has resident.
+	h.gate.gateOn("/models", false)
 	setResident(t, h) // evict everything: the residency sweep must see it
 
 	waitForCapacity(t, "engine:models-changed while capacity is hung", func() bool {
@@ -355,10 +357,14 @@ func TestWatchCapacity_AHungSweepDoesNotDelayTheResidencyWatchOrItsModelsChanged
 }
 
 // TestWatchCapacity_AbortsASweepThatOutlivesItsDeadlineAndKeepsThePreviousSample
-// is ruling R22's bounded requirement. A sweep is 1 + 2·models sequential
-// round-trips bounded only by the 30 s per-request header timeout, so the watch
-// has to put its own deadline on it: the sample keeps the previous value, and
-// the machinery is free to sweep again once the engine answers.
+// is the connection-level half of ruling R22's bounded requirement. The
+// per-read bound (capacityReadTimeout) covers the per-model proxied reads;
+// the router's own inventory read is not one of them, so a sweep whose
+// inventory read hangs still runs to its sweep deadline: the sample keeps the
+// previous value, and the machinery is free to sweep again once the engine
+// answers. (A hung per-model read no longer does this — amendment 1(i) ages
+// that one row and lets the sweep publish; see
+// TestLlamaCppSweep_HungModelRowAgesWithoutPoisoningSiblings.)
 func TestWatchCapacity_AbortsASweepThatOutlivesItsDeadlineAndKeepsThePreviousSample(t *testing.T) {
 	h := newCapacityWatchHarness(t)
 	ctx, cancel := context.WithCancel(context.Background())
@@ -369,10 +375,11 @@ func TestWatchCapacity_AbortsASweepThatOutlivesItsDeadlineAndKeepsThePreviousSam
 	go h.ex.watchCapacity(ctx)
 	waitForCapacity(t, "the first capacity sweep", func() bool { return capacityCeiling(h) != nil })
 
-	// The engine now says 4 slots and stops answering slot reads at all: no
-	// reader-side timeout, the request only returns when its context dies.
-	setCapacityCeiling(t, h, 4)
-	h.gate.gateOn("/slots", true)
+	// The engine's inventory read stops answering at all: no reader-side
+	// bound frees it, only the sweep's own deadline can. The ceiling stays
+	// at 8 for the whole hang — a sweep that publishes anything during it
+	// would be a leak past the gate.
+	h.gate.gateOn("/models", true)
 	blockedAt := time.Now()
 
 	time.Sleep(1500 * time.Millisecond)
@@ -385,8 +392,9 @@ func TestWatchCapacity_AbortsASweepThatOutlivesItsDeadlineAndKeepsThePreviousSam
 	require.GreaterOrEqual(t, abortedAt.Sub(blockedAt), capacitySweepTimeout-250*time.Millisecond,
 		"the sweep was released early, so the bound under test is not capacitySweepTimeout")
 
-	// The engine answers again: the same watch, with the single-flight flag
-	// free, brings the new ceiling in.
+	// The engine answers again and the ceiling moved: the same watch, with
+	// the single-flight flag free, brings the new number in.
+	setCapacityCeiling(t, h, 4)
 	h.gate.gateOff()
 	waitForCapacity(t, "the cache to report 4 slots once the engine answers", func() bool {
 		got := capacityCeiling(h)
@@ -472,12 +480,16 @@ func (c *logCapture) blackoutLines() []string {
 
 // TestWatchCapacity_WarnsOnceWhenSweepsStartMissingTheirDeadline pins the one
 // failure the 4 s bound can cause on its own. The bound is per sweep, so an
-// engine that is slow-but-alive — a llama.cpp router with several loaded
-// children whose proxied reads legitimately need longer together — fails every
-// sweep, publishes nothing, and would say so only in a debug line no operator
+// engine that is slow-but-alive — a llama.cpp router whose inventory read
+// legitimately needs longer than the sweep budget — fails every sweep,
+// publishes nothing, and would say so only in a debug line no operator
 // reads. The cache goes stale at the first miss, so that is the line that has
 // to reach Warn; the sweeps after it keep counting at Debug so a long blackout
 // does not turn the same fact into a wall of text.
+//
+// The wedge is on /models, the connection-level surface: amendment 1(i) gave
+// the per-model reads their own bound, so a hung per-model read ages its row
+// and the sweep still publishes — it is no longer a sweep-level miss.
 func TestWatchCapacity_WarnsOnceWhenSweepsStartMissingTheirDeadline(t *testing.T) {
 	h := newCapacityWatchHarness(t)
 	ctx, cancel := context.WithCancel(context.Background())
@@ -495,9 +507,9 @@ func TestWatchCapacity_WarnsOnceWhenSweepsStartMissingTheirDeadline(t *testing.T
 	slog.SetDefault(slog.New(captured))
 	t.Cleanup(func() { slog.SetDefault(previousLogger) })
 
-	// The engine stops answering slot reads and no reader-side bound frees
-	// them: every sweep now runs to its deadline and publishes nothing.
-	h.gate.gateOn("/slots", true)
+	// The engine stops answering its inventory and no reader-side bound frees
+	// it: every sweep now runs to its deadline and publishes nothing.
+	h.gate.gateOn("/models", true)
 
 	// The Warn has to name the engine: on a host running several, a bare
 	// "context deadline exceeded" tells an operator nothing to act on.

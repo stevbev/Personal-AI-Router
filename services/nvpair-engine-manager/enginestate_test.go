@@ -13,9 +13,11 @@ import (
 	"net/url"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 )
@@ -1129,4 +1131,223 @@ func TestLlamaCppLaunchArgs_IncludeTheMetricsFlagPAIRCannotAskTheUserToRemove(t 
 	require.NotContains(t, text, "--metrics", "the editable launch box must not show a flag the operator cannot remove: %s", text)
 	require.NotContains(t, text, "--sleep-idle-seconds", "idle policy stays hidden as before: %s", text)
 	require.Contains(t, text, "--host 127.0.0.1", "editable facts stay visible: %s", text)
+}
+
+// ---------------------------------------------------------------------------
+// Amendment 1(i): bounded capacity reads with row-granular staleness.
+// ---------------------------------------------------------------------------
+
+// TestLlamaCppSweep_HungModelRowAgesWithoutPoisoningSiblings is amendment
+// 1(i)'s pairing test: one model's /slots read parks past every bound under
+// test while a sibling answers, and the sweep must age that one row and go
+// on. The hung model's row keeps its last successfully observed in-flight
+// count with the age of that observation — never reset, never restamped by
+// the failed read — the busy sum, which the hung model undercounts, stays
+// unknown, and every healthy row and engine fact still updates.
+func TestLlamaCppSweep_HungModelRowAgesWithoutPoisoningSiblings(t *testing.T) {
+	m := testEngineManifest(fakeEngineBin)
+	m.Engine = "llamacpp"
+	ex := newTestExecutor(t, m)
+	t.Cleanup(func() { _ = ex.Stop("llamacpp") })
+	require.NoError(t, ex.Start(context.Background(), "llamacpp"), "start fake llama.cpp")
+	setEngineState(t, ex, "llamacpp", map[string]any{
+		"known":   true,
+		"metrics": true,
+		"models": []map[string]any{
+			{"name": llamaQwen, "status": "loaded", "slots": 8, "busy": 2, "n_ctx": 4096, "deferred": 3},
+			{"name": llamaDeep, "status": "loaded", "slots": 8, "busy": 0, "n_ctx": 2048, "deferred": 1},
+		},
+	})
+	st := engineStatusPort(t, ex, "llamacpp")
+
+	// Sweep one: both children answer. This seeds the bookkeeping the hung
+	// sweep ages from.
+	first, err := ex.readEngineCapacity(context.Background(), "llamacpp", st.Port, false)
+	require.NoError(t, err)
+	requireReported(t, "SlotsInUse (healthy sweep)", first.SlotsInUse, 2)
+	requireReported(t, "Models[qwen:7b].InFlightEngine (healthy sweep)", first.Models[llamaQwen].InFlightEngine, 2)
+
+	// The hung model's /slots answer now parks for 5 s — past every bound
+	// under test — and the sibling's occupancy moves, so its freshness is
+	// observable rather than assumed.
+	setEngineState(t, ex, "llamacpp", map[string]any{
+		"known":   true,
+		"metrics": true,
+		"models": []map[string]any{
+			{"name": llamaQwen, "status": "loaded", "slots": 8, "busy": 5, "slots_delay_ms": 5000, "n_ctx": 4096, "deferred": 3},
+			{"name": llamaDeep, "status": "loaded", "slots": 8, "busy": 1, "n_ctx": 2048, "deferred": 1},
+		},
+	})
+
+	began := time.Now()
+	second, err := ex.readEngineCapacity(context.Background(), "llamacpp", st.Port, false)
+	elapsed := time.Since(began)
+	require.NoError(t, err, "a hung model read is an unknown answer, not a failed sweep")
+	require.Less(t, elapsed, capacityReadTimeout+time.Second,
+		"the hung read must be cut at the per-read bound, not run out to the fake's 5 s delay")
+
+	// The hung model's row ages: the in-flight count is the last
+	// successfully observed one, kept as it was.
+	requireReported(t, "Models[qwen:7b].InFlightEngine (kept from the last successful read)", second.Models[llamaQwen].InFlightEngine, 2)
+	// The row still exists: a row is the ownership claim, and a hung read is
+	// not an unload.
+	require.True(t, second.Models[llamaQwen].Loaded, "the hung model is still resident as far as the inventory says")
+	// Its slot facts are what the hung read left them: unknown, never guessed.
+	requireUnknown(t, "Models[qwen:7b].SlotsShare (the hung read stated no rows)", second.Models[llamaQwen].SlotsShare)
+	requireUnknown(t, "Models[qwen:7b].ContextPerSlot (the hung read stated no rows)", second.Models[llamaQwen].ContextPerSlot)
+	// The sibling stays fresh: its new occupancy is on the row.
+	requireReported(t, "Models[deepseek:r1].InFlightEngine (sibling fresh)", second.Models[llamaDeep].InFlightEngine, 1)
+	// The busy sum with a hung model is an undercount — unknown beats wrong.
+	requireUnknown(t, "SlotsInUse (a busy-row sum with a hung model is an undercount)", second.SlotsInUse)
+	// The queue sum follows its own sources: every model's /metrics answered,
+	// so it stands.
+	requireReported(t, "QueueLength (the queue's own sources all answered)", second.QueueLength, 4)
+	// The ceiling stands on the children that answered.
+	requireReported(t, "SlotsTotal (stated by the answering child)", second.SlotsTotal, 8)
+}
+
+// deadlineCaptureTransport records the context deadline each capacity read
+// left with, so a test can see the bound every read actually carried. Only
+// the four capacity surfaces are recorded, whatever else the shared client
+// carries.
+type deadlineCaptureTransport struct {
+	mu    sync.Mutex
+	reads []capturedDeadline
+}
+
+// capturedDeadline is one capacity read as it left: which surface, and the
+// deadline its context carried (hasBound false when the read inherited the
+// caller's context unmodified).
+type capturedDeadline struct {
+	path      string
+	hasBound  bool
+	remaining time.Duration
+}
+
+func (c *deadlineCaptureTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if path := req.URL.Path; path == "/models" || path == "/slots" || path == "/props" || path == "/metrics" {
+		key := path
+		if q := req.URL.RawQuery; q != "" {
+			key += "?" + q
+		}
+		rec := capturedDeadline{path: key}
+		if deadline, ok := req.Context().Deadline(); ok {
+			rec.hasBound = true
+			rec.remaining = time.Until(deadline)
+		}
+		c.mu.Lock()
+		c.reads = append(c.reads, rec)
+		c.mu.Unlock()
+	}
+	return http.DefaultTransport.RoundTrip(req)
+}
+
+// TestLlamaCppSweep_AllReadsBoundedIndividually pins the shape of the bound
+// itself: every per-model proxied read carries its own ~2 s deadline — not
+// the sweep's 4 s budget, and not one deadline shared across the sweep. The
+// first model's /slots read is deliberately slowed by 500 ms (still under
+// the bound): a sweep-wide or per-model bound would hand every later read
+// less than 2 s, while a per-read bound hands each one a fresh full 2 s.
+func TestLlamaCppSweep_AllReadsBoundedIndividually(t *testing.T) {
+	m := testEngineManifest(fakeEngineBin)
+	m.Engine = "llamacpp"
+	// The health probe is disabled because this test swaps ex.client after
+	// Start, and the probe loop reads it on every tick — a concurrent
+	// swap of a field a goroutine reads is a data race whatever the test
+	// means to do. The capacity reads are the only client users here.
+	platform := m.Platforms[runtime.GOOS+"/"+runtime.GOARCH]
+	platform.Runtime.Health = nil
+	m.Platforms[runtime.GOOS+"/"+runtime.GOARCH] = platform
+	ex := newTestExecutor(t, m)
+	t.Cleanup(func() { _ = ex.Stop("llamacpp") })
+	require.NoError(t, ex.Start(context.Background(), "llamacpp"), "start fake llama.cpp")
+	setEngineState(t, ex, "llamacpp", map[string]any{
+		"known":   true,
+		"metrics": true,
+		"models": []map[string]any{
+			{"name": llamaQwen, "status": "loaded", "slots": 8, "busy": 1, "slots_delay_ms": 500, "n_ctx": 4096, "deferred": 0},
+			{"name": llamaDeep, "status": "sleeping", "slots": 8, "busy": 0, "n_ctx": 2048, "deferred": 0},
+		},
+	})
+	st := engineStatusPort(t, ex, "llamacpp")
+
+	capture := &deadlineCaptureTransport{}
+	ex.client = &http.Client{Transport: capture}
+	sample, err := ex.readEngineCapacity(context.Background(), "llamacpp", st.Port, false)
+	require.NoError(t, err)
+	requireReported(t, "SlotsInUse (the sweep completed)", sample.SlotsInUse, 1)
+
+	// The sweep's reads are exactly the inventory plus each resident model's
+	// surfaces — once each: a retry would be a second wake attempt and must
+	// not exist.
+	paths := make([]string, 0, len(capture.reads))
+	for _, rec := range capture.reads {
+		paths = append(paths, rec.path)
+	}
+	require.ElementsMatch(t, []string{
+		"/models",
+		"/slots" + q(llamaQwen),
+		"/metrics" + q(llamaQwen),
+		"/props" + q(llamaDeep),
+		"/metrics" + q(llamaDeep),
+	}, paths, "the sweep is the inventory read plus each resident model's surfaces, once each")
+
+	for _, rec := range capture.reads {
+		if rec.path == "/models" {
+			// The router's own inventory is not a proxied per-model read: it
+			// keeps the sweep's context and is bounded only by the sweep
+			// deadline — the stage-1 contract pinned by
+			// TestLlamaCppSweep_ConnectionDownStillPublishesNothing.
+			require.False(t, rec.hasBound, "the inventory read must not carry a per-read bound")
+			continue
+		}
+		require.True(t, rec.hasBound, "per-model read %s carried no deadline", rec.path)
+		require.Greater(t, rec.remaining, capacityReadTimeout-200*time.Millisecond,
+			"per-model read %s carried %v of its %v bound: a shared or sweep-wide deadline lets later reads inherit the time the earlier ones spent", rec.path, rec.remaining, capacityReadTimeout)
+		require.LessOrEqual(t, rec.remaining, capacityReadTimeout+100*time.Millisecond,
+			"per-model read %s carried %v: the bound under test is %v, not the whole sweep budget", rec.path, rec.remaining, capacityReadTimeout)
+	}
+}
+
+// TestLlamaCppSweep_ConnectionDownStillPublishesNothing is the stage-1 pin
+// against the per-read bound: a connection-level failure — the router's own
+// inventory surface stops answering — still fails the whole sweep, publishes
+// nothing, and leaves the previous sample in the cache. The per-read bound
+// belongs to the per-model proxied reads; the connection-level surface keeps
+// the sweep deadline, and a sweep that published nothing still counts as
+// missed.
+func TestLlamaCppSweep_ConnectionDownStillPublishesNothing(t *testing.T) {
+	h := newCapacityWatchHarness(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	h.ex.capacityPollInterval = 50 * time.Millisecond
+
+	setCapacityCeiling(t, h, 8)
+	go h.ex.watchCapacity(ctx)
+	waitForCapacity(t, "the seed sweep", func() bool { return capacityCeiling(h) != nil })
+	require.Equal(t, 8, *capacityCeiling(h), "the seed sweep published the ceiling")
+
+	// The router's inventory read stops answering: the request only returns
+	// when its context dies, which is the sweep deadline's job to do.
+	h.gate.gateOn("/models", true)
+	blockedAt := time.Now()
+
+	time.Sleep(1500 * time.Millisecond)
+	got := capacityCeiling(h)
+	require.NotNil(t, got, "a mid-flight sweep must not empty the cache")
+	require.Equal(t, 8, *got, "the previous sample survives while the sweep is hung")
+
+	waitForCapacity(t, "the hung inventory read to be released by the sweep deadline", func() bool {
+		_, done := h.gate.abortAt()
+		return done
+	})
+	abortedAt, _ := h.gate.abortAt()
+	require.GreaterOrEqual(t, abortedAt.Sub(blockedAt), capacitySweepTimeout-250*time.Millisecond,
+		"the connection-level read is bounded by the sweep deadline, not the per-read bound")
+	waitForCapacity(t, "the missed sweep to be counted", func() bool {
+		return h.ex.capacitySweepStreak.Load() >= 1
+	})
+	got = capacityCeiling(h)
+	require.NotNil(t, got, "a failed sweep must not empty the cache")
+	require.Equal(t, 8, *got, "a failed sweep publishes nothing; the cache keeps the previous sample")
 }

@@ -62,6 +62,18 @@ import (
 // llamaMetricRequestsDeferred is the recorded gauge for the deferred count.
 const llamaMetricRequestsDeferred = "llamacpp:requests_deferred"
 
+// capacityReadTimeout bounds one proxied per-model capacity read — /slots,
+// /props or /metrics carrying a model parameter — inside a llama.cpp sweep
+// (ruling R44; amendment 1(i)). The bound is per read, not per sweep:
+// capacitySweepTimeout (loadedwatch.go) still backs the whole sweep, but a
+// single hung read must not run the sweep out to its deadline and poison the
+// siblings' rows — and /slots is the read that queues in the child until the
+// model wakes (server-context.cpp:4729-4769), which is exactly the read that
+// must not park a sweep. The router's own /models is not a proxied read and
+// keeps the sweep's context: a connection-level failure still fails the whole
+// sweep and publishes nothing (the stage-1 contract).
+const capacityReadTimeout = 2 * time.Second
+
 // llamaModelStatuses are the status.value spellings the pinned build emits
 // (server-models.h:52-62). Anything outside the set is a model the reader
 // cannot classify — a version bump renaming "loaded", say: its row is skipped
@@ -173,25 +185,44 @@ func (e *Executor) readLlamaCppCapacity(ctx context.Context, engine string, port
 			// --sleep-idle-seconds does), so the engine's own report implies
 			// zero in flight.
 			var props llamaChildProps
-			if err := e.readEngineState(ctx, port, "/props"+query, &props); err != nil {
-				if ctxErr := ctx.Err(); ctxErr != nil {
-					return sample, ctxErr
-				}
-			} else {
+			readCtx, cancel := context.WithTimeout(ctx, capacityReadTimeout)
+			err := e.readEngineState(readCtx, port, "/props"+query, &props)
+			boundErr := readCtx.Err() // the bound's own verdict, read before cancel overwrites it
+			cancel()
+			switch {
+			case err == nil:
 				entry.SlotsShare = intPtr(props.TotalSlots)
 				entry.ContextPerSlot = intPtr(props.DefaultGenerationSettings.Nctx)
 				entry.InFlightEngine = intPtr(0)
+				e.noteCapacityInFlight(engine, row.ID, 0)
 				pools = append(pools, props.TotalSlots)
 				slotContexts = append(slotContexts, props.DefaultGenerationSettings.Nctx)
 				inUseReported++
+			case ctx.Err() != nil:
+				return sample, ctx.Err() // the sweep itself died; it publishes nothing
+			case boundErr != nil:
+				// Amendment 1(i): this model's read timed out on its own bound
+				// while the sweep lives on. The row keeps its last observed
+				// in-flight count with the age of that observation — never
+				// reset or restamped by the failed read — and the engine-wide
+				// sums stay incomplete without it.
+				kept, age := e.retainedCapacityInFlight(engine, row.ID)
+				entry.InFlightEngine = kept
+				slog.Debug("llama.cpp model props read timed out; the row ages with its last observed in-flight count",
+					"engine", engine, "model", row.ID, "timeout", capacityReadTimeout, "in_flight_age", age)
+			default:
+				// The engine answered with a transport-level failure: the row
+				// states what the inventory said and every slot fact stays
+				// nil, as it always has.
 			}
 		} else {
 			var rows []llamaSlotRow
-			if err := e.readEngineState(ctx, port, "/slots"+query, &rows); err != nil {
-				if ctxErr := ctx.Err(); ctxErr != nil {
-					return sample, ctxErr
-				}
-			} else {
+			readCtx, cancel := context.WithTimeout(ctx, capacityReadTimeout)
+			err := e.readEngineState(readCtx, port, "/slots"+query, &rows)
+			boundErr := readCtx.Err() // the bound's own verdict, read before cancel overwrites it
+			cancel()
+			switch {
+			case err == nil:
 				busy := 0
 				for _, r := range rows {
 					if r.IsProcessing {
@@ -206,23 +237,52 @@ func (e *Executor) readLlamaCppCapacity(ctx context.Context, engine string, port
 					entry.ContextPerSlot = intPtr(rows[0].Nctx)
 					slotContexts = append(slotContexts, rows[0].Nctx)
 				}
+				e.noteCapacityInFlight(engine, row.ID, busy)
 				pools = append(pools, len(rows))
 				inUse += busy
 				inUseReported++
+			case ctx.Err() != nil:
+				return sample, ctx.Err() // the sweep itself died; it publishes nothing
+			case boundErr != nil:
+				// Amendment 1(i): the model's slots read timed out on its own
+				// bound — the read that queues in the child until the model
+				// wakes is exactly the one that must not run the sweep out.
+				// The row keeps its last observed in-flight count with the age
+				// of that observation (never reset or restamped by the failed
+				// read), its slot facts stay unknown, and the busy sum — which
+				// this model undercounts — stays unreported.
+				kept, age := e.retainedCapacityInFlight(engine, row.ID)
+				entry.InFlightEngine = kept
+				slog.Debug("llama.cpp model slots read timed out; the row ages with its last observed in-flight count",
+					"engine", engine, "model", row.ID, "timeout", capacityReadTimeout, "in_flight_age", age)
+			default:
+				// The engine answered with a transport-level failure: the row
+				// states what the inventory said and every slot fact stays
+				// nil, as it always has.
 			}
 		}
 
 		// The deferred count is the one fact /metrics contributes (R13).
 		// A sleeping child answers it without being woken: get_metrics
 		// branches on queue_tasks.is_sleeping() and renders cached_metrics
-		// with no task enqueued (server-context.cpp:4674-4689).
-		if body, err := e.fetchEngine(ctx, port, "/metrics"+query); err == nil {
+		// with no task enqueued (server-context.cpp:4674-4689). The read
+		// carries the same per-read bound as the model's other surfaces; a
+		// /metrics cut short by it leaves the queue sum incomplete exactly as
+		// any failed metrics read does, and changes nothing else on the row.
+		metricsCtx, cancelMetrics := context.WithTimeout(ctx, capacityReadTimeout)
+		body, metricsErr := e.fetchEngine(metricsCtx, port, "/metrics"+query)
+		metricsBoundErr := metricsCtx.Err() // the bound's own verdict, read before cancel overwrites it
+		cancelMetrics()
+		if metricsErr == nil {
 			if value, ok := scanGauge(body, llamaMetricRequestsDeferred); ok {
 				deferred += value
 				deferredReported++
 			}
 		} else if ctxErr := ctx.Err(); ctxErr != nil {
-			return sample, ctxErr
+			return sample, ctxErr // the sweep itself died; it publishes nothing
+		} else if metricsBoundErr != nil {
+			slog.Debug("llama.cpp model metrics read timed out; the queue sum stays incomplete",
+				"engine", engine, "model", row.ID, "timeout", capacityReadTimeout)
 		}
 		sample.Models[row.ID] = entry
 	}
@@ -241,8 +301,10 @@ func (e *Executor) readLlamaCppCapacity(ctx context.Context, engine string, port
 	// Engine-wide usage is all-or-nothing over the WHOLE model set: zero
 	// running models (empty list, or statuses the reader could not classify)
 	// would sum nothing at all, and an unrecognized status among running
-	// ones would omit that model's rows — either way publishing "0 in use"
-	// or a partial sum on an engine that may be saturated. QueueLength
+	// ones — or a model whose own read timed out on capacityReadTimeout —
+	// would omit that model's rows: either way publishing "0 in use" or a
+	// partial sum on an engine that may be saturated. A busy-row sum with a
+	// hung model is an undercount, and unknown beats wrong. QueueLength
 	// follows the identical rule; the symmetry is the point.
 	if running > 0 && !unrecognized && inUseReported == running {
 		sample.SlotsInUse = intPtr(inUse)
