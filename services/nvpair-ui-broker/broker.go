@@ -386,6 +386,20 @@ type Broker struct {
 	priorityGeneration uint64
 	priorityApplyMu    sync.Mutex
 
+	// modelFrames caches one constrained order per (engine, model) key beside
+	// the node-wide ranking, each carrying its own broker-minted generation.
+	// Guarded by schedMu. The cache is per key because the dedupe is: two keys
+	// may legitimately carry the same Nodes order, and a process-wide
+	// comparison would drop the second as a duplicate.
+	//
+	// modelPriorityApplyMu serializes asynchronous model/set-priority
+	// deliveries — the per-key counterpart of priorityApplyMu, so a stale
+	// generation is skipped before it can overwrite a newer order for the same
+	// key. Kept separate from priorityApplyMu so the two fan-outs cannot queue
+	// behind each other.
+	modelFrames          map[schedulerwire.ModelKey]cachedModelFrame
+	modelPriorityApplyMu sync.Mutex
+
 	// schedulerFeedMu serializes scheduler initialization with live discovery
 	// and workload fanout. A restarted scheduler receives its active workload
 	// baseline before its discovery baseline, then only newer live events.
@@ -1873,7 +1887,9 @@ func (b *Broker) forwardSettingsNotification(method string, params json.RawMessa
 // forwardSchedulerNotification is the hook startRPCWorker invokes on the
 // scheduler's reader goroutine for every notification it emits. Its errors:*
 // reports go into the pipeline like every other producer's; schedule:priority
-// is cached and fanned out to the matching proxy via node/set-priority.
+// is cached and fanned out to the matching proxy via node/set-priority, and
+// schedule:model-priority is cached per (engine, model) key and fanned out via
+// model/set-priority.
 func (b *Broker) forwardSchedulerNotification(method string, params json.RawMessage) {
 	if b.dispatchErrorsNotif("scheduler", method, params) {
 		return
@@ -1894,6 +1910,24 @@ func (b *Broker) forwardSchedulerNotification(method string, params json.RawMess
 		// blocks on the proxy's response, so calling it inline would stall the
 		// scheduler's notification stream.
 		go b.applyPriority(generation)
+		return
+	}
+	if method == schedulerwire.MethodModelPriority {
+		var p schedulerwire.ModelPriority
+		if err := json.Unmarshal(params, &p); err != nil {
+			slog.Warn("bad schedule:model-priority payload", "err", err)
+			return
+		}
+		generation, fresh := b.cacheModelFrame(p)
+		if !fresh {
+			// The scheduler's duplicate emission of one recompute for this key.
+			// Dropped here, before it mints a generation, exactly like the
+			// node-wide frame above.
+			return
+		}
+		// Off the reader goroutine: the model/set-priority round-trip blocks on
+		// the proxy's response, same as the node-wide fan-out.
+		go b.applyModelPriority(p.Key(), generation)
 		return
 	}
 	slog.Debug("ignoring scheduler notification", "method", method)
@@ -2059,11 +2093,12 @@ func (b *Broker) replayProxyStateAfterSpawn() {
 	b.repushPriority(ctx)
 }
 
-// repushPriority re-sends the cached ranking after a proxy (re)spawns, because
-// a fresh child starts with no scheduler state. A no-op when nothing has been
-// cached yet.
+// repushPriority re-sends the cached scheduler state after a proxy
+// (re)spawns, because a fresh child starts with none: the node-wide ranking
+// exactly as before, plus every cached (engine, model) frame at its cached
+// generation. A no-op when nothing has been cached yet.
 //
-// It reuses the current generation rather than minting one, so the child's
+// It reuses the current generations rather than minting any, so the child's
 // idempotency check makes a repush to a proxy that never lost its state
 // harmless — which is what lets several spawn paths call this without
 // coordinating.
@@ -2089,11 +2124,124 @@ func (b *Broker) repushPriority(ctx context.Context) {
 	b.schedMu.Lock()
 	have := b.havePriority
 	priority := b.lastPriority.Clone()
+	modelFrames := b.cachedModelFramesLocked()
 	b.schedMu.Unlock()
-	if !have {
+
+	if have {
+		b.sendPriority(ctx, priority)
+	}
+
+	// The model frames replay ungated too, each at its cached generation: a
+	// respawned child applies nothing until told, and the proxy's per-key
+	// generation rules turn a frame the child already has into an acknowledged
+	// no-op. Serialized against live model deliveries so a replay cannot
+	// interleave with one, and deliberately not gated on a generation for the
+	// same reason as the node-wide frame above.
+	b.modelPriorityApplyMu.Lock()
+	for _, frame := range modelFrames {
+		b.sendModelPriority(ctx, frame)
+	}
+	b.modelPriorityApplyMu.Unlock()
+}
+
+// cachedModelFrame is one (engine, model) constrained order as the broker
+// cached it, with the broker-minted generation stamped onto the frame.
+type cachedModelFrame struct {
+	priority schedulerwire.ModelPriority
+}
+
+// cacheModelFrame records a new (engine, model) constrained order and returns
+// its broker-minted generation, or reports fresh=false when the frame is
+// identical to the cached one for that key.
+//
+// The dedupe is per key, unlike the node-wide ranking above: the scheduler
+// emits each key's frame once per recompute, and two keys may legitimately
+// carry the same Nodes order — a process-wide comparison would drop a real
+// frame for a different model as a duplicate.
+//
+// Each key's generation is minted from its own counter, derived from the
+// cached frame: a repush re-sends cached frames without mutating the cache, so
+// the counter survives it. The first frame for a key gets generation 1 — never
+// zero, which the proxy rejects.
+func (b *Broker) cacheModelFrame(frame schedulerwire.ModelPriority) (generation uint64, fresh bool) {
+	b.schedMu.Lock()
+	defer b.schedMu.Unlock()
+
+	key := frame.Key()
+	if cached, ok := b.modelFrames[key]; ok && cached.priority.SameFrame(frame) {
+		return cached.priority.Generation, false
+	}
+	if b.modelFrames == nil {
+		b.modelFrames = make(map[schedulerwire.ModelKey]cachedModelFrame)
+	}
+	frame = frame.Clone()
+	frame.Generation = b.modelFrames[key].priority.Generation + 1
+	b.modelFrames[key] = cachedModelFrame{priority: frame}
+	return frame.Generation, true
+}
+
+// applyModelPriority delivers one cached per-key generation to every live
+// proxy. A stale generation is silently skipped; a key with no proxy is a
+// logged no-op and picks the frame up from the replay on its next spawn.
+func (b *Broker) applyModelPriority(key schedulerwire.ModelKey, generation uint64) {
+	b.deliverModelFrame(key, generation, func(frame schedulerwire.ModelPriority) {
+		b.sendModelPriority(context.Background(), frame)
+	})
+}
+
+// sendModelPriority delivers one (engine, model) constrained order to every
+// live proxy as model/set-priority. Shared by the scheduler's gated fan-out
+// and the ungated spawn replay, like sendPriority, so both agree on how a
+// delivery is made and only differ on when one is allowed. One call per
+// distinct proxy handle: one process hosts every facade.
+func (b *Broker) sendModelPriority(ctx context.Context, frame schedulerwire.ModelPriority) {
+	params, err := json.Marshal(frame)
+	if err != nil {
+		slog.Warn("marshal model/set-priority failed", "err", err)
 		return
 	}
-	b.sendPriority(ctx, priority)
+	for _, target := range b.livePriorityTargets() {
+		if _, rpcErr, err := target.proxy.Call(ctx, "model/set-priority", params); err != nil {
+			slog.Warn("model/set-priority call failed", "engine", target.engine, "model", frame.Model, "err", err)
+		} else if rpcErr != nil {
+			slog.Warn("model/set-priority rejected", "engine", target.engine, "model", frame.Model,
+				"code", rpcErr.Code, "msg", rpcErr.Message)
+		}
+	}
+}
+
+// deliverModelFrame serializes deliveries and invokes deliver only if
+// generation is still current for the key. It is split from the proxy call so
+// ordering can be verified without a subprocess, like deliverPrioritySnapshot.
+func (b *Broker) deliverModelFrame(key schedulerwire.ModelKey, generation uint64, deliver func(schedulerwire.ModelPriority)) {
+	b.modelPriorityApplyMu.Lock()
+	defer b.modelPriorityApplyMu.Unlock()
+
+	b.schedMu.Lock()
+	cached, ok := b.modelFrames[key]
+	if !ok || cached.priority.Generation != generation {
+		b.schedMu.Unlock()
+		return
+	}
+	frame := cached.priority.Clone()
+	b.schedMu.Unlock()
+
+	deliver(frame)
+}
+
+// cachedModelFramesLocked returns every cached model frame as an independently
+// owned clone, each carrying the generation the broker minted for it. The
+// caller holds schedMu. The keys are independent state, so the replay order —
+// map iteration — is not part of the contract.
+func (b *Broker) cachedModelFramesLocked() []schedulerwire.ModelPriority {
+	if len(b.modelFrames) == 0 {
+		return nil
+	}
+	frames := make([]schedulerwire.ModelPriority, 0, len(b.modelFrames))
+	for _, cached := range b.modelFrames {
+		frames = append(frames, cached.priority.Clone())
+	}
+	return frames
 }
 
 // onErrorsUpdate relays an errors:update snapshot from nvpair-errors straight

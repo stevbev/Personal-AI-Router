@@ -269,6 +269,167 @@ func TestRepushPriority_DeliversCompleteSnapshotToReplacementProxy(t *testing.T)
 	waitSchedulerTestChannel(t, replayed, "priority replay did not finish")
 }
 
+// The scheduler emits one frame per (engine, model) key per recompute, and
+// re-emits an unchanged frame when nothing moved. The broker's dedupe is per
+// key: an identical frame for the same key must not mint another generation,
+// while a different key carrying the same Nodes order is a real frame for a
+// different model, not a duplicate. Driven through the notification hook the
+// scheduler's reader goroutine invokes.
+func TestBroker_ModelFramesDedupePerKey(t *testing.T) {
+	b := &Broker{}
+	frameA := schedulerwire.ModelPriority{Engine: "ollama", Model: "a", Nodes: []string{"n1", "n2"}}
+	frameB := schedulerwire.ModelPriority{Engine: "ollama", Model: "b", Nodes: []string{"n1", "n2"}}
+
+	notify := func(frame schedulerwire.ModelPriority) {
+		t.Helper()
+		params, err := json.Marshal(frame)
+		require.NoError(t, err, "marshal frame")
+		b.forwardSchedulerNotification(schedulerwire.MethodModelPriority, params)
+	}
+
+	notify(frameA)
+	notify(frameA) // the scheduler's duplicate emission of one recompute
+
+	b.schedMu.Lock()
+	cachedA, ok := b.modelFrames[frameA.Key()]
+	b.schedMu.Unlock()
+	require.True(t, ok, "the first frame for model %q was not cached", frameA.Model)
+	require.Equal(t, uint64(1), cachedA.priority.Generation, "the duplicate frame minted a second generation for model %q", frameA.Model)
+	require.True(t, cachedA.priority.SameFrame(frameA), "the cached frame for model %q is not the one the scheduler sent", frameA.Model)
+
+	// Same Nodes order, different key: a process-wide comparison would call
+	// this a duplicate of model "a"'s frame. It is a real frame for a
+	// different model and must be cached under its own key and generation.
+	notify(frameB)
+
+	b.schedMu.Lock()
+	cachedB, ok := b.modelFrames[frameB.Key()]
+	b.schedMu.Unlock()
+	require.True(t, ok, "the frame for model %q was treated as a duplicate of model %q", frameB.Model, frameA.Model)
+	require.Equal(t, uint64(1), cachedB.priority.Generation, "a new key's first frame did not start its own generation counter at 1")
+	require.True(t, cachedB.priority.SameFrame(frameB), "the cached frame for model %q is not the one the scheduler sent", frameB.Model)
+}
+
+// Each key's generation is minted from its own counter: successive changes to
+// one key advance only that key's number, and a second key counts from 1
+// independently. The counter is minted from the cached frame, so a repush —
+// which re-sends cached frames without mutating the cache — cannot rewind it.
+func TestBroker_ModelGenerationMonotonicPerKey(t *testing.T) {
+	b := &Broker{}
+	frame := func(engine, model, node string) schedulerwire.ModelPriority {
+		return schedulerwire.ModelPriority{Engine: engine, Model: model, Nodes: []string{node}}
+	}
+
+	first, fresh := b.cacheModelFrame(frame("ollama", "a", "n1"))
+	require.True(t, fresh, "the first frame for a key was treated as a duplicate")
+	require.Equal(t, uint64(1), first, "a key's first frame was not minted generation 1; the proxy rejects zero")
+
+	second, fresh := b.cacheModelFrame(frame("ollama", "a", "n2"))
+	require.True(t, fresh, "a changed frame was treated as a duplicate")
+	require.Equal(t, uint64(2), second, "a changed frame did not advance its key's counter")
+
+	third, fresh := b.cacheModelFrame(frame("ollama", "a", "n3"))
+	require.True(t, fresh, "a changed frame was treated as a duplicate")
+	require.Equal(t, uint64(3), third, "a changed frame did not advance its key's counter")
+
+	// Re-emitting the latest unchanged frame is still a duplicate.
+	again, fresh := b.cacheModelFrame(frame("ollama", "a", "n3"))
+	require.False(t, fresh, "an unchanged frame minted a new generation")
+	require.Equal(t, third, again, "the duplicate moved the generation")
+
+	// Key B counts from 1 on its own, no matter how far A has advanced.
+	bFirst, fresh := b.cacheModelFrame(frame("ollama", "b", "n1"))
+	require.True(t, fresh, "key B's first frame was treated as a duplicate of key A's")
+	require.Equal(t, uint64(1), bFirst, "key B did not start its own counter at 1")
+
+	bSecond, fresh := b.cacheModelFrame(frame("ollama", "b", "n2"))
+	require.True(t, fresh, "a changed frame for key B was treated as a duplicate")
+	require.Equal(t, uint64(2), bSecond, "key B's counter did not advance independently")
+
+	// A further change to A still advances A's counter past B's.
+	aFourth, fresh := b.cacheModelFrame(frame("ollama", "a", "n4"))
+	require.True(t, fresh, "a changed frame for key A was treated as a duplicate")
+	require.Equal(t, uint64(4), aFourth, "key A's counter did not keep advancing independently of key B")
+}
+
+// A respawned proxy starts with no scheduler state. The repush must replay the
+// node-wide ranking and every cached (engine, model) frame, each at the
+// generation the broker minted for it — not a freshly minted one — so the
+// child can recognize a redelivery and the proxy's generation gate stays
+// meaningful.
+func TestBroker_RepushReplaysEveryKey(t *testing.T) {
+	brokerSide, proxySide := net.Pipe()
+	t.Cleanup(func() {
+		_ = brokerSide.Close()
+		_ = proxySide.Close()
+	})
+	proxy := &proxyProcess{peer: NewPeer(NewCodec(brokerSide))}
+	go proxy.peer.Serve(nil, nil)
+
+	b := &Broker{}
+	nodeWide := schedulerwire.Priority{Nodes: []string{"b", "a"}}
+	nodeGen, _ := b.cachePrioritySnapshot(nodeWide)
+
+	frameA := schedulerwire.ModelPriority{Engine: "ollama", Model: "a", Nodes: []string{"n1"}}
+	_, _ = b.cacheModelFrame(frameA)
+	// Advance A once so its cached generation is not the counter's first:
+	// the replay must re-send the cached number, not mint a new one.
+	cachedA := schedulerwire.ModelPriority{Engine: "ollama", Model: "a", Nodes: []string{"n1", "n2"}}
+	cachedGenA, _ := b.cacheModelFrame(cachedA)
+	frameB := schedulerwire.ModelPriority{Engine: "llamacpp", Model: "m", Nodes: []string{"n2"}, Saturated: true, RetryAfterSeconds: 7}
+	cachedGenB, _ := b.cacheModelFrame(frameB)
+
+	b.setProxy(proxy) // replacement proxy starts with no scheduler state
+
+	replayed := make(chan struct{})
+	go func() {
+		b.repushPriority(context.Background())
+		close(replayed)
+	}()
+
+	require.NoError(t, proxySide.SetDeadline(time.Now().Add(2*time.Second)), "set proxy pipe deadline")
+	codec := NewCodec(proxySide)
+
+	request := readSchedulerTestMessage(t, codec)
+	require.Equal(t, "node/set-priority", request.Method, "first replayed request method")
+	var gotPriority schedulerwire.Priority
+	require.NoError(t, json.Unmarshal(request.Params, &gotPriority), "decode replayed node-wide priority")
+	require.True(t, gotPriority.SameRanking(nodeWide), "replayed node-wide frame (%v)", gotPriority)
+	require.Equal(t, nodeGen, gotPriority.Generation, "replayed node-wide generation")
+	require.NoError(t, codec.Respond(request.ID, map[string]int{"count": len(gotPriority.Nodes)}), "respond to node-wide replay")
+
+	// One model/set-priority per cached key. Look each frame up by model:
+	// the replay promises every key is delivered, not in which order.
+	readModelFrame := func() schedulerwire.ModelPriority {
+		t.Helper()
+		request := readSchedulerTestMessage(t, codec)
+		require.Equal(t, "model/set-priority", request.Method, "replayed model frame method")
+		var got schedulerwire.ModelPriority
+		require.NoError(t, json.Unmarshal(request.Params, &got), "decode replayed model frame")
+		require.NoError(t, codec.Respond(request.ID, map[string]any{}), "respond to model frame replay")
+		return got
+	}
+	firstModelFrame := readModelFrame()
+	secondModelFrame := readModelFrame()
+	byModel := map[string]schedulerwire.ModelPriority{
+		firstModelFrame.Model:  firstModelFrame,
+		secondModelFrame.Model: secondModelFrame,
+	}
+	require.Len(t, byModel, 2, "one replayed frame per cached key")
+
+	gotA := byModel["a"]
+	require.Equal(t, cachedA.Engine, gotA.Engine, "replayed engine for model a")
+	require.True(t, cachedA.SameFrame(gotA), "replayed frame for model a (%v), want (%v)", gotA, cachedA)
+	require.Equal(t, cachedGenA, gotA.Generation, "replayed generation for model a must be the cached one, not a freshly minted one")
+
+	gotB := byModel["m"]
+	require.Equal(t, frameB.Engine, gotB.Engine, "replayed engine for model m")
+	require.True(t, frameB.SameFrame(gotB), "replayed frame for model m (%v), want (%v)", gotB, frameB)
+	require.Equal(t, cachedGenB, gotB.Generation, "replayed generation for model m must be the cached one, not a freshly minted one")
+
+	waitSchedulerTestChannel(t, replayed, "priority replay did not finish")
+}
+
 func waitSchedulerTestChannel(t *testing.T, ch <-chan struct{}, failure string) {
 	t.Helper()
 	select {
