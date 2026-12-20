@@ -24,6 +24,7 @@ import (
 	"strings"
 
 	"nvpair-shared/engines"
+	"nvpair-shared/models"
 )
 
 // routeRole classifies an inbound request path. It carries the HTTP method
@@ -71,15 +72,19 @@ const (
 // pairing: it dedupes on the upstream identity verbatim, as the pre-unification
 // proxies both did, while nodeAdvertisesModel still normalizes. Widening the
 // claim to "both list paths" would describe code that does not exist.
-type modelNaming int
+//
+// The rule itself lives in nvpair-shared/models, because the scheduler's
+// constrained orders and the per-key frame lookup must normalize with the same
+// code the proxy does. The local names stay as the profile table's vocabulary.
+type modelNaming = models.Naming
 
 const (
 	// impliedLatestTag is Ollama's convention: an untagged name means the
 	// ":latest" tag, so "llama3" and "llama3:latest" are one model.
-	impliedLatestTag modelNaming = iota
+	impliedLatestTag = models.ImpliedLatestTag
 
 	// exactID compares identifiers byte for byte.
-	exactID
+	exactID = models.ExactID
 )
 
 // route is one classified request path.
@@ -284,37 +289,8 @@ func (r routeRole) isModelList() bool {
 
 // normalizeModel applies the engine's naming convention to a model
 // identifier, so the federated list's dedupe key and the routing gate agree.
-// Ollama names reduce to the shortest form Ollama itself matches on: the
-// default registry.ollama.ai host and library namespace are dropped, an
-// untagged name gets ":latest", and case is folded.
+// The rule itself lives in nvpair-shared/models so every process normalizes
+// identically; see Naming.Normalize for the Ollama reduction.
 func (p engineProfile) normalizeModel(model string) string {
-	model = strings.TrimSpace(model)
-	if p.ModelNaming != impliedLatestTag || model == "" || strings.Contains(model, "@") {
-		return model
-	}
-	rest, tag := model, "latest"
-	if i := strings.LastIndex(model, ":"); i > strings.LastIndex(model, "/") {
-		rest, tag = model[:i], model[i+1:]
-	}
-	host, namespace, name := "registry.ollama.ai", "library", rest
-	if i := strings.LastIndex(rest, "/"); i >= 0 {
-		namespace, name = rest[:i], rest[i+1:]
-		if j := strings.LastIndex(namespace, "/"); j >= 0 {
-			host, namespace = namespace[:j], namespace[j+1:]
-			if _, h, ok := strings.Cut(host, "://"); ok {
-				host = h
-			}
-		}
-	}
-	if name == "" {
-		return model
-	}
-	prefix := ""
-	switch {
-	case !strings.EqualFold(host, "registry.ollama.ai"):
-		prefix = host + "/" + namespace + "/"
-	case !strings.EqualFold(namespace, "library"):
-		prefix = namespace + "/"
-	}
-	return strings.ToLower(prefix + name + ":" + tag)
+	return p.ModelNaming.Normalize(model)
 }

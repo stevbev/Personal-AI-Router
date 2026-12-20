@@ -11,6 +11,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"nvpair-shared/engines"
+	"nvpair-shared/models"
 	"nvpair-shared/noderec"
 )
 
@@ -20,6 +21,19 @@ func TestProxyProfiles_MatchCanonicalEngineList(t *testing.T) {
 		names[i] = profile.Name
 	}
 	require.Equal(t, engines.Names(), names, "proxy profiles must match the canonical engines")
+}
+
+// TestProxyProfiles_AgreeWithSharedModelNaming pins the proxy's per-profile
+// naming declarations against the shared table the scheduler's constrained
+// orders and the frame lookup normalize with. If the two drifted, the proxy
+// could route a model the scheduler's frame names under a different spelling.
+func TestProxyProfiles_AgreeWithSharedModelNaming(t *testing.T) {
+	for _, profile := range profiles {
+		t.Run(profile.Name, func(t *testing.T) {
+			assert.Equal(t, models.NamingFor(profile.Name), profile.ModelNaming,
+				"the profile table and the shared naming table must agree")
+		})
+	}
 }
 
 func TestLlamaCPPProfile_DeclaresChatRouteAndReservedEnginePort(t *testing.T) {
