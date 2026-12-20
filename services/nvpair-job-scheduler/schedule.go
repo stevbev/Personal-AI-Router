@@ -83,6 +83,10 @@ func (m *Manager) recomputeAll(force bool) {
 	for _, e := range schedulerEngines {
 		m.emitIfChanged(e, order, ranks, force)
 	}
+	// The node-wide ranking is untouched (ruling R42); the per-(engine, model)
+	// constrained orders are emitted after it, for keys with demand and enough
+	// fresh owners.
+	m.emitModelPriorities(time.Now(), force)
 }
 
 // rank computes the workload and GPU-pressure node-wide order (spec §7.2).
@@ -95,21 +99,7 @@ func (m *Manager) rank() ([]string, []NodeRank) {
 // discovered node. Nodes sort by pending+pressure, then pressure, then stable id.
 func (m *Manager) rankAt(now time.Time) ([]string, []NodeRank) {
 	m.mu.Lock()
-	pending := make(map[string]int, len(m.nodes))
-	for id := range m.nodes {
-		pending[id] = 0
-	}
-	for _, w := range m.catalog {
-		if !isPending(w) {
-			continue
-		}
-		if w.ScheduledOn == "" {
-			continue // unplaced work counts toward no node
-		}
-		if _, ok := m.nodes[w.ScheduledOn]; ok {
-			pending[w.ScheduledOn]++
-		}
-	}
+	pending := m.pendingByHostLocked()
 	ranks := make([]NodeRank, 0, len(m.nodes))
 	for id := range m.nodes {
 		state, ok := m.telemetry[id]

@@ -48,7 +48,8 @@ type Manager struct {
 
 	// mu guards all in-memory state below: the recompute cadence, the node
 	// universe (set of discovered ids), the workload catalog, GPU telemetry,
-	// per-host engine capacity with its receipt stamps, and the last-emitted
+	// per-host engine capacity with its receipt stamps, the per-key
+	// constrained-order hysteresis and emission state, and the last-emitted
 	// order per engine.
 	mu         sync.Mutex
 	interval   time.Duration
@@ -58,6 +59,15 @@ type Manager struct {
 	capacity   map[string]map[string]noderec.EngineCapacity
 	capacityAt map[string]time.Time
 	emitted    map[string]engineState
+	// freeSince records, per (host, engine, model), when the host was last
+	// observed busy — the moment its re-entry hold started. A host re-enters
+	// the free list only once that stamp is older than freeRecheckWindow; the
+	// entry is deleted when the hold expires, so a host never observed busy
+	// has no entry and is never held.
+	freeSince map[freeKey]time.Time
+	// emittedModels is the last constrained order emitted per (engine, model)
+	// key with its emission time, for dedupe and the demand window.
+	emittedModels map[schedulerwire.ModelKey]modelFrame
 
 	// recomputeMu serializes event, timer, and forced recomputes through their
 	// notifications. An older timer result therefore cannot be emitted after a
@@ -76,15 +86,17 @@ func NewManager(codec *Codec, interval time.Duration) *Manager {
 		interval = intervalFloor
 	}
 	return &Manager{
-		codec:      codec,
-		interval:   interval,
-		nodes:      make(map[string]bool),
-		catalog:    make(map[wlKey]workload),
-		telemetry:  make(map[string]gpuTelemetryState),
-		capacity:   make(map[string]map[string]noderec.EngineCapacity),
-		capacityAt: make(map[string]time.Time),
-		emitted:    make(map[string]engineState),
-		tickCh:     make(chan struct{}, 1),
+		codec:         codec,
+		interval:      interval,
+		nodes:         make(map[string]bool),
+		catalog:       make(map[wlKey]workload),
+		telemetry:     make(map[string]gpuTelemetryState),
+		capacity:      make(map[string]map[string]noderec.EngineCapacity),
+		capacityAt:    make(map[string]time.Time),
+		emitted:       make(map[string]engineState),
+		freeSince:     make(map[freeKey]time.Time),
+		emittedModels: make(map[schedulerwire.ModelKey]modelFrame),
+		tickCh:        make(chan struct{}, 1),
 	}
 }
 

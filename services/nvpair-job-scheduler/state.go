@@ -12,9 +12,11 @@ import (
 )
 
 // workload is the subset of the workload-manager Workload object (WM spec §6)
-// the scheduler reads. Other fields are ignored.
+// the scheduler reads. Other fields are ignored. Model is the demanded model
+// name — the key half of the per-(engine, model) constrained orders.
 type workload struct {
 	ID             string `json:"id"`
+	Model          string `json:"model"`
 	Engine         string `json:"engine"`
 	RunID          string `json:"runId"`
 	State          string `json:"state"`
@@ -119,6 +121,13 @@ func (m *Manager) applyNodesChanged(params json.RawMessage) bool {
 	for hostUUID := range m.telemetry {
 		if !set[hostUUID] {
 			delete(m.telemetry, hostUUID)
+		}
+	}
+	// Hysteresis state follows the same rule: a host that left the universe
+	// takes its re-entry holds with it.
+	for k := range m.freeSince {
+		if !set[k.host] {
+			delete(m.freeSince, k)
 		}
 	}
 	m.mu.Unlock()
