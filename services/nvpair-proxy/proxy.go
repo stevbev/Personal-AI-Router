@@ -17,6 +17,7 @@ import (
 	"log"
 	"log/slog"
 	"maps"
+	"math"
 	"net"
 	"net/http"
 	"net/http/httputil"
@@ -1725,6 +1726,34 @@ func (f *facade) handleHTTP(w http.ResponseWriter, r *http.Request) {
 	respondedWithError := false
 	round := candidates
 	next := 0
+	// lastTriedNode is the node the loop last dispatched to, so the
+	// exhaustion answer can read the queue depth the node it was actually
+	// working on stated. Zero when no attempt was ever made.
+	var lastTriedNode Node
+
+	// Honest backpressure before attempt 1 (§6.9): a cluster whose owners
+	// all state they are full answers 429 with a Retry-After the client can
+	// act on, instead of spending the whole dispatch budget failing against
+	// them and answering an outage the client cannot distinguish from busy.
+	// The verdict is the scheduler's frame or the single owner's own fresh
+	// record — never a recount here — and an unknown ceiling waits as stage
+	// 1 did.
+	if isInf && model != "" {
+		if seconds, nodeID, saturated := p.saturatedVerdict(f, model, candidates); saturated {
+			slog.Warn("answered 429 (all owners at stated capacity)",
+				"id", reqID, "engine", f.profile.Name, "model", model,
+				"node_id", nodeID, "retry_after_s", seconds)
+			proxyErr = "all owners of the requested model are at their stated capacity"
+			finalStatus = http.StatusTooManyRequests
+			servedNodeID = nodeID
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("X-Content-Type-Options", "nosniff")
+			w.Header().Set("Retry-After", strconv.Itoa(seconds))
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write([]byte(`{"error":"all owners of the requested model are at their stated capacity"}`))
+			return
+		}
+	}
 
 	for !committed {
 		if dispatches >= maxDispatches {
@@ -1769,6 +1798,10 @@ func (f *facade) handleHTTP(w http.ResponseWriter, r *http.Request) {
 		cand := round[next]
 		next++
 		dispatches++
+		// The node under inspection for this request's exhaustion answer:
+		// set at dispatch, so even a dial failure counts as having been
+		// read.
+		lastTriedNode = cand.node
 		// lastPermitted means no further dispatch can happen, so this attempt's
 		// failure is the client's answer. It is not "last candidate in the
 		// round" any more: another round may follow.
@@ -2100,8 +2133,16 @@ func (f *facade) handleHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
-		// Advisory only: the caller knows its own patience better than we do.
-		w.Header().Set("Retry-After", "1")
+		// The computed hint (ruling R44; spec §6.11(2) retires the
+		// hardcoded "1" here): the queue depth the last node this request
+		// inspected stated — an unstated or aged depth counts as unknown,
+		// i.e. 1 — times the service time: the (engine, node, model) TTFB
+		// EMA when samples exist, the engine's default otherwise. The
+		// floor of one second keeps the header actionable, and the caller
+		// still knows its own patience better than we do.
+		w.Header().Set("Retry-After", strconv.Itoa(
+			p.saturationRetryAfter(f.profile.Name, lastTriedNode.ID, model,
+				freshQueueDepth(lastTriedNode, time.Now()))))
 		w.WriteHeader(http.StatusServiceUnavailable)
 		w.Write(body)
 	}
@@ -2391,6 +2432,104 @@ func nodeKnownFull(n Node, now time.Time) bool {
 		return false
 	}
 	return *c.SlotsInUse >= *c.SlotsTotal
+}
+
+// defaultServiceTimeByEngine is the per-engine default service time the
+// Retry-After hints are computed from until observed TTFB estimates exist
+// (ruling R44). This is the copy at the proxy's decision site — the 429 and
+// exhaustion answers below; the scheduler keeps its own copy in
+// nvpair-job-scheduler/models.go for the saturated frame's hint. The two
+// tables are deliberately separate: a policy table lives with its decision
+// site, and each is free to learn at its own pace.
+var defaultServiceTimeByEngine = map[string]time.Duration{
+	engines.NameLlamaCPP: 10 * time.Second,
+	engines.NameOllama:   20 * time.Second,
+	engines.NameLMStudio: 15 * time.Second,
+	engines.NameVLLM:     15 * time.Second,
+	"strata":             30 * time.Second,
+}
+
+// defaultServiceTime is the service time for an engine the table does not name.
+const defaultServiceTime = 30 * time.Second
+
+// ttfbEMA returns the observed time-to-first-byte EMA for one
+// (engine, node, model) triple, or 0 when no sample exists. Zero means "no
+// opinion", never "fast": the Retry-After computation falls back to
+// defaultServiceTimeByEngine. The sampler lands with the silence bound
+// (stage 2's next proxy task, silencebound.go); until then every answer is 0.
+func (p *Proxy) ttfbEMA(engine, nodeID, model string) time.Duration {
+	return 0
+}
+
+// saturationRetryAfter computes a Retry-After hint in whole seconds:
+// max(1, ceil((queueDepth ?? 1) × service time)), where the service time is
+// the (engine, node, model) TTFB EMA when samples exist and the engine's
+// default service time otherwise (ruling R44). An unstated queue depth counts
+// as 1, and the result is never below 1: a backpressure answer the client
+// cannot act on is worse than none.
+func (p *Proxy) saturationRetryAfter(engine, nodeID, model string, queueDepth *int) int {
+	service := p.ttfbEMA(engine, nodeID, model)
+	if service <= 0 {
+		service = defaultServiceTimeByEngine[engine]
+	}
+	if service <= 0 {
+		service = defaultServiceTime
+	}
+	depth := 1
+	if queueDepth != nil {
+		depth = *queueDepth
+	}
+	return max(1, int(math.Ceil(float64(depth)*service.Seconds())))
+}
+
+// freshQueueDepth returns the node's stated queue depth when its capacity
+// record is fresh enough to believe, and nil otherwise — the same
+// fresh-record discipline the ceiling check follows: a record aged past
+// capacityFreshness reads as unknown, never as a stale number (Review
+// Focus 2).
+func freshQueueDepth(n Node, now time.Time) *int {
+	c := n.Capacity
+	if c == nil || c.QueueLength == nil || c.ObservedAtUnix <= 0 {
+		return nil
+	}
+	if now.Sub(time.Unix(c.ObservedAtUnix, 0)) > capacityFreshness {
+		return nil
+	}
+	return c.QueueLength
+}
+
+// saturatedVerdict decides the pre-dispatch 429 (§6.9) for one inference
+// request, reporting the Retry-After hint in seconds, the node ID the answer
+// is attributable to (empty when the verdict is not about one node), and
+// whether a verdict fired at all.
+//
+// The frame verdict comes first and is trusted, never recomputed: the
+// scheduler is the only holder of the owner set and the ceilings, and its
+// Saturated marker means every fresh owner stated a ceiling and has none
+// free. The single-owner self-check then believes exactly one candidate's
+// own fresh record — a single-owner model is a 429, not a 10-minute hang.
+// Anything else — no frame, an unsaturated frame, more than one candidate,
+// an unknown or aged ceiling — is no verdict: the request waits and
+// dispatches as stage 1 did (Review Focuses 1, 2, 5).
+func (p *Proxy) saturatedVerdict(f *facade, model string, candidates []candidate) (int, string, bool) {
+	if frame, ok := p.modelFrame(f, model); ok && frame.Saturated {
+		seconds := frame.RetryAfterSeconds
+		if seconds < 1 {
+			// The scheduler floors its hint at 1, so this is the backstop
+			// for a frame that states saturation without one: the client
+			// is still owed an actionable answer, computed from the
+			// engine default instead of a zero header.
+			seconds = p.saturationRetryAfter(f.profile.Name, "", model, nil)
+		}
+		return seconds, "", true
+	}
+	if len(candidates) == 1 && nodeKnownFull(candidates[0].node, time.Now()) {
+		cand := candidates[0]
+		// nodeKnownFull passed, so the record is fresh and its stated
+		// queue depth — if any — is believable on the same discipline.
+		return p.saturationRetryAfter(f.profile.Name, cand.id, model, cand.node.Capacity.QueueLength), cand.id, true
+	}
+	return 0, "", false
 }
 
 // reservation is one in-flight dispatch this proxy has made since the last
