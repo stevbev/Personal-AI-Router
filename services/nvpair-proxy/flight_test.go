@@ -290,9 +290,11 @@ func TestBoundedInFlight_StaleCeilingNeverHolds(t *testing.T) {
 	p := testProxy(tc.profile, disc, tc.profile.FacadePort)
 	p.SetPriority([]string{"aged"})
 	applyModelFrame(t, p, tc.profile.Name, tc.requestedModel, 1, "aged")
-	// The ledger stands full above the (aged, unknown) ceiling: only the
-	// freshness gate can keep this request from waiting.
-	seedModelReservation(p, "aged", modelKeyFor(tc.profile.Name, tc.requestedModel), 5)
+	// The counted ledger stands full above the (aged, unknown) ceiling —
+	// the cell the count site reads, at or above the ceiling, so the request
+	// genuinely would wait were the ceiling fresh: only the aging gate can
+	// keep it from waiting.
+	seedPairDispatch(p, tc.profile.Name, "aged", tc.requestedModel, 5)
 
 	rec := httptest.NewRecorder()
 	p.soleFacade().handleHTTP(rec, tc.inferenceRequest())
