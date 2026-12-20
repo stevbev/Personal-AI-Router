@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"strconv"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -277,4 +278,358 @@ func TestHandleSetPriority_RejectsUnversionedSnapshot(t *testing.T) {
 	require.Len(t, got, 2, "a rejected snapshot changed the baseline")
 	assert.Equal(t, "x", got[0], "a rejected snapshot changed the baseline (%v)", got)
 	assert.Equal(t, 1, reservationCount(p, held.nodeID), "a rejected snapshot cleared the reservation on")
+}
+
+// --- Per-(engine, model) constrained orders (stage 2) ---
+
+// frameCandidates builds candidates carrying their discovery nodes, the shape
+// resolveCandidates produces: the frame path matches a candidate to a frame
+// entry through providerIdentity — candidate IDs may be manual keys — and reads
+// a ceiling from the node's own capacity record.
+func frameCandidates(nodes ...Node) []candidate {
+	out := make([]candidate, 0, len(nodes))
+	for _, n := range nodes {
+		out = append(out, candidate{id: n.ID, node: n})
+	}
+	return out
+}
+
+// freshCapacity is a capacity record stamped now: a ceiling the ceiling check
+// is allowed to believe. Aging it past capacityFreshness must flip every one
+// of these to unknown.
+func freshCapacity(slotsTotal, slotsInUse int) *noderec.EngineCapacity {
+	return &noderec.EngineCapacity{
+		SlotsTotal:     capacityInt(slotsTotal),
+		SlotsInUse:     capacityInt(slotsInUse),
+		ObservedAtUnix: time.Now().Unix(),
+	}
+}
+
+func modelKeyFor(engine, model string) schedulerwire.ModelKey {
+	return schedulerwire.ModelKey{Engine: engine, Model: model}
+}
+
+func modelReservationCount(p *Proxy, nodeID string, key schedulerwire.ModelKey) int {
+	p.priorityMu.RLock()
+	defer p.priorityMu.RUnlock()
+	return p.modelReservations[nodeModelReservation{nodeID: nodeID, key: key}]
+}
+
+// seedModelReservation plants a per-key claim the way a concurrent in-flight
+// request would have left it, so a test can set the ledger state a reservation
+// round starts from without re-deriving it through reserveCandidate.
+func seedModelReservation(p *Proxy, nodeID string, key schedulerwire.ModelKey, count int) {
+	p.priorityMu.Lock()
+	defer p.priorityMu.Unlock()
+	if p.modelReservations == nil {
+		p.modelReservations = make(map[nodeModelReservation]int)
+	}
+	p.modelReservations[nodeModelReservation{nodeID: nodeID, key: key}] = count
+}
+
+func reservedIDForModel(p *Proxy, model string, candidates []candidate) string {
+	candidates = append([]candidate(nil), candidates...)
+	ordered, _ := p.reserveCandidate(p.soleFacade(), model, candidates)
+	return ordered[0].id
+}
+
+// Applying a newer generation for one key clears only that key's per-key
+// claims: the frame's order supersedes the accounting of the one it replaces,
+// and only for its own key. The node-total ledger and every other key's
+// claims are untouched.
+func TestSetModelPriority_ClearsOnlyThatKeysReservations(t *testing.T) {
+	p := prProxy(t, "a", "b")
+	engine := p.soleFacade().profile.Name
+	flatPriority(p, 1, "a", "b")
+
+	applyModelFrame(t, p, engine, "m-one", 1, "a", "b")
+	applyModelFrame(t, p, engine, "m-two", 1, "a", "b")
+
+	keyOne := modelKeyFor(engine, "m-one")
+	keyTwo := modelKeyFor(engine, "m-two")
+	_, heldOne := p.reserveCandidate(p.soleFacade(), "m-one", frameCandidates(prNode("a"), prNode("b")))
+	require.True(t, heldOne.held, "no reservation was taken under the m-one frame")
+	_, heldTwo := p.reserveCandidate(p.soleFacade(), "m-two", frameCandidates(prNode("a"), prNode("b")))
+	require.True(t, heldTwo.held, "no reservation was taken under the m-two frame")
+
+	require.Equal(t, 1, modelReservationCount(p, heldOne.nodeID, keyOne), "the m-one claim was not taken")
+	require.Equal(t, 1, modelReservationCount(p, heldTwo.nodeID, keyTwo), "the m-two claim was not taken")
+	nodeTotal := reservationCount(p, heldOne.nodeID) + reservationCount(p, heldTwo.nodeID)
+	require.Equal(t, 2, nodeTotal, "both claims sit on the node-total ledger too")
+
+	// A newer generation for m-one only.
+	applyModelFrame(t, p, engine, "m-one", 2, "b", "a")
+
+	require.Zero(t, modelReservationCount(p, heldOne.nodeID, keyOne),
+		"the newer m-one frame cleared only its own key's claims")
+	require.Equal(t, 1, modelReservationCount(p, heldTwo.nodeID, keyTwo),
+		"another key's claims must survive their sibling's frame")
+	require.Equal(t, nodeTotal, reservationCount(p, heldOne.nodeID)+reservationCount(p, heldTwo.nodeID),
+		"a per-key frame must not touch the node-total ledger")
+}
+
+// A zero generation is rejected at the RPC boundary, and setModelPriority
+// itself ignores one as a backstop: the broker has a stale-skip gate too, but
+// it is pinned only against its own twin, so the proxy's rules are the last
+// line and must not let an unversioned frame clear claims or roll a frame back.
+func TestSetModelPriority_RejectsZeroGeneration(t *testing.T) {
+	rec := &recRW{}
+	p := newTestProxy(anyProfile(t), NewCodec(rec), NewDiscovery(), 11435)
+	engine := p.soleFacade().profile.Name
+	flatPriority(p, 1, "a")
+	applyModelFrame(t, p, engine, "m", 3, "a")
+	_, held := p.reserveCandidate(p.soleFacade(), "m", frameCandidates(prNode("a")))
+	require.True(t, held.held, "no reservation was taken under the frame")
+	key := modelKeyFor(engine, "m")
+
+	// Zero at the method is ignored: the applied frame and its claims stand.
+	count := p.setModelPriority(schedulerwire.ModelPriority{
+		Engine: engine, Model: "m", Nodes: []string{"b"}, Generation: 0,
+	})
+	require.Equal(t, 1, count, "an ignored zero generation must report the applied frame's size")
+	frame, ok := p.modelFrame(p.soleFacade(), "m")
+	require.True(t, ok, "the applied frame vanished under a zero generation")
+	require.Equal(t, []string{"a"}, frame.Nodes, "a zero generation rolled the frame back")
+	require.Equal(t, 1, modelReservationCount(p, held.nodeID, key), "a zero generation cleared claims")
+
+	// At the RPC boundary a zero generation is an error and changes nothing.
+	id := json.RawMessage(`9`)
+	p.handleMessage(&Message{
+		JSONRPC: "2.0",
+		ID:      &id,
+		Method:  "model/set-priority",
+		Params:  json.RawMessage(`{"engine":"` + engine + `","model":"m","nodes":["b"]}`),
+	})
+	require.Contains(t, rec.String(), `"code":-32602`, "an unversioned frame was not rejected at the boundary")
+	frame, ok = p.modelFrame(p.soleFacade(), "m")
+	require.True(t, ok, "the applied frame vanished under a rejected call")
+	require.Equal(t, []string{"a"}, frame.Nodes, "a rejected call changed the frame")
+	require.Equal(t, 1, modelReservationCount(p, held.nodeID, key), "a rejected call cleared claims")
+}
+
+// An equal generation is an acknowledged no-op, not a re-apply: the broker can
+// redeliver a frame that timed out after the proxy already applied it, and a
+// re-apply would clear the claims taken since — exactly the dispatches the
+// frame's order does not yet account for.
+func TestSetModelPriority_EqualGenerationIsNoOp(t *testing.T) {
+	p := prProxy(t, "a", "b")
+	engine := p.soleFacade().profile.Name
+	flatPriority(p, 1, "a", "b")
+	applyModelFrame(t, p, engine, "m", 5, "b", "a")
+	_, held := p.reserveCandidate(p.soleFacade(), "m", frameCandidates(prNode("a"), prNode("b")))
+	require.True(t, held.held, "no reservation was taken under the frame")
+	key := modelKeyFor(engine, "m")
+
+	// A redelivery of the applied generation, carrying a different order: the
+	// proxy acknowledges it and applies nothing.
+	count := p.setModelPriority(schedulerwire.ModelPriority{
+		Engine: engine, Model: "m", Nodes: []string{"a", "b"}, Generation: 5,
+	})
+	require.Equal(t, 2, count, "the no-op must report the applied frame's size")
+	frame, ok := p.modelFrame(p.soleFacade(), "m")
+	require.True(t, ok, "the applied frame vanished under a redelivery")
+	require.Equal(t, []string{"b", "a"}, frame.Nodes, "a redelivered generation reordered the frame")
+	require.Equal(t, 1, modelReservationCount(p, held.nodeID, key), "a redelivered generation cleared live claims")
+}
+
+// An older generation is stale and ignored outright: it must neither reorder
+// the frame nor clear the claims taken against the newer one.
+func TestSetModelPriority_OlderGenerationIsIgnored(t *testing.T) {
+	p := prProxy(t, "a", "b")
+	engine := p.soleFacade().profile.Name
+	flatPriority(p, 1, "a", "b")
+	applyModelFrame(t, p, engine, "m", 5, "b", "a")
+	_, held := p.reserveCandidate(p.soleFacade(), "m", frameCandidates(prNode("a"), prNode("b")))
+	require.True(t, held.held, "no reservation was taken under the frame")
+	key := modelKeyFor(engine, "m")
+
+	count := p.setModelPriority(schedulerwire.ModelPriority{
+		Engine: engine, Model: "m", Nodes: []string{"a", "b"}, Generation: 4,
+	})
+	require.Equal(t, 2, count, "a stale generation must report the applied frame's size")
+	frame, ok := p.modelFrame(p.soleFacade(), "m")
+	require.True(t, ok, "the applied frame vanished under a stale generation")
+	require.Equal(t, []string{"b", "a"}, frame.Nodes, "a stale generation rolled the frame back")
+	require.Equal(t, 1, modelReservationCount(p, held.nodeID, key), "a stale generation cleared claims")
+}
+
+// With a frame applied for the request's key, the argmin is scoped to the
+// frame's members and their per-key state: the node-total favors a, but a
+// carries this key's claim and the frame orders b first, so b is picked.
+func TestReserveCandidate_ScopesArgminToKeyOrder(t *testing.T) {
+	engine := anyProfile(t).Name
+	build := func(withFrame bool) *Proxy {
+		p := prProxy(t, "a", "b")
+		applySnapshot(p, schedulerwire.Priority{
+			Nodes: []string{"a", "b"},
+			Ranks: []schedulerwire.NodeRank{
+				{ID: "a", Pending: 0},
+				{ID: "b", Pending: 1},
+			},
+		})
+		if withFrame {
+			applyModelFrame(t, p, engine, "m", 1, "b", "a")
+			// One in-flight dispatch of this key already sits on a.
+			seedModelReservation(p, "a", modelKeyFor(engine, "m"), 1)
+		}
+		return p
+	}
+
+	// The stage-1 baseline on the same state: the node-total argmin picks a.
+	require.Equal(t, "a",
+		reservedIDForModel(build(false), "m", frameCandidates(prNode("a"), prNode("b"))),
+		"stage-1 baseline on the node-total ledger")
+
+	keyed := build(true)
+	ordered, held := keyed.reserveCandidate(keyed.soleFacade(), "m", frameCandidates(prNode("a"), prNode("b")))
+	require.Equal(t, "b", ordered[0].id, "the frame scopes the argmin to its own key")
+	require.Equal(t, []string{"b", "a"}, candidateIDsFrom(ordered), "frame members lead in frame order")
+	require.Equal(t, "b", held.nodeID, "the reservation head")
+	require.Equal(t, modelKeyFor(engine, "m"), held.modelKey, "the reservation records its key")
+	require.Equal(t, uint64(1), held.modelGeneration, "the reservation records the frame generation it was taken against")
+}
+
+// A frame member whose fresh record states a ceiling and usage at it is
+// skipped for the head; the next frame member is chosen. The skip shapes the
+// head only — the full member stays in the round for failover.
+func TestReserveCandidate_SkipsCeilingFullNodeWhenKnown(t *testing.T) {
+	p := prProxy(t, "a", "c")
+	engine := p.soleFacade().profile.Name
+	applySnapshot(p, schedulerwire.Priority{
+		Nodes: []string{"a", "c"},
+		Ranks: []schedulerwire.NodeRank{{ID: "a"}, {ID: "c"}},
+	})
+	full := prNode("c")
+	full.Capacity = freshCapacity(1, 1)
+	free := prNode("a")
+	free.Capacity = freshCapacity(1, 0)
+	applyModelFrame(t, p, engine, "m", 1, "c", "a")
+
+	ordered, held := p.reserveCandidate(p.soleFacade(), "m", frameCandidates(full, free))
+	require.Equal(t, "a", ordered[0].id, "the known-full frame member was not skipped")
+	require.Equal(t, "a", held.nodeID, "the reservation head")
+	require.Equal(t, []string{"a", "c"}, candidateIDsFrom(ordered), "the skipped member must stay in the round")
+}
+
+// Unknown never skips: an unstated ceiling, an absent record, or a record too
+// old to believe all leave the member eligible. A stale value that would have
+// looked saturated must never keep a candidate out (Review Focus 2).
+func TestReserveCandidate_NeverSkipsWhenCeilingUnknown(t *testing.T) {
+	t.Run("an unstated ceiling is eligible", func(t *testing.T) {
+		p := prProxy(t, "a", "c")
+		engine := p.soleFacade().profile.Name
+		applySnapshot(p, schedulerwire.Priority{
+			Nodes: []string{"a", "c"},
+			Ranks: []schedulerwire.NodeRank{{ID: "a"}, {ID: "c"}},
+		})
+		unknown := prNode("c")
+		unknown.Capacity = &noderec.EngineCapacity{
+			SlotsInUse: capacityInt(5), // usage stated, ceiling not
+		}
+		applyModelFrame(t, p, engine, "m", 1, "c", "a")
+
+		require.Equal(t, "c",
+			reservedIDForModel(p, "m", frameCandidates(unknown, prNode("a"))),
+			"a member with no stated ceiling was skipped")
+	})
+
+	t.Run("an aged record reads as unknown", func(t *testing.T) {
+		p := prProxy(t, "a", "c")
+		engine := p.soleFacade().profile.Name
+		applySnapshot(p, schedulerwire.Priority{
+			Nodes: []string{"a", "c"},
+			Ranks: []schedulerwire.NodeRank{{ID: "a"}, {ID: "c"}},
+		})
+		aged := prNode("c")
+		aged.Capacity = freshCapacity(1, 1)
+		aged.Capacity.ObservedAtUnix = time.Now().Add(-capacityFreshness - time.Second).Unix()
+		applyModelFrame(t, p, engine, "m", 1, "c", "a")
+
+		require.Equal(t, "c",
+			reservedIDForModel(p, "m", frameCandidates(aged, prNode("a"))),
+			"a member whose saturated-looking record had aged was skipped")
+	})
+}
+
+// Never-empty: when every frame member is known-full the proxy falls back to
+// the unconstrained stage-1 choice — a request must still go out, and the
+// fallback claim is a node-total one, because the decision was no longer the
+// frame's.
+func TestReserveCandidate_NeverEmptyFallsBack(t *testing.T) {
+	p := prProxy(t, "a", "b", "c")
+	engine := p.soleFacade().profile.Name
+	applySnapshot(p, schedulerwire.Priority{
+		Nodes: []string{"a", "b", "c"},
+		Ranks: []schedulerwire.NodeRank{
+			{ID: "a", Pending: 1},
+			{ID: "b", Pending: 2},
+			{ID: "c", Pending: 0},
+		},
+	})
+	fullA := prNode("a")
+	fullA.Capacity = freshCapacity(1, 1)
+	fullB := prNode("b")
+	fullB.Capacity = freshCapacity(2, 2)
+	applyModelFrame(t, p, engine, "m", 1, "a", "b")
+
+	ordered, held := p.reserveCandidate(p.soleFacade(), "m", frameCandidates(fullA, fullB, prNode("c")))
+	require.Len(t, ordered, 3, "the fallback must not empty the round")
+	require.Equal(t, "c", ordered[0].id, "the fallback must be the unconstrained stage-1 choice")
+	require.Equal(t, "c", held.nodeID, "the reservation head")
+	require.Equal(t, 1, reservationCount(p, "c"), "the fallback claim sits on the node-total ledger")
+	require.Zero(t, modelReservationCount(p, "c", modelKeyFor(engine, "m")),
+		"the fallback decision is not the frame's, so it takes no per-key claim")
+}
+
+// Absence means unconstrained, never "zero candidates": with no frame for the
+// request's key the node-total argmin path runs exactly as it did before
+// frames existed — even while a frame for another key is applied.
+func TestModelFrame_AbsentMeansStageOne(t *testing.T) {
+	p := prProxy(t, "a", "b")
+	engine := p.soleFacade().profile.Name
+	applySnapshot(p, schedulerwire.Priority{
+		Nodes: []string{"a", "b"},
+		Ranks: []schedulerwire.NodeRank{
+			{ID: "a", Pending: 0},
+			{ID: "b", Pending: 1},
+		},
+	})
+	applyModelFrame(t, p, engine, "other", 1, "b", "a")
+
+	_, ok := p.modelFrame(p.soleFacade(), "m")
+	require.False(t, ok, "a frame for another key is not this key's frame")
+
+	ordered, held := p.reserveCandidate(p.soleFacade(), "m", frameCandidates(prNode("a"), prNode("b")))
+	require.Equal(t, "a", ordered[0].id, "the node-total argmin path must run without a frame")
+	require.Equal(t, "a", held.nodeID, "the reservation head")
+	require.Zero(t, held.modelGeneration, "no frame means no per-key claim")
+	require.Equal(t, 1, reservationCount(p, "a"), "the node-total ledger takes the claim")
+	p.releaseReservation(held)
+
+	// A frame that lists nothing is still a frame the broker delivered and the
+	// proxy applied: it scopes to no members, so the round is exactly the
+	// unconstrained stage-1 one — absence and an empty listing both mean
+	// unconstrained, never "no candidates" (ModelPriority.Clone normalizes an
+	// empty listing to nil on the wire, so this is also the nil-listing pin).
+	applyModelFrame(t, p, engine, "m", 1)
+
+	ordered, held = p.reserveCandidate(p.soleFacade(), "m", frameCandidates(prNode("a"), prNode("b")))
+	require.Equal(t, "a", ordered[0].id, "an empty frame changed the stage-1 choice")
+	require.Equal(t, []string{"a", "b"}, candidateIDsFrom(ordered), "an empty frame reordered the round")
+	require.Equal(t, "a", held.nodeID, "the reservation head")
+	require.Zero(t, held.modelGeneration, "an empty frame must not take a per-key claim")
+	require.Equal(t, 1, reservationCount(p, "a"), "the node-total ledger takes the claim")
+}
+
+// applyModelFrame applies one constrained order the way the broker delivers
+// it: a broker-minted generation greater than zero.
+func applyModelFrame(t *testing.T, p *Proxy, engine, model string, generation uint64, nodes ...string) {
+	t.Helper()
+	count := p.setModelPriority(schedulerwire.ModelPriority{
+		Engine:     engine,
+		Model:      model,
+		Nodes:      nodes,
+		Generation: generation,
+	})
+	require.Equal(t, len(nodes), count, "applying the frame for model %q", model)
 }

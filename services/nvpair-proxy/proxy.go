@@ -34,6 +34,7 @@ import (
 	"nvpair-shared/cors"
 	"nvpair-shared/engines"
 	"nvpair-shared/modelrequest"
+	"nvpair-shared/models"
 	"nvpair-shared/netmon"
 	"nvpair-shared/netpick"
 	"nvpair-shared/nodeactivity"
@@ -401,11 +402,30 @@ type Proxy struct {
 	// reads priority to form the failover list; reserveCandidate atomically adds
 	// local dispatches before forwarding so a concurrent burst cannot repeatedly
 	// choose from the same stale scheduler state.
+	//
+	// It also guards the per-key layer beside the node-total one (spec §6.5.1:
+	// one ledger, two scopes): modelPriorities holds the applied per-(engine,
+	// model) constrained orders and modelReservations the claims taken against
+	// them. The node-total maps above are untouched by the per-key machinery —
+	// a frame apply clears only its own key's claims, and a node-wide snapshot
+	// clears only the node-total ones.
 	priorityMu           sync.RWMutex
 	priority             []string
 	priorityPending      map[string]int
 	priorityGPUPressure  map[string]int
 	priorityReservations map[string]int
+
+	// modelPriorities is the applied constrained order per (engine, model) key,
+	// with the time it landed so a reader can tell a stale dump from a fresh
+	// one — the per-key counterpart of appliedPriorityGeneration/At below.
+	modelPriorities map[schedulerwire.ModelKey]appliedModelFrame
+
+	// modelReservations counts the dispatches claimed against each
+	// (node, key) pair since that key's frame was applied. It sits alongside
+	// priorityReservations, never replacing it: the node total still carries
+	// the cross-engine contention the per-key ledger deliberately cannot see,
+	// and the per-key ledger carries what the node total averages away.
+	modelReservations map[nodeModelReservation]int
 
 	// pairInFlight counts this proxy's in-flight dispatches per
 	// (engine, node, model). It is incremented and decremented at the exact
@@ -887,6 +907,13 @@ type candidate struct {
 	id       string
 	url      *url.URL
 	peerUUID string
+
+	// node is the discovery node this candidate resolved from, carried so the
+	// reservation path can match the candidate to a constrained order's frame
+	// entry through providerIdentity — candidate IDs may be manual keys, while
+	// frame entries are host UUIDs — and read the node's own capacity record
+	// for the ceiling check. Zero for candidates no node produced.
+	node Node
 }
 
 // candidateTransport returns the reverse-proxy / model-list transport for a
@@ -2222,6 +2249,7 @@ func (f *facade) resolveCandidates(model string) []candidate {
 			localInventoryKnown: n.Local && f.profile.LoadOnRequest,
 			availableModels:     availableModels,
 			id:                  n.ID,
+			node:                n,
 			url:                 u,
 			peerUUID:            peerUUID,
 		})
@@ -2318,6 +2346,53 @@ func candidateIDList(candidates []candidate) []string {
 	return out
 }
 
+// appliedModelFrame is one applied (engine, model) constrained order with the
+// time it landed, so a diagnostics reader can tell a stale dump from a fresh
+// one — the per-key counterpart of appliedPriorityGeneration/At.
+type appliedModelFrame struct {
+	frame     schedulerwire.ModelPriority
+	appliedAt time.Time
+}
+
+// nodeModelReservation is one (node, key) cell of the per-key reservation
+// ledger: a count of the dispatches claimed against nodeID for the constrained
+// order identified by key since that key's frame was applied.
+type nodeModelReservation struct {
+	nodeID string
+	key    schedulerwire.ModelKey
+}
+
+// capacityFreshness is how long a capacity record's stated counters are
+// believed for a ceiling check: the same window the scheduler believes them
+// under (its capacityFreshness, ruling R44), because both are refreshed by the
+// scanner's 2 s loop. A record older than this reads as unknown, never as a
+// bound — a dead producer must cost an opinion, not freeze one.
+const capacityFreshness = 10 * time.Second
+
+// nodeKnownFull reports whether the node's capacity record states a ceiling
+// and usage at it, on a record fresh enough to be believed: the ceiling check
+// that keeps a dispatch from walking into a node that has stated it is full.
+//
+// Everything else is unknown, and unknown never skips (Review Focus 2): no
+// record, an unstated counter, a record with no receipt stamp, and a record
+// aged past capacityFreshness all read as "no opinion". The stamp compared is
+// the record's own ObservedAtUnix — the measuring scanner's local receipt
+// time, which it stamps on every successful fetch so a peer's clock cannot
+// make its capacity look fresher than it is. A frozen stamp (a peer gone
+// silent) therefore ages into unknown on its own. The proxy holds no receipt
+// channel of its own, and the record's stamp is the receipt aging the node
+// already carries.
+func nodeKnownFull(n Node, now time.Time) bool {
+	c := n.Capacity
+	if c == nil || c.SlotsTotal == nil || c.SlotsInUse == nil || c.ObservedAtUnix <= 0 {
+		return false
+	}
+	if now.Sub(time.Unix(c.ObservedAtUnix, 0)) > capacityFreshness {
+		return false
+	}
+	return *c.SlotsInUse >= *c.SlotsTotal
+}
+
 // reservation is one in-flight dispatch this proxy has made since the last
 // scheduler snapshot, held so it can be released when the request ends.
 //
@@ -2335,6 +2410,17 @@ type reservation struct {
 	// in-flight ledger beside the reservation itself.
 	engine string
 	model  string
+	// modelKey and modelGeneration name the (engine, model) constrained order
+	// this dispatch was claimed against, and the frame generation it was taken
+	// under. A zero modelGeneration means no frame applied when the
+	// reservation was taken, and the per-key ledger is untouched for it; the
+	// same generation rule guards it one scope down — a release from before
+	// the frame generation this claim was taken against retires nothing,
+	// because applying that frame already cleared the ledger and the claims
+	// now in it are newer requests' (§6.5.1's undercount guard on the key
+	// axis).
+	modelKey        schedulerwire.ModelKey
+	modelGeneration uint64
 	// held distinguishes "no reservation was taken" from "a reservation on the
 	// zero-value node", so release on the paths that never reserved is a no-op.
 	held bool
@@ -2380,7 +2466,8 @@ func (p *Proxy) reserveCandidate(f *facade, model string, candidates []candidate
 
 	// Read before taking priorityMu: the cooldown has its own lock and nothing
 	// else nests the two.
-	cooling := p.coolingSet(time.Now())
+	now := time.Now()
+	cooling := p.coolingSet(now)
 
 	p.priorityMu.Lock()
 	defer p.priorityMu.Unlock()
@@ -2389,6 +2476,18 @@ func (p *Proxy) reserveCandidate(f *facade, model string, candidates []candidate
 	}
 	if p.priorityReservations == nil {
 		p.priorityReservations = make(map[string]int)
+	}
+
+	// Constrained order: when a frame is applied for this request's key, the
+	// argmin is scoped to the frame's members and their per-key claims, and the
+	// round is reordered to walk the frame first. A frame that scopes to nothing
+	// — no candidate matches its entries, or every member is known-full — falls
+	// through to the unconstrained stage-1 path below: absence and saturation
+	// both mean unconstrained, never "no candidates" (Review Focus 1, §6.5).
+	if frame, ok := p.lookupModelFrameLocked(f, model); ok {
+		if ordered, held, ok := p.reserveByFrameLocked(f, model, frame, candidates, cooling, now); ok {
+			return ordered, held
+		}
 	}
 
 	// The reserved head is picked by load, not by list position, so the ordering
@@ -2441,6 +2540,116 @@ func (p *Proxy) reserveCandidate(f *facade, model string, candidates []candidate
 		model:      model,
 		held:       true,
 	}
+}
+
+// reserveByFrameLocked picks the reservation head among the candidates the
+// frame lists and reorders the round so the frame's order leads it. It reports
+// ok=false when the frame scopes to nothing — no candidate matches its entries
+// (the frame is a filter, not a source: a listed-but-gone node is simply
+// absent), or every matching candidate is known-full (never-empty: the caller
+// falls back to the unconstrained stage-1 choice, and the request must still
+// go out).
+//
+// The caller holds priorityMu.
+func (p *Proxy) reserveByFrameLocked(f *facade, model string, frame schedulerwire.ModelPriority, candidates []candidate, cooling map[string]bool, now time.Time) ([]candidate, reservation, bool) {
+	// The ledger's identity is the applied frame's own key, not the request's
+	// spelling: the broker mints and caches frames under the scheduler's
+	// demanded name, a frame apply clears by that key, and a request spelling
+	// an Ollama model the other legal way ("qwen3" vs "qwen3:latest") still
+	// matches the frame through the shared normalization — so its claim has to
+	// land in the cell the frame's own apply clears.
+	key := frame.Key()
+
+	// Frame members, in frame order. A frame entry with no candidate is simply
+	// absent; a candidate the frame does not list is not a member — the frame
+	// never promotes a non-candidate.
+	members := make([]candidate, 0, len(candidates))
+	taken := make([]bool, len(candidates))
+	for _, frameID := range frame.Nodes {
+		if frameID == "" {
+			continue
+		}
+		for i := range candidates {
+			if taken[i] || providerIdentity(candidates[i].node) != frameID {
+				continue
+			}
+			taken[i] = true
+			members = append(members, candidates[i])
+		}
+	}
+	if len(members) == 0 {
+		return nil, reservation{}, false
+	}
+
+	// The stage-1 argmin's shape, scoped to the members: the least estimated
+	// load that is not cooling, else the least that is (demotion, never
+	// exclusion — when every member is cooling there is nothing to prefer). A
+	// member whose fresh record states a ceiling and usage at it is skipped
+	// entirely; unknown never skips (Review Focus 2). The estimate is the
+	// node-total baseline plus this key's claim on the node: the node total
+	// carries the cross-engine contention, the per-key ledger what this frame
+	// has dispatched since it was applied.
+	bestIndex, bestOrder := -1, len(members)
+	coolIndex, coolOrder := -1, len(members)
+	var bestLoad, coolLoad uint64
+	for order, cand := range members {
+		if nodeKnownFull(cand.node, now) {
+			continue
+		}
+		load := uint64(p.priorityPending[cand.id]) +
+			uint64(p.priorityGPUPressure[cand.id]) +
+			uint64(p.priorityReservations[cand.id]) +
+			uint64(p.modelReservations[nodeModelReservation{nodeID: cand.id, key: key}])
+		if cooling[cand.id] {
+			if coolIndex < 0 || load < coolLoad || (load == coolLoad && order < coolOrder) {
+				coolIndex, coolOrder, coolLoad = order, order, load
+			}
+		} else if bestIndex < 0 || load < bestLoad || (load == bestLoad && order < bestOrder) {
+			bestIndex, bestOrder, bestLoad = order, order, load
+		}
+	}
+	if bestIndex < 0 {
+		bestIndex = coolIndex
+	}
+	if bestIndex < 0 {
+		// Every member is known-full: the never-empty rule outranks the
+		// ceiling — dispatch via the unconstrained path rather than answer
+		// locally with zero attempts.
+		return nil, reservation{}, false
+	}
+
+	chosen := members[bestIndex]
+	p.priorityReservations[chosen.id]++
+	if p.modelReservations == nil {
+		p.modelReservations = make(map[nodeModelReservation]int)
+	}
+	p.modelReservations[nodeModelReservation{nodeID: chosen.id, key: key}]++
+	p.notePairDispatchLocked(f.profile.Name, chosen.id, model)
+
+	// Reorder: the chosen head first, then the remaining members in frame
+	// order, then the non-members in their incoming order — the failover loop
+	// walks the frame's order before anything else.
+	ordered := make([]candidate, 0, len(candidates))
+	ordered = append(ordered, chosen)
+	for i, cand := range members {
+		if i != bestIndex {
+			ordered = append(ordered, cand)
+		}
+	}
+	for i, cand := range candidates {
+		if !taken[i] {
+			ordered = append(ordered, cand)
+		}
+	}
+	return ordered, reservation{
+		nodeID:          chosen.id,
+		generation:      p.appliedPriorityGeneration,
+		engine:          f.profile.Name,
+		model:           model,
+		modelKey:        key,
+		modelGeneration: frame.Generation,
+		held:            true,
+	}, true
 }
 
 // noteNoFirstByte records that a candidate consumed its whole first-byte budget
@@ -2536,6 +2745,26 @@ func (p *Proxy) releaseReservation(r reservation) {
 	}
 	p.priorityMu.Lock()
 	defer p.priorityMu.Unlock()
+	// The per-key claim retires under the frame generation, which is the
+	// per-key ledger's own epoch and independent of the node-wide one: a
+	// node-wide snapshot says nothing about the per-key ledger, so gating this
+	// on the node-wide guard below would leak the claim until the next frame
+	// apply. The frame-generation rule mirrors the node-wide one one scope
+	// down — a release from before the frame this claim was taken against
+	// retires nothing, because applying that frame already cleared the ledger
+	// and the claims now in it are newer requests' (§6.5.1's undercount guard).
+	if r.modelGeneration > 0 {
+		if applied, ok := p.modelPriorities[r.modelKey]; ok && applied.frame.Generation == r.modelGeneration {
+			res := nodeModelReservation{nodeID: r.nodeID, key: r.modelKey}
+			if p.modelReservations[res] <= 1 {
+				// Deleted rather than left at zero, matching the node-total
+				// ledger's shape.
+				delete(p.modelReservations, res)
+			} else {
+				p.modelReservations[res]--
+			}
+		}
+	}
 	if r.generation != p.appliedPriorityGeneration {
 		return
 	}
@@ -2566,6 +2795,28 @@ func (p *Proxy) moveReservation(r reservation, nodeID string) reservation {
 	}
 	p.priorityMu.Lock()
 	defer p.priorityMu.Unlock()
+	// The per-key claim moves with the same independence as the node-wide one:
+	// its epoch is the frame generation, not the node-wide one. A stale claim
+	// (the frame moved on) retires nothing — the newer frame's apply already
+	// cleared the ledger — and the new claim is stamped at the generation
+	// applied now, exactly as the node-wide move re-stamps across a snapshot
+	// boundary: the request is in flight on the new node under the frame in
+	// force.
+	modelGeneration := r.modelGeneration
+	if r.modelGeneration > 0 {
+		if applied, ok := p.modelPriorities[r.modelKey]; ok {
+			if applied.frame.Generation == r.modelGeneration {
+				res := nodeModelReservation{nodeID: r.nodeID, key: r.modelKey}
+				if p.modelReservations[res] <= 1 {
+					delete(p.modelReservations, res)
+				} else {
+					p.modelReservations[res]--
+				}
+			}
+			p.modelReservations[nodeModelReservation{nodeID: nodeID, key: r.modelKey}]++
+			modelGeneration = applied.frame.Generation
+		}
+	}
 	if r.generation == p.appliedPriorityGeneration {
 		if p.priorityReservations[r.nodeID] <= 1 {
 			delete(p.priorityReservations, r.nodeID)
@@ -2580,11 +2831,13 @@ func (p *Proxy) moveReservation(r reservation, nodeID string) reservation {
 	p.priorityReservations[nodeID]++
 	p.notePairDispatchLocked(r.engine, nodeID, r.model)
 	return reservation{
-		nodeID:     nodeID,
-		generation: p.appliedPriorityGeneration,
-		engine:     r.engine,
-		model:      r.model,
-		held:       true,
+		nodeID:          nodeID,
+		generation:      p.appliedPriorityGeneration,
+		engine:          r.engine,
+		model:           r.model,
+		modelKey:        r.modelKey,
+		modelGeneration: modelGeneration,
+		held:            true,
 	}
 }
 
@@ -2999,6 +3252,99 @@ func (p *Proxy) setPriorityLocked(priority schedulerwire.Priority) int {
 	return len(cleaned)
 }
 
+// setModelPriority applies one (engine, model) constrained order delivered by
+// the broker as model/set-priority, and returns the size of the order in force
+// for the key — the applied frame's, or the already-applied one's when the
+// call changes nothing.
+//
+// The generation rules are per key, and they are the proxy's FIRST ordering
+// guard: the broker has a stale-skip gate too, but it is pinned only against
+// its own twin, so this is the last line. Zero is rejected at the RPC boundary
+// and ignored here as a backstop; an equal generation is an acknowledged no-op
+// (a redelivery must not clear the claims taken since the first apply — the
+// same undercount the node-wide epoch exists to prevent); an older one is
+// stale and ignored; a newer one applies.
+//
+// Applying clears only that key's modelReservations: the frame's order
+// supersedes the accounting of the one it replaces, for its own key alone. The
+// node-total ledger and every other key's claims are untouched — one ledger,
+// two scopes (spec §6.5.1).
+func (p *Proxy) setModelPriority(priority schedulerwire.ModelPriority) int {
+	p.priorityMu.Lock()
+	defer p.priorityMu.Unlock()
+	return p.setModelPriorityLocked(priority)
+}
+
+// setModelPriorityLocked is the body of setModelPriority. Caller holds
+// priorityMu.
+func (p *Proxy) setModelPriorityLocked(priority schedulerwire.ModelPriority) int {
+	key := priority.Key()
+	if priority.Generation == 0 {
+		// The RPC boundary rejects zero before calling in; this is the
+		// backstop for every other caller. An unversioned frame must not
+		// clear claims or roll a frame back.
+		if applied, ok := p.modelPriorities[key]; ok {
+			return len(applied.frame.Nodes)
+		}
+		return 0
+	}
+	if applied, ok := p.modelPriorities[key]; ok && priority.Generation <= applied.frame.Generation {
+		// Already applied (a redelivery — an acknowledged no-op) or superseded.
+		// Leave the frame and the claims exactly as they are.
+		return len(applied.frame.Nodes)
+	}
+	frame := priority.Clone()
+	if p.modelPriorities == nil {
+		p.modelPriorities = make(map[schedulerwire.ModelKey]appliedModelFrame)
+	}
+	p.modelPriorities[key] = appliedModelFrame{frame: frame, appliedAt: time.Now()}
+	// Clear only this key's claims: the new frame's order supersedes the old
+	// accounting for its own key, and nothing else.
+	for res := range p.modelReservations {
+		if res.key == key {
+			delete(p.modelReservations, res)
+		}
+	}
+	return len(frame.Nodes)
+}
+
+// modelFrame returns the applied constrained order for the model f serves,
+// matching the frame's model name against the request's under the engine's
+// shared normalization — the same code the scheduler matched capacity rows
+// with — so a frame minted for one legal spelling serves requests spelled the
+// other. The returned frame is an independently owned snapshot.
+func (p *Proxy) modelFrame(f *facade, model string) (schedulerwire.ModelPriority, bool) {
+	p.priorityMu.RLock()
+	defer p.priorityMu.RUnlock()
+	return p.lookupModelFrameLocked(f, model)
+}
+
+// lookupModelFrameLocked is the body of modelFrame for a caller that already
+// holds priorityMu. Caller holds priorityMu.
+func (p *Proxy) lookupModelFrameLocked(f *facade, model string) (schedulerwire.ModelPriority, bool) {
+	var best schedulerwire.ModelPriority
+	found := false
+	for _, applied := range p.modelPriorities {
+		if applied.frame.Engine != f.profile.Name {
+			continue
+		}
+		if !models.SameModelName(f.profile.Name, applied.frame.Model, model) {
+			continue
+		}
+		// Two applied frames can denote one model under Ollama's folding
+		// ("llama3" and "llama3:latest" are distinct broker cache keys); the
+		// smaller spelling wins so the answer never depends on map iteration
+		// order.
+		if !found || applied.frame.Model < best.Model {
+			best, found = applied.frame, true
+		}
+	}
+	if !found {
+		return schedulerwire.ModelPriority{}, false
+	}
+	return best.Clone(), true
+}
+
 // subscribedToNode projects a local record or a trusted pinned peer into a
 // routable node for this engine. It requires the engine's advertised service
 // and a dialable IP. The service supplies the engine's registered server port.
@@ -3286,6 +3632,32 @@ func (p *Proxy) handleMessage(msg *Message) {
 		log.Printf("priority snapshot set (%d nodes, %d ranks): %v", count, len(params.Ranks), params.Nodes)
 		if err := p.codec.Respond(msg.ID, map[string]int{"count": count}); err != nil {
 			log.Printf("failed to respond to node/set-priority: %v", err)
+		}
+
+	case "model/set-priority":
+		var params schedulerwire.ModelPriority
+		if err := json.Unmarshal(msg.Params, &params); err != nil {
+			p.codec.RespondError(msg.ID, -32602, "invalid params: expected {\"engine\": ..., \"model\": ..., \"nodes\": [...], \"generation\": <uint>}")
+			return
+		}
+		// One (engine, model) constrained order, engine carried in the payload:
+		// process-scoped like node/set-priority, because a frame is per key,
+		// not per facade — a proxy relaying an engine it does not host simply
+		// stores a frame no lookup will ever match.
+		//
+		// A generation is required for the same reason as on the node-wide
+		// method: this is the proxy's last ordering guard (the broker's
+		// stale-skip gate is pinned only against its own twin), and an
+		// unversioned frame must not clear claims or roll a frame back.
+		if params.Generation == 0 {
+			p.codec.RespondError(msg.ID, -32602, "generation is required and must be greater than 0")
+			return
+		}
+		count := p.setModelPriority(params)
+		log.Printf("model priority frame applied: engine=%s model=%s count=%d generation=%d",
+			params.Engine, params.Model, count, params.Generation)
+		if err := p.codec.Respond(msg.ID, map[string]int{"count": count}); err != nil {
+			log.Printf("failed to respond to model/set-priority: %v", err)
 		}
 
 	case "set-port":

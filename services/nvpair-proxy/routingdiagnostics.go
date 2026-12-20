@@ -69,22 +69,46 @@ type routingDiagnosticsResult struct {
 }
 
 // engineRoutingSnapshot is one facade's view: the order it will dispatch in,
-// the optimistic reservations against the current snapshot, the cooling
-// stamps in effect, the capacity records its discovery copy holds, and the
-// per-(node, model) observed-concurrency peaks. order, reservations, and
-// cooling are process-wide state repeated per engine on purpose — that is
-// how the proxy actually applies them, two facades competing for one GPU.
+// the optimistic reservations against the current snapshot, the per-(engine,
+// model) constrained orders applied for it, the per-key claims taken against
+// those orders, the cooling stamps in effect, the capacity records its
+// discovery copy holds, and the per-(node, model) observed-concurrency peaks.
+// order, reservations, and cooling are process-wide state repeated per engine
+// on purpose — that is how the proxy actually applies them, two facades
+// competing for one GPU.
 type engineRoutingSnapshot struct {
-	Engine       string            `json:"engine"`
-	Order        []string          `json:"order"`
-	Reservations []nodeCount       `json:"reservations"`
-	Cooling      []coolingStamp    `json:"cooling"`
-	Capacity     []nodeCapacity    `json:"capacity,omitempty"`
-	ObservedPeak []observedPeakRow `json:"observedPeak"`
+	Engine            string            `json:"engine"`
+	Order             []string          `json:"order"`
+	Reservations      []nodeCount       `json:"reservations"`
+	ModelFrames       []modelFrameRow   `json:"modelFrames"`
+	ModelReservations []nodeModelCount  `json:"modelReservations"`
+	Cooling           []coolingStamp    `json:"cooling"`
+	Capacity          []nodeCapacity    `json:"capacity,omitempty"`
+	ObservedPeak      []observedPeakRow `json:"observedPeak"`
 }
 
 type nodeCount struct {
 	NodeID string `json:"nodeId"`
+	Count  int    `json:"count"`
+}
+
+// modelFrameRow is one applied (engine, model) constrained order: the frame
+// the proxy will dispatch under for that key, with the generation and apply
+// time the broker's delivery stamped on it. Pure reporting — the order it
+// names is what reserveCandidate walks, nothing here re-decides it.
+type modelFrameRow struct {
+	Model      string    `json:"model"`
+	Nodes      []string  `json:"nodes"`
+	Generation uint64    `json:"generation"`
+	AppliedAt  time.Time `json:"appliedAt"`
+}
+
+// nodeModelCount is one (node, key) cell of the per-key reservation ledger:
+// the dispatches claimed against a node for one constrained order since that
+// order's frame was applied.
+type nodeModelCount struct {
+	NodeID string `json:"nodeId"`
+	Model  string `json:"model"`
 	Count  int    `json:"count"`
 }
 
@@ -117,6 +141,8 @@ type observedPeakRow struct {
 func (p *Proxy) routingDiagnostics(now time.Time) routingDiagnosticsResult {
 	var result routingDiagnosticsResult
 	peaksByEngine := make(map[string][]observedPeakRow)
+	framesByEngine := make(map[string][]modelFrameRow)
+	modelResByEngine := make(map[string][]nodeModelCount)
 
 	p.priorityMu.RLock()
 	result.Generation = p.appliedPriorityGeneration
@@ -131,9 +157,36 @@ func (p *Proxy) routingDiagnostics(now time.Time) routingDiagnosticsResult {
 		peaksByEngine[key.engine] = append(peaksByEngine[key.engine],
 			observedPeakRow{NodeID: key.nodeID, Model: key.model, Peak: peak})
 	}
+	// The per-key layer, filtered to the engine it was applied for. A frame
+	// for an engine this proxy does not host stays in the dump of the engine
+	// it names — the ledger is keyed by the frame's own key, not by any
+	// facade's view of it.
+	for key, applied := range p.modelPriorities {
+		framesByEngine[key.Engine] = append(framesByEngine[key.Engine], modelFrameRow{
+			Model:      applied.frame.Model,
+			Nodes:      applied.frame.Nodes,
+			Generation: applied.frame.Generation,
+			AppliedAt:  applied.appliedAt,
+		})
+	}
+	for res, count := range p.modelReservations {
+		modelResByEngine[res.key.Engine] = append(modelResByEngine[res.key.Engine],
+			nodeModelCount{NodeID: res.nodeID, Model: res.key.Model, Count: count})
+	}
 	p.priorityMu.RUnlock()
 	for _, rows := range peaksByEngine {
 		slices.SortFunc(rows, func(a, b observedPeakRow) int {
+			if c := cmp.Compare(a.NodeID, b.NodeID); c != 0 {
+				return c
+			}
+			return cmp.Compare(a.Model, b.Model)
+		})
+	}
+	for _, rows := range framesByEngine {
+		slices.SortFunc(rows, func(a, b modelFrameRow) int { return cmp.Compare(a.Model, b.Model) })
+	}
+	for _, rows := range modelResByEngine {
+		slices.SortFunc(rows, func(a, b nodeModelCount) int {
 			if c := cmp.Compare(a.NodeID, b.NodeID); c != 0 {
 				return c
 			}
@@ -158,13 +211,23 @@ func (p *Proxy) routingDiagnostics(now time.Time) routingDiagnosticsResult {
 			capacity = append(capacity, nodeCapacity{NodeID: n.ID, Capacity: n.Capacity})
 		}
 		slices.SortFunc(capacity, func(a, b nodeCapacity) int { return cmp.Compare(a.NodeID, b.NodeID) })
+		modelFrames := framesByEngine[f.profile.Name]
+		if modelFrames == nil {
+			modelFrames = []modelFrameRow{}
+		}
+		modelReservations := modelResByEngine[f.profile.Name]
+		if modelReservations == nil {
+			modelReservations = []nodeModelCount{}
+		}
 		result.Engines = append(result.Engines, engineRoutingSnapshot{
-			Engine:       f.profile.Name,
-			Order:        order,
-			Reservations: reservations,
-			Cooling:      cooling,
-			Capacity:     capacity,
-			ObservedPeak: peaksByEngine[f.profile.Name],
+			Engine:            f.profile.Name,
+			Order:             order,
+			Reservations:      reservations,
+			ModelFrames:       modelFrames,
+			ModelReservations: modelReservations,
+			Cooling:           cooling,
+			Capacity:          capacity,
+			ObservedPeak:      peaksByEngine[f.profile.Name],
 		})
 	}
 	return result

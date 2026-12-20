@@ -186,6 +186,74 @@ func TestDeliverPriority_SkipsStaleGenerationsAndPreservesNewest(t *testing.T) {
 	require.Equal(t, newGeneration, applied[1].Generation, "last applied generation")
 }
 
+// The per-key delivery gate is the backstop the proxy's per-key generation
+// rules lean on: the proxy trusts the broker's ordering from here on, so a
+// delayed delivery of a generation the key has moved past must be dropped and
+// the newest generation must still arrive. One scope down from
+// TestDeliverPriority_SkipsStaleGenerationsAndPreservesNewest: same hold-one-
+// deliver-two shape, judged per (engine, model) key.
+func TestDeliverModelFrame_SkipsStaleGenerationsAndPreservesNewest(t *testing.T) {
+	b := &Broker{}
+	key := schedulerwire.ModelKey{Engine: "ollama", Model: "a"}
+	oldInput := schedulerwire.ModelPriority{Engine: "ollama", Model: "a", Nodes: []string{"old"}}
+	oldGeneration, _ := b.cacheModelFrame(oldInput)
+	oldInput.Nodes[0] = "mutated-after-cache"
+
+	var appliedMu sync.Mutex
+	var applied []schedulerwire.ModelPriority
+	record := func(frame schedulerwire.ModelPriority) {
+		appliedMu.Lock()
+		applied = append(applied, frame.Clone())
+		appliedMu.Unlock()
+	}
+
+	oldEntered := make(chan struct{})
+	releaseOld := make(chan struct{})
+	oldDone := make(chan struct{})
+	go func() {
+		b.deliverModelFrame(key, oldGeneration, func(frame schedulerwire.ModelPriority) {
+			record(frame)
+			close(oldEntered)
+			<-releaseOld
+		})
+		close(oldDone)
+	}()
+	waitSchedulerTestChannel(t, oldEntered, "old delivery did not start")
+
+	middleGeneration, _ := b.cacheModelFrame(schedulerwire.ModelPriority{
+		Engine: "ollama", Model: "a", Nodes: []string{"middle"},
+	})
+	middleDone := make(chan struct{})
+	go func() {
+		b.deliverModelFrame(key, middleGeneration, record)
+		close(middleDone)
+	}()
+	newFrame := schedulerwire.ModelPriority{Engine: "ollama", Model: "a", Nodes: []string{"new"}}
+	newGeneration, _ := b.cacheModelFrame(newFrame)
+	newDone := make(chan struct{})
+	go func() {
+		b.deliverModelFrame(key, newGeneration, record)
+		close(newDone)
+	}()
+
+	close(releaseOld)
+	waitSchedulerTestChannel(t, oldDone, "old delivery did not finish")
+	waitSchedulerTestChannel(t, middleDone, "stale middle delivery did not finish")
+	waitSchedulerTestChannel(t, newDone, "new delivery did not finish")
+
+	appliedMu.Lock()
+	defer appliedMu.Unlock()
+	require.Len(t, applied, 2, "applied frames")
+	wantOld := schedulerwire.ModelPriority{Engine: "ollama", Model: "a", Nodes: []string{"old"}}
+	// Frame rather than DeepEqual: the cached frame also carries the generation
+	// the broker minted for the key, which is not part of what the scheduler
+	// produced.
+	require.True(t, applied[0].SameFrame(wantOld), "first applied frame (%v)", wantOld)
+	require.Equal(t, oldGeneration, applied[0].Generation, "first applied generation")
+	require.True(t, applied[1].SameFrame(newFrame), "last applied frame (%v)", newFrame)
+	require.Equal(t, newGeneration, applied[1].Generation, "last applied generation")
+}
+
 // The scheduler computes one node-wide ranking and emits it once per engine, so
 // the broker sees the same content twice per recompute. The duplicate has to be
 // dropped before it mints a generation: a second delivery of one recompute
