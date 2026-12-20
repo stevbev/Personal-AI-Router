@@ -443,6 +443,14 @@ type Proxy struct {
 	pairInFlight     map[dispatchPair]int
 	observedPeakPair map[dispatchPair]int
 
+	// ttfbEmas holds the observed time-to-first-byte EMA per
+	// (engine, node, model), sampled at each successful first content (see
+	// notePairTtfb in silencebound.go). It feeds the silence bound for
+	// known-free loaded owners and the Retry-After computations, and like
+	// the ledgers above it is advisory and proxy-local — never a scheduler
+	// input.
+	ttfbEmas map[dispatchPair]ttfbEma
+
 	// appliedPriorityAt is when appliedPriorityGeneration was applied, so a
 	// reader can tell a stale dump from a fresh one. Written and read under
 	// priorityMu.
@@ -846,6 +854,11 @@ var idleClientWriteTimeout = 30 * time.Second
 // Keeping it generous is deliberate — it also covers a cold model load, which
 // is real work rather than a stall, and which cannot be told apart from a queue
 // wait from outside the engine.
+//
+// On a node that states free slots for a loaded model an attempt's budget is
+// instead the silence bound (silencebound.go): silence there is evidence of
+// trouble rather than of a queue wait, so amendment 1(ii) bounds it. Every
+// other attempt keeps this budget.
 //
 // It is a var (not a const) only so a test can shorten it; production never
 // reassigns it.
@@ -1875,6 +1888,22 @@ func (f *facade) handleHTTP(w http.ResponseWriter, r *http.Request) {
 		// the node under load. A same-node move is a no-op.
 		moveHeld(cand.id)
 
+		// The first-content budget for this attempt (amendment 1(ii)): the
+		// full first-byte timeout everywhere, but on a node that states free
+		// slots for a loaded model the silence bound replaces it — silence
+		// there is evidence of trouble rather than of a queue wait. Read once
+		// per attempt and handed to the attempt's single first-content wait,
+		// so the bound and the full timeout can never race: one attempt, one
+		// budget, one wait.
+		attemptBound := firstBodyTimeout
+		if isInf && model != "" {
+			if row, found := capacityModelRow(f.profile, cand.node, model); found {
+				if bound, ok := p.silenceBound(f.profile.Name, cand.id, model, row, cand.node.Capacity); ok {
+					attemptBound = bound
+				}
+			}
+		}
+
 		// Each attempt runs on its own context, a child of the request's, so we
 		// can abandon this dispatch without touching the request itself. The
 		// distinction is load-bearing: the disconnect watcher and the terminal
@@ -1965,7 +1994,7 @@ func (f *facade) handleHTTP(w http.ResponseWriter, r *http.Request) {
 				// the OpenAI routes do not).
 				var peeked io.ReadCloser
 				if isInf {
-					body, err := awaitFirstBody(resp.Body, firstBodyTimeout)
+					body, err := awaitFirstBody(resp.Body, attemptBound)
 					if err != nil {
 						// This response must not commit, whether or not another
 						// attempt is permitted. awaitFirstBody's reader is still
@@ -2016,6 +2045,15 @@ func (f *facade) handleHTTP(w http.ResponseWriter, r *http.Request) {
 				}
 				// Committing to this candidate — body stream is about to begin.
 				ttfbMs = time.Since(start).Milliseconds()
+				// The first-content sample that feeds the silence bound and the
+				// Retry-After computations: this commit is the only place a real
+				// TTFB exists. Inference and model-named only — the same gate the
+				// dispatch ledger and the bound itself follow — and keyed by the
+				// ledger's own triple: engine, the node that served, the
+				// request's model spelling.
+				if isInf && model != "" {
+					p.notePairTtfb(f.profile.Name, cand.id, model, float64(ttfbMs))
+				}
 				servedNodeID = cand.id
 				servedTarget = cand.url.Host
 				proxyErr = "" // clear any error recorded from a failed-over candidate
@@ -2125,10 +2163,16 @@ func (f *facade) handleHTTP(w http.ResponseWriter, r *http.Request) {
 		// Measured, not classified from the error: a dial failure is bounded by
 		// the much shorter dial timeout and a status-based retry commits a
 		// response, so only an attempt that produced no content at all can reach
-		// the first-byte budget. Headers with no body are ended by the budget
-		// itself. No headers has no cap, so it reaches the budget only when
-		// something else ends it after that long: the connection failing or the
-		// target leaving discovery.
+		// the attempt's first-content budget. Headers with no body are ended by
+		// the budget itself. No headers has no cap, so it reaches the budget only
+		// when something else ends it after that long: the connection failing or
+		// the target leaving discovery.
+		//
+		// The budget is the attempt's own: the full first-byte timeout, or — on
+		// a node that stated free slots for a loaded model — the shorter silence
+		// bound. A node stating free slots is not "known saturated", so the stamp
+		// stands for it (addendum 4.2; §6.11(1) exempts only the
+		// known-saturated).
 		//
 		// A no-content attempt that did not reach the budget leaves the stamp
 		// untouched on purpose. It cost too little to be evidence of a stall, so
@@ -2139,7 +2183,7 @@ func (f *facade) handleHTTP(w http.ResponseWriter, r *http.Request) {
 		// A requester that gave up leaves it untouched too. The attempt measured
 		// the client's patience, not the node, which may still be generating.
 		if noContent := retry || respondedWithError; noContent {
-			if time.Since(attemptStart) >= firstBodyTimeout && r.Context().Err() == nil {
+			if time.Since(attemptStart) >= attemptBound && r.Context().Err() == nil {
 				p.noteNoFirstByte(cand.id, time.Now())
 			}
 		} else {
@@ -2515,10 +2559,17 @@ const defaultServiceTime = 30 * time.Second
 // ttfbEMA returns the observed time-to-first-byte EMA for one
 // (engine, node, model) triple, or 0 when no sample exists. Zero means "no
 // opinion", never "fast": the Retry-After computation falls back to
-// defaultServiceTimeByEngine. The sampler lands with the silence bound
-// (stage 2's next proxy task, silencebound.go); until then every answer is 0.
+// defaultServiceTimeByEngine, and the silence bound falls back to its floor.
+// Samples are recorded at each successful first content (notePairTtfb in
+// silencebound.go).
 func (p *Proxy) ttfbEMA(engine, nodeID, model string) time.Duration {
-	return 0
+	p.priorityMu.RLock()
+	defer p.priorityMu.RUnlock()
+	ema, ok := p.ttfbEmas[dispatchPair{engine: engine, nodeID: nodeID, model: model}]
+	if !ok || ema.samples <= 0 {
+		return 0
+	}
+	return time.Duration(ema.meanMs * float64(time.Millisecond))
 }
 
 // saturationRetryAfter computes a Retry-After hint in whole seconds:
