@@ -114,6 +114,113 @@ func TestAwaitLocalSlot_HoldsThirdDispatchUntilRelease(t *testing.T) {
 	assert.Zero(t, pairLeft, "in-flight ledger")
 }
 
+// The double-count pin: the ceiling test counts pairInFlight alone, so a
+// ceiling-2 owner admits two concurrent dispatches and holds the third.
+// Under the old ledger-sum the frame path incremented both ledgers, the sum
+// read 2K for K in flight, and the second request below would have been
+// held at K=1 (2 ≥ 2) — halving effective concurrency on a multi-slot
+// owner.
+func TestAwaitLocalSlot_CeilingTwoAdmitsTwoHoldsThird(t *testing.T) {
+	tc := anyCase(t)
+	setForTest(t, &slotWaitPollInterval, 2*time.Millisecond)
+	setForTest(t, &jobDeadline, 10*time.Second)
+
+	// The fake engine states two slots and holds every request it receives
+	// until released, so dispatches stay in flight for the assertions.
+	release := make(chan struct{})
+	var unblock sync.Once
+	unblockRequests := func() { unblock.Do(func() { close(release) }) }
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		<-release
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"done":true}`))
+	}))
+	t.Cleanup(srv.Close)
+	// Registered after srv.Close so cleanup unblocks the handlers first.
+	t.Cleanup(unblockRequests)
+
+	disc := NewDiscovery()
+	node := nodeForModel(t, "two-slots", srv.URL, tc.advertisedModel)
+	node.Capacity = freshCapacity(2, 0)
+	disc.AddManual(node)
+	p := testProxy(tc.profile, disc, tc.profile.FacadePort)
+	p.SetPriority([]string{"two-slots"})
+	applyModelFrame(t, p, tc.profile.Name, tc.requestedModel, 1, "two-slots")
+
+	// First dispatch: in flight, holding one of the two slots.
+	rec1 := httptest.NewRecorder()
+	done1 := make(chan struct{})
+	go func() {
+		defer close(done1)
+		p.soleFacade().handleHTTP(rec1, tc.inferenceRequest())
+	}()
+	waitForCond(t, 2*time.Second, "the first dispatch to reach the engine", func() bool {
+		return hits.Load() == 1
+	})
+
+	// Second: with one in flight the count is 1 < 2, so it is admitted and
+	// the engine receives two concurrent requests. Under the ledger-sum the
+	// first request's two ledgers still read 2 ≥ 2 after the own-claim drop,
+	// and this request would have been held.
+	rec2 := httptest.NewRecorder()
+	done2 := make(chan struct{})
+	go func() {
+		defer close(done2)
+		p.soleFacade().handleHTTP(rec2, tc.inferenceRequest())
+	}()
+	waitForCond(t, 2*time.Second, "the second dispatch to be admitted", func() bool {
+		return hits.Load() == 2
+	})
+
+	// Third: two in flight is the ceiling, so it is held while both run.
+	rec3 := httptest.NewRecorder()
+	done3 := make(chan struct{})
+	go func() {
+		defer close(done3)
+		p.soleFacade().handleHTTP(rec3, tc.inferenceRequest())
+	}()
+	time.Sleep(200 * time.Millisecond)
+	assert.Equal(t, int32(2), hits.Load(), "the third dispatch must be held at the ceiling")
+	select {
+	case <-done3:
+		require.Fail(t, "the third request ended while both slots were held")
+	default:
+	}
+
+	// Release: the slots free and the third is admitted.
+	unblockRequests()
+	<-done1
+	<-done2
+	<-done3
+	assert.Equal(t, int32(3), hits.Load(), "the third dispatch is admitted when a slot frees")
+	assert.Equal(t, http.StatusOK, rec3.Code, "the held request completed")
+
+	// All three requests ended: the ledgers drained, nothing left claimed.
+	assert.Zero(t, reservationCount(p, "two-slots"), "node-total ledger")
+	p.priorityMu.RLock()
+	modelLeft := len(p.modelReservations)
+	pairLeft := len(p.pairInFlight)
+	p.priorityMu.RUnlock()
+	assert.Zero(t, modelLeft, "per-key ledger")
+	assert.Zero(t, pairLeft, "in-flight ledger")
+}
+
+// seedPairDispatch plants an in-flight dispatch count the way concurrent
+// requests would have left it, so a test can set the ledger state a wait
+// starts from without re-deriving it through a dispatch. It mirrors
+// seedModelReservation; the counted ledger for the ceiling test is
+// pairInFlight, so that is what this seeds.
+func seedPairDispatch(p *Proxy, engine, nodeID, model string, count int) {
+	p.priorityMu.Lock()
+	defer p.priorityMu.Unlock()
+	if p.pairInFlight == nil {
+		p.pairInFlight = make(map[dispatchPair]int)
+	}
+	p.pairInFlight[dispatchPair{engine: engine, nodeID: nodeID, model: model}] = count
+}
+
 // An unknown ceiling never holds: the wait primitive itself treats a
 // ceiling of zero or less as "no stated bound" and returns at once, even
 // with the ledger full. (The call site does not call this at all for an
@@ -122,9 +229,9 @@ func TestAwaitLocalSlot_UnknownCeilingNeverHolds(t *testing.T) {
 	tc := anyCase(t)
 	p := prProxy(t, "a")
 	key := modelKeyFor(tc.profile.Name, "m")
-	// The ledger stands full: the only thing that can keep a call here from
-	// returning at once is a stated bound, and there is none.
-	seedModelReservation(p, "a", key, 5)
+	// The counted ledger stands full: the only thing that can keep a call
+	// here from returning at once is a stated bound, and there is none.
+	seedPairDispatch(p, tc.profile.Name, "a", "m", 5)
 
 	neverHolds := func(name string, ceiling int) {
 		t.Run(name, func(t *testing.T) {
@@ -152,7 +259,7 @@ func TestAwaitLocalSlot_CtxCancelAbortsWait(t *testing.T) {
 	tc := anyCase(t)
 	p := prProxy(t, "a")
 	key := modelKeyFor(tc.profile.Name, "m")
-	seedModelReservation(p, "a", key, 1)
+	seedPairDispatch(p, tc.profile.Name, "a", "m", 1)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()

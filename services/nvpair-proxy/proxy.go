@@ -2604,8 +2604,8 @@ var slotWaitPollInterval = 250 * time.Millisecond
 
 // awaitLocalSlot is §6.9.1's bounded fifth: the wait that keeps PAIR's own
 // dispatches for one (node, model) within the ceiling the node states. It
-// returns nil once the ledger holds fewer claims than the ceiling, and
-// otherwise waits — re-reading the ledger on a poll — until ctx ends the
+// returns nil once the in-flight count holds fewer claims than the ceiling,
+// and otherwise waits — re-reading the ledger on a poll — until ctx ends the
 // wait. ctx carries the request's dispatch deadline and the client's
 // departure, so an error means the request moves on the way it always would
 // (failover, or the normal exhaustion answer): waiting, never rejecting.
@@ -2613,8 +2613,17 @@ var slotWaitPollInterval = 250 * time.Millisecond
 // A ceiling that was never stated is no bound: ceiling <= 0 returns at once,
 // and the call site does not call this for an unknown ceiling at all.
 //
-// The count is the ledger as this request finds it — the caller's own claim
-// is the caller's to drop before waiting and retake after, because counting a
+// The count is pairInFlight ALONE — the per-(engine, node, model) dispatch
+// ledger, which increments at every dispatch whether or not a frame applies,
+// so it is the exact in-flight count on both paths. Summing it with
+// modelReservations would double-count the frame path (both ledgers
+// increment there) and hold a multi-slot owner at half its ceiling. The
+// known bounded cost: a racing request's reserve→dispatch window (reserved,
+// not yet dispatched) is invisible to the waiter — at most one transient
+// over-admission per racing request, safe-side.
+//
+// The count is as this request finds it — the caller's own claim is the
+// caller's to drop before waiting and retake after, because counting a
 // request's own reservation would deadlock a ceiling-1 owner against itself.
 func (p *Proxy) awaitLocalSlot(ctx context.Context, nodeID string, key schedulerwire.ModelKey, ceiling int) error {
 	if ceiling <= 0 {
@@ -2628,8 +2637,11 @@ func (p *Proxy) awaitLocalSlot(ctx context.Context, nodeID string, key scheduler
 	pollEvery := slotWaitPollInterval
 	for {
 		p.priorityMu.RLock()
-		inFlight := p.modelReservations[nodeModelReservation{nodeID: nodeID, key: key}] +
-			p.pairInFlight[dispatchPair{engine: key.Engine, nodeID: nodeID, model: key.Model}]
+		// ExactID-only invariant: pairInFlight is keyed by the request's model
+		// spelling, and every ceiling-stating engine is ExactID, so the cell
+		// agrees with the key's name — a latent trap if a folding engine ever
+		// gains a capacity surface.
+		inFlight := p.pairInFlight[dispatchPair{engine: key.Engine, nodeID: nodeID, model: key.Model}]
 		p.priorityMu.RUnlock()
 		if inFlight < ceiling {
 			return nil
