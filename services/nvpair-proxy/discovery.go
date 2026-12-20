@@ -184,6 +184,26 @@ func (d *Discovery) Has(id string) bool {
 	return ok
 }
 
+// Get returns the node the overlays currently hold for id — local first, then
+// subscribed, then manual, the precedence Nodes() merges in — and reports false
+// when neither overlay holds the id. This is the read the demotion stamp site
+// judges saturation through: a candidate's resolve-time snapshot ages past
+// belief while the attempt runs, and whether a node is saturated at demotion
+// time is a fact about the node now. The lock discipline mirrors Has's: one
+// RLock over the overlays, no nesting with any other lock.
+func (d *Discovery) Get(id string) (Node, bool) {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	if d.localNode != nil && d.localNode.ID == id {
+		return *d.localNode, true
+	}
+	if n, ok := d.subscribedNodes[id]; ok {
+		return n, true
+	}
+	n, ok := d.manualNodes[id]
+	return n, ok
+}
+
 // SetSubscribed replaces the relay-fed routing overlay with the given set and
 // reports what changed versus the previous set (keyed by node ID): nodes newly
 // present, nodes whose routable details changed, and nodes that dropped out. The

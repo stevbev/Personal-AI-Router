@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -362,4 +363,204 @@ func TestStaleSaturatedRecord_StillDemotes(t *testing.T) {
 
 	// Unknown at stamp time ⇒ stamp as stage 1 did.
 	assertOrder(t, candidateIDs(p), []string{"good", "aged"})
+}
+
+// The three tests below are the discriminating pins for the stamp site's
+// record source: the exemption must judge the node's LIVE record, read from
+// discovery at stamp time — not the candidate's resolve-time snapshot, which
+// a full-budget attempt has usually aged past belief. Each pin flips the live
+// record mid-attempt (from the engine's own request handler, so the swap
+// lands deterministically after resolution and before the stamp guard), which
+// makes the pins fail under a frozen-record reading at ANY timing regime.
+
+// TestFirstContentTimeout_LiveFullRecordSkipsDemotionWhenFrozenSaidFree:
+// the resolve-time record says FREE — one slot, none in use — but the
+// engine's next honest sample, stored while the attempt is in flight, says
+// FULL. Saturation at demotion time is a fact about the node now, so the
+// skip follows the live record: no stamp, and the owner stays at the head of
+// the next request's candidate set.
+func TestFirstContentTimeout_LiveFullRecordSkipsDemotionWhenFrozenSaidFree(t *testing.T) {
+	setForTest(t, &firstBodyTimeout, testFirstBodyTimeout)
+
+	tc := anyCase(t)
+	disc := NewDiscovery()
+	var attempts atomic.Int32
+	var stalling *httptest.Server
+	var swapRecord func()
+	stalling = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		attempts.Add(1)
+		_, _ = io.ReadAll(r.Body)
+		if swapRecord != nil {
+			swapRecord() // the engine's next directory sample lands mid-attempt
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush() // headers on the wire, body still empty
+		}
+		<-r.Context().Done()
+	}))
+	defer stalling.Close()
+
+	busy := nodeForModel(t, "busy", stalling.URL, tc.advertisedModel)
+	// The resolve-time record: a free slot.
+	busy.Capacity = freshCapacity(1, 0)
+	disc.AddManual(busy)
+
+	full := nodeForModel(t, "busy", stalling.URL, tc.advertisedModel)
+	full.Capacity = freshCapacity(1, 1)
+	swapRecord = func() { disc.AddManual(full) }
+
+	good := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.ReadAll(r.Body)
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, `{"done":true}`)
+	}))
+	defer good.Close()
+	disc.AddManual(nodeForModel(t, "good", good.URL, tc.advertisedModel))
+
+	p := testProxy(tc.profile, disc, tc.profile.FacadePort)
+	p.SetPriority([]string{"busy", "good"})
+
+	rec := httptest.NewRecorder()
+	p.soleFacade().handleHTTP(rec, tc.inferenceRequest())
+	if rec.Code != http.StatusOK {
+		t.Fatalf("request status = %d, want 200 after failing over to the healthy owner", rec.Code)
+	}
+	if got := attempts.Load(); got != 1 {
+		t.Fatalf("busy owner attempts = %d, want 1: the timeout the stamp site reads never happened", got)
+	}
+
+	// The live record at stamp time stated FULL: saturation is a capacity
+	// fact, so no stamp — whatever the resolve-time record said.
+	if cooling := p.coolingSet(time.Now()); cooling["busy"] {
+		t.Errorf("cooling set = %v, want no stamp: the live record stated full at stamp time", cooling)
+	}
+	assertOrder(t, candidateIDs(p), []string{"busy", "good"})
+}
+
+// TestFirstContentTimeout_LiveFreeRecordStillTakesStampWhenFrozenSaidFull
+// is the other side of the source question: the resolve-time record says
+// FULL, but the engine's next honest sample says FREE. The exemption is only
+// for a node saturated NOW, so the first-content timeout takes the demotion
+// stamp as stage 1 did.
+func TestFirstContentTimeout_LiveFreeRecordStillTakesStampWhenFrozenSaidFull(t *testing.T) {
+	setForTest(t, &firstBodyTimeout, testFirstBodyTimeout)
+
+	tc := anyCase(t)
+	disc := NewDiscovery()
+	var attempts atomic.Int32
+	var stalling *httptest.Server
+	var swapRecord func()
+	stalling = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		attempts.Add(1)
+		_, _ = io.ReadAll(r.Body)
+		if swapRecord != nil {
+			swapRecord()
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+		<-r.Context().Done()
+	}))
+	defer stalling.Close()
+
+	busy := nodeForModel(t, "busy", stalling.URL, tc.advertisedModel)
+	// The resolve-time record: full.
+	busy.Capacity = freshCapacity(1, 1)
+	disc.AddManual(busy)
+
+	free := nodeForModel(t, "busy", stalling.URL, tc.advertisedModel)
+	free.Capacity = freshCapacity(1, 0)
+	swapRecord = func() { disc.AddManual(free) }
+
+	good := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.ReadAll(r.Body)
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, `{"done":true}`)
+	}))
+	defer good.Close()
+	disc.AddManual(nodeForModel(t, "good", good.URL, tc.advertisedModel))
+
+	p := testProxy(tc.profile, disc, tc.profile.FacadePort)
+	p.SetPriority([]string{"busy", "good"})
+
+	rec := httptest.NewRecorder()
+	p.soleFacade().handleHTTP(rec, tc.inferenceRequest())
+	if rec.Code != http.StatusOK {
+		t.Fatalf("request status = %d, want 200 after failing over to the healthy owner", rec.Code)
+	}
+	if got := attempts.Load(); got != 1 {
+		t.Fatalf("busy owner attempts = %d, want 1: the timeout the stamp site reads never happened", got)
+	}
+
+	// The live record at stamp time read FREE: the exemption does not apply,
+	// and the stamp stands.
+	if cooling := p.coolingSet(time.Now()); !cooling["busy"] {
+		t.Errorf("cooling set = %v, want a stamp: the live record read free at stamp time", cooling)
+	}
+	assertOrder(t, candidateIDs(p), []string{"good", "busy"})
+}
+
+// TestFirstContentTimeout_NodeGoneAtStampTimeStillTakesStamp: the node
+// leaves discovery while its attempt is in flight, so at stamp time there is
+// no record to read. Absence is unknown, never an exemption: the stamp stands
+// for the timeout as stage 1 did.
+func TestFirstContentTimeout_NodeGoneAtStampTimeStillTakesStamp(t *testing.T) {
+	setForTest(t, &firstBodyTimeout, testFirstBodyTimeout)
+
+	tc := anyCase(t)
+	disc := NewDiscovery()
+	var attempts atomic.Int32
+	var stalling *httptest.Server
+	var swapRecord func()
+	stalling = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		attempts.Add(1)
+		_, _ = io.ReadAll(r.Body)
+		if swapRecord != nil {
+			swapRecord()
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+		<-r.Context().Done()
+	}))
+	defer stalling.Close()
+
+	busy := nodeForModel(t, "busy", stalling.URL, tc.advertisedModel)
+	// The resolve-time record: full — a frozen reading would hand this node
+	// the exemption.
+	busy.Capacity = freshCapacity(1, 1)
+	disc.AddManual(busy)
+
+	swapRecord = func() { disc.RemoveManual("busy") }
+
+	good := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.ReadAll(r.Body)
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, `{"done":true}`)
+	}))
+	defer good.Close()
+	disc.AddManual(nodeForModel(t, "good", good.URL, tc.advertisedModel))
+
+	p := testProxy(tc.profile, disc, tc.profile.FacadePort)
+	p.SetPriority([]string{"busy", "good"})
+
+	rec := httptest.NewRecorder()
+	p.soleFacade().handleHTTP(rec, tc.inferenceRequest())
+	if rec.Code != http.StatusOK {
+		t.Fatalf("request status = %d, want 200 after failing over to the healthy owner", rec.Code)
+	}
+	if got := attempts.Load(); got != 1 {
+		t.Fatalf("busy owner attempts = %d, want 1: the timeout the stamp site reads never happened", got)
+	}
+
+	// Gone at stamp time: unknown ⇒ stamp as stage 1 did.
+	if cooling := p.coolingSet(time.Now()); !cooling["busy"] {
+		t.Errorf("cooling set = %v, want a stamp: a node gone from discovery reads as unknown", cooling)
+	}
 }

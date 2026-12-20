@@ -2174,11 +2174,15 @@ func (f *facade) handleHTTP(w http.ResponseWriter, r *http.Request) {
 		// stands for it (addendum 4.2); §6.11(1) exempts only the known-saturated,
 		// which the skip below enforces: saturation is a capacity fact, not
 		// breakage, and a request that timed out behind a node's stated ceiling
-		// leaves no stamp behind. The exemption reads the candidate's record at
-		// stamp time, so a record that aged past capacityFreshness reads as
-		// unknown and takes the stamp as stage 1 did. The silence-bound path
-		// qualifies only free-slot rows, so it can never reach the skip; this is
-		// the full-budget path's exemption.
+		// leaves no stamp behind. The skip judges the node's LIVE record, read
+		// from discovery at stamp time — not the candidate's resolve-time
+		// snapshot, which this attempt's own budget has usually aged past belief.
+		// A hung engine stops re-publishing, so its record ages and it takes the
+		// stamp; only an engine that KEEPS honestly declaring itself full earns
+		// the skip. A node gone from discovery reads as unknown and takes the
+		// stamp as stage 1 did. The silence-bound path qualifies only free-slot
+		// rows, so it can never reach the skip; this is the full-budget path's
+		// exemption.
 		//
 		// A no-content attempt that did not reach the budget leaves the stamp
 		// untouched on purpose. It cost too little to be evidence of a stall, so
@@ -2190,7 +2194,7 @@ func (f *facade) handleHTTP(w http.ResponseWriter, r *http.Request) {
 		// the client's patience, not the node, which may still be generating.
 		if noContent := retry || respondedWithError; noContent {
 			if time.Since(attemptStart) >= attemptBound && r.Context().Err() == nil {
-				if p.knownSaturated(cand.node) {
+				if live, ok := f.discovery.Get(cand.id); ok && p.knownSaturated(live) {
 					slog.Debug("saturation is a capacity fact, not a broken node",
 						"engine", f.profile.Name, "model", model, "node_id", cand.id)
 				} else {
@@ -2549,13 +2553,15 @@ func nodeKnownFull(n Node, now time.Time) bool {
 	return *c.SlotsInUse >= *c.SlotsTotal
 }
 
-// knownSaturated reads one candidate's capacity record at the moment a
-// decision is made and reports whether the record states saturation: the
-// ceiling check's own predicate (nodeKnownFull), under the name the
-// saturation rulings carry. There is one such predicate in the package and
-// this is its read at decision time — a record aged past capacityFreshness
-// by then reads as unknown, never as a frozen opinion, so a node that
-// stated full and then went quiet still takes the demotion stamp.
+// knownSaturated reports whether the node handed to it states saturation on a
+// record fresh enough to be believed: the ceiling check's own predicate
+// (nodeKnownFull), under the name the saturation rulings carry. There is one
+// such predicate in the package. The caller supplies the node whose record is
+// the decision's subject — the demotion stamp site reads it LIVE from
+// discovery, because a candidate's resolve-time snapshot ages past belief
+// while the attempt runs; a record aged past capacityFreshness at this read
+// is unknown, never a frozen opinion, so a node that stated full and then
+// went quiet still takes the demotion stamp.
 func (p *Proxy) knownSaturated(n Node) bool {
 	return nodeKnownFull(n, time.Now())
 }
