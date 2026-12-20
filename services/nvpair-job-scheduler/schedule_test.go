@@ -321,6 +321,42 @@ func TestStatus_SurfacesStoredCapacityAndOmitsHostsWithoutAFreshSample(t *testin
 	assert.Contains(t, rec.String(), `"downloaded":false`, "the response's re-marshal must not drop a downloaded:false cold row")
 }
 
+// TestStatus_EmittedEntriesKeepTheirRankField: NodeRank no longer carries a
+// position on the wire, but scheduler:get-status has always published each
+// emitted entry's 0-based position. The status view re-derives it from the
+// emitted order, so the response must look exactly as it did before.
+func TestStatus_EmittedEntriesKeepTheirRankField(t *testing.T) {
+	rec := &capRW{}
+	m := mgrWith(rec, []string{"a", "b"},
+		wl("1", "ollama", "running", "x", "b"),
+	)
+	m.recomputeAll(false)
+
+	id := json.RawMessage(`3`)
+	m.handleMessage(&Message{JSONRPC: "2.0", ID: &id, Method: "scheduler:get-status"})
+
+	var response struct {
+		Result struct {
+			Engines map[string]EngineSchedule `json:"engines"`
+		} `json:"result"`
+	}
+	decoded := false
+	for line := range strings.SplitSeq(rec.String(), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || !strings.Contains(line, `"id":3`) {
+			continue
+		}
+		require.NoError(t, json.Unmarshal([]byte(line), &response), "decode scheduler:get-status response")
+		decoded = true
+	}
+	require.True(t, decoded, "scheduler:get-status response frame")
+
+	assert.Equal(t, []EmittedNode{
+		{ID: "a", Pending: 0, GPUPressure: unknownGPUPressure, Rank: 0},
+		{ID: "b", Pending: 1, GPUPressure: unknownGPUPressure, Rank: 1},
+	}, response.Result.Engines["ollama"].Emitted, "emitted entries must keep publishing their position")
+}
+
 // TestRank_UnplacedIgnored: a workload with no scheduledOn counts toward no node.
 func TestRank_IgnoresUnplacedWorkloads(t *testing.T) {
 	m := mgrWith(nopRW{}, []string{"a", "b"},
@@ -639,8 +675,8 @@ func TestEmit_IncludesPendingRanks(t *testing.T) {
 	got := rec.priorities(t, "ollama")
 	require.Len(t, got, 1, "priority snapshots")
 	want := []NodeRank{
-		{ID: "a", Pending: 0, GPUPressure: unknownGPUPressure, Rank: 0},
-		{ID: "b", Pending: 1, GPUPressure: unknownGPUPressure, Rank: 1},
+		{ID: "a", Pending: 0, GPUPressure: unknownGPUPressure},
+		{ID: "b", Pending: 1, GPUPressure: unknownGPUPressure},
 	}
 	assert.Equal(t, want, got[0].Ranks, "pending ranks")
 }

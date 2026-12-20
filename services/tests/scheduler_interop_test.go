@@ -437,12 +437,11 @@ func runBlockedProxyBurst(t *testing.T, pending, pressure []int, requests int) (
 		return order[i] < order[j]
 	})
 	ranks := make([]schedulerwire.NodeRank, 0, len(order))
-	for rank, id := range order {
+	for _, id := range order {
 		ranks = append(ranks, schedulerwire.NodeRank{
 			ID:          id,
 			Pending:     pendingByID[id],
 			GPUPressure: pressureByID[id],
-			Rank:        rank,
 		})
 	}
 	callBrokerRPC(t, stdin, msgs, requestID, "ollama-proxy:node/set-priority",

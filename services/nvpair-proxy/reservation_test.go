@@ -47,8 +47,8 @@ func TestReserveCandidate_ConcurrentEqualLoadHasAtMostOneSkew(t *testing.T) {
 	p := prProxy(t)
 	ids := []string{"a", "b", "c", "d"}
 	ranks := make([]schedulerwire.NodeRank, 0, len(ids))
-	for i, id := range ids {
-		ranks = append(ranks, schedulerwire.NodeRank{ID: id, Rank: i})
+	for _, id := range ids {
+		ranks = append(ranks, schedulerwire.NodeRank{ID: id})
 	}
 	applySnapshot(p, schedulerwire.Priority{Nodes: ids, Ranks: ranks})
 	candidates := reservationCandidates(ids...)
@@ -85,9 +85,9 @@ func TestReserveCandidate_ConvergesUnequalPendingDepths(t *testing.T) {
 	applySnapshot(p, schedulerwire.Priority{
 		Nodes: []string{"a", "b", "c"},
 		Ranks: []schedulerwire.NodeRank{
-			{ID: "a", Pending: 0, Rank: 0},
-			{ID: "b", Pending: 2, Rank: 1},
-			{ID: "c", Pending: 4, Rank: 2},
+			{ID: "a", Pending: 0},
+			{ID: "b", Pending: 2},
+			{ID: "c", Pending: 4},
 		},
 	})
 	candidates := reservationCandidates("a", "b", "c")

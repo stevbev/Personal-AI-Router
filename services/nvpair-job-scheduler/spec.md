@@ -174,22 +174,26 @@ only `hostUuid` from each discovered node
 ([broker `discovery:get-nodes`](../nvpair-ui-broker/README.md)). Telemetry carries
 `hostUuid`, maximum `gpuUtilizationPercent`, `telemetryValid`, and `msSince`.
 
-`NodeRank` (internal, surfaced in `scheduler:get-status`):
+`NodeRank` (wire, in `schedule:priority` `ranks`):
 ```json
 {
   id: string          // stable node hostUuid
   pending: number     // queued+running workloads scheduledOn this node, all engines
   gpuPressure: number // coarse 0–3 pressure; unknown/stale is neutral 1
-  rank: number        // 0-based position (0 = highest priority)
 }
 ```
+
+Position is not a field — the order is the contract, carried by the `nodes`
+array. `scheduler:get-status` still publishes a 0-based `rank` per emitted
+entry (its local emitted-node view re-derives the position), so its response
+shape is unchanged.
 
 **Outputs** (scheduler → Broker): JSON-RPC results; a `schedule:priority`
 notification per engine when its rank snapshot changes; `errors:report` /
 `errors:clear`. No inference traffic and no requests addressed to other workers.
 
 ```json
-{"jsonrpc":"2.0","method":"schedule:priority","params":{"engine":"ollama","nodes":["MY-PC","LAB-DESK-B","GPU-RIG"],"ranks":[{"id":"MY-PC","pending":0,"gpuPressure":0,"rank":0},{"id":"LAB-DESK-B","pending":1,"gpuPressure":1,"rank":1},{"id":"GPU-RIG","pending":3,"gpuPressure":3,"rank":2}]}}
+{"jsonrpc":"2.0","method":"schedule:priority","params":{"engine":"ollama","nodes":["MY-PC","LAB-DESK-B","GPU-RIG"],"ranks":[{"id":"MY-PC","pending":0,"gpuPressure":0},{"id":"LAB-DESK-B","pending":1,"gpuPressure":1},{"id":"GPU-RIG","pending":3,"gpuPressure":3}]}}
 ```
 
 ## 7. API / Interface Contract
@@ -216,8 +220,8 @@ Requests (Broker → scheduler):
 ```json
 {
   engine: string          // "ollama" | "lmstudio" | "llamacpp" | "vllm"
-  emitted: [NodeRank]      // last order emitted (empty if none yet)
-  lastEmittedAt: number    // epoch ms; 0 if never
+  emitted: [EmittedNode]  // last order emitted (empty if none yet); entries are the NodeRank fields plus a 0-based rank
+  lastEmittedAt: number   // epoch ms; 0 if never
 }
 ```
 

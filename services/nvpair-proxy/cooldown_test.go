@@ -23,8 +23,8 @@ func snapshotProxy(t *testing.T, ids ...string) *Proxy {
 	t.Helper()
 	p := prProxy(t, ids...)
 	ranks := make([]schedulerwire.NodeRank, 0, len(ids))
-	for i, id := range ids {
-		ranks = append(ranks, schedulerwire.NodeRank{ID: id, Rank: i})
+	for _, id := range ids {
+		ranks = append(ranks, schedulerwire.NodeRank{ID: id})
 	}
 	applySnapshot(p, schedulerwire.Priority{Nodes: ids, Ranks: ranks})
 	return p

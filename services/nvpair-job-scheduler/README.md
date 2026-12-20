@@ -77,8 +77,8 @@ One `schedule:priority` notification per engine (`ollama`, `lmstudio`,
     "engine": "ollama",
     "nodes": ["node-a-uuid", "node-b-uuid"],
     "ranks": [
-      { "id": "node-a-uuid", "pending": 0, "gpuPressure": 0, "rank": 0 },
-      { "id": "node-b-uuid", "pending": 3, "gpuPressure": 2, "rank": 1 }
+      { "id": "node-a-uuid", "pending": 0, "gpuPressure": 0 },
+      { "id": "node-b-uuid", "pending": 3, "gpuPressure": 2 }
     ]
   }
 }

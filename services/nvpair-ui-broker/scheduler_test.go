@@ -241,8 +241,8 @@ func TestRepushPriority_DeliversCompleteSnapshotToReplacementProxy(t *testing.T)
 	want := schedulerwire.Priority{
 		Nodes: []string{"b", "a"},
 		Ranks: []schedulerwire.NodeRank{
-			{ID: "b", Pending: 1, Rank: 0},
-			{ID: "a", Pending: 4, Rank: 1},
+			{ID: "b", Pending: 1},
+			{ID: "a", Pending: 4},
 		},
 	}
 	b.cachePrioritySnapshot(want)

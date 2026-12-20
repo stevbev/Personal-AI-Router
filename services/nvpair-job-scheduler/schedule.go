@@ -19,19 +19,30 @@ import (
 // receives the same node-wide ranking because their work shares node resources.
 var schedulerEngines = engines.Names()
 
-// NodeRank is retained as the scheduler's public status type while the wire
-// definition is shared with the broker and proxies.
+// NodeRank is the scheduler's internal rank record, shared with the broker
+// and proxies on the wire. scheduler:get-status surfaces it as EmittedNode.
 type NodeRank = schedulerwire.NodeRank
 
 // schedulePriorityParams preserves the local name used by existing scheduler
 // tests while the payload itself is now shared across processes.
 type schedulePriorityParams = schedulerwire.EnginePriority
 
+// EmittedNode is the scheduler:get-status view of one emitted rank. The wire
+// NodeRank carries no position — the order is the contract — but the status
+// RPC has always published each node's 0-based position, so status re-derives
+// it from the emitted order instead of the wire type.
+type EmittedNode struct {
+	ID          string `json:"id"`
+	Pending     int    `json:"pending"`
+	GPUPressure int    `json:"gpuPressure"`
+	Rank        int    `json:"rank"`
+}
+
 // EngineSchedule is the per-engine view surfaced by scheduler:get-status.
 type EngineSchedule struct {
-	Engine        string     `json:"engine"`
-	Emitted       []NodeRank `json:"emitted"`
-	LastEmittedAt int64      `json:"lastEmittedAt"`
+	Engine        string        `json:"engine"`
+	Emitted       []EmittedNode `json:"emitted"`
+	LastEmittedAt int64         `json:"lastEmittedAt"`
 }
 
 // engineState is the last rank snapshot emitted for an engine, kept so the
@@ -119,7 +130,6 @@ func (m *Manager) rankAt(now time.Time) ([]string, []NodeRank) {
 	})
 	order := make([]string, len(ranks))
 	for i := range ranks {
-		ranks[i].Rank = i
 		order[i] = ranks[i].ID
 	}
 	return order, ranks
@@ -158,9 +168,14 @@ func (m *Manager) status() statusResult {
 	engines := make(map[string]EngineSchedule, len(schedulerEngines))
 	for _, e := range schedulerEngines {
 		st := m.emitted[e]
-		emitted := st.ranks
-		if emitted == nil {
-			emitted = []NodeRank{}
+		emitted := make([]EmittedNode, 0, len(st.ranks))
+		for i, rank := range st.ranks {
+			emitted = append(emitted, EmittedNode{
+				ID:          rank.ID,
+				Pending:     rank.Pending,
+				GPUPressure: rank.GPUPressure,
+				Rank:        i,
+			})
 		}
 		engines[e] = EngineSchedule{Engine: e, Emitted: emitted, LastEmittedAt: st.lastEmittedAt}
 	}

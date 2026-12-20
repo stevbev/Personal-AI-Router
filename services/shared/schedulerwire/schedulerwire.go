@@ -8,17 +8,18 @@ package schedulerwire
 import "slices"
 
 const (
-	MethodTelemetry = "scheduler:telemetry"
-	MaxGPUPressure  = 3
+	MethodTelemetry     = "scheduler:telemetry"
+	MethodModelPriority = "schedule:model-priority"
+	MaxGPUPressure      = 3
 )
 
-// NodeRank is one node's position in a node-wide workload and GPU-pressure
-// ranking.
+// NodeRank is one node's workload and GPU-pressure state within a node-wide
+// ranking. Position is not a field — the order is the contract, carried by
+// the surrounding Nodes slice.
 type NodeRank struct {
 	ID          string `json:"id"`
 	Pending     int    `json:"pending"`
 	GPUPressure int    `json:"gpuPressure"`
-	Rank        int    `json:"rank"`
 }
 
 // Priority is the payload accepted by a proxy's node/set-priority method.
@@ -83,4 +84,52 @@ func (p EnginePriority) Snapshot() Priority {
 		Nodes: append([]string(nil), p.Nodes...),
 		Ranks: append([]NodeRank(nil), p.Ranks...),
 	}
+}
+
+// ModelKey identifies one constrained order: the engine serving the request
+// and the model it is asked for. The broker caches and dedupes delivery
+// generations per key.
+type ModelKey struct{ Engine, Model string }
+
+// ModelPriority is one (engine, model) constrained order. Generation is
+// minted by the broker per key; the scheduler emits without it.
+type ModelPriority struct {
+	Engine            string   `json:"engine"`
+	Model             string   `json:"model"` // capacity-row (native) name
+	Nodes             []string `json:"nodes"` // ordered host UUIDs, free-first
+	Saturated         bool     `json:"saturated,omitempty"`
+	RetryAfterSeconds int      `json:"retryAfterSeconds,omitempty"`
+	Generation        uint64   `json:"generation,omitempty"`
+}
+
+// Key returns the (engine, model) identity the broker caches frames by.
+func (p ModelPriority) Key() ModelKey {
+	return ModelKey{Engine: p.Engine, Model: p.Model}
+}
+
+// Clone returns an independently owned snapshot safe to cache across goroutines.
+func (p ModelPriority) Clone() ModelPriority {
+	return ModelPriority{
+		Engine:            p.Engine,
+		Model:             p.Model,
+		Nodes:             append([]string(nil), p.Nodes...),
+		Saturated:         p.Saturated,
+		RetryAfterSeconds: p.RetryAfterSeconds,
+		Generation:        p.Generation,
+	}
+}
+
+// SameFrame reports whether two frames carry the same constrained order,
+// ignoring Generation. The broker uses it to drop the scheduler's duplicate
+// per-key emission of one recompute before it mints the next generation.
+//
+// Not reflect.DeepEqual: Clone normalizes an empty slice to nil, so the two
+// agree on every reachable value here, but DeepEqual would separate nil from
+// empty if a producer ever sent one.
+func (p ModelPriority) SameFrame(o ModelPriority) bool {
+	return p.Engine == o.Engine &&
+		p.Model == o.Model &&
+		slices.Equal(p.Nodes, o.Nodes) &&
+		p.Saturated == o.Saturated &&
+		p.RetryAfterSeconds == o.RetryAfterSeconds
 }
