@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"nvpair-shared/noderec"
 	"nvpair-shared/schedulerwire"
 )
 
@@ -225,4 +226,140 @@ func TestHandleHTTP_ClientHangupDoesNotCoolNode(t *testing.T) {
 	if cooling := p.coolingSet(time.Now()); cooling["withhold"] {
 		t.Errorf("cooling set = %v after a client hangup, want the node not cooled", cooling)
 	}
+}
+
+// The three tests below are the cooldown half of §6.11(1), whose 429 half
+// lives in dispatch_test.go: a first-content timeout must not cool a node for
+// the crime of being honestly full. The stamp site is the post-attempt guard
+// in handleHTTP — every path that spends a first-content budget without
+// content reaches it, the full-timeout path and the silence-bound trip alike.
+
+// TestFirstContentTimeout_KnownSaturatedSkipsDemotion: a busy-but-healthy
+// owner — a fresh record stating its ceiling fully in use — that times out
+// behind its own queue is not a broken node. The wait ended on the node's
+// stated ceiling, which is the node telling the truth about itself, so no
+// demotion stamp may ride away with it: the next request's candidate set
+// still heads the busy owner.
+func TestFirstContentTimeout_KnownSaturatedSkipsDemotion(t *testing.T) {
+	setForTest(t, &firstBodyTimeout, testFirstBodyTimeout)
+
+	tc := anyCase(t)
+	stalled := newStalledEngine(t)
+	good := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.ReadAll(r.Body)
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, `{"done":true}`)
+	}))
+	defer good.Close()
+
+	disc := NewDiscovery()
+	busy := nodeForModel(t, "busy", stalled.url, tc.advertisedModel)
+	// One slot, both in use, stamped now: the owner states it is full.
+	busy.Capacity = freshCapacity(1, 1)
+	disc.AddManual(busy)
+	disc.AddManual(nodeForModel(t, "good", good.URL, tc.advertisedModel))
+	p := testProxy(tc.profile, disc, tc.profile.FacadePort)
+	// Priority rather than an explicit selection: this test is about the
+	// cooldown, not about how a pin interacts with it.
+	p.SetPriority([]string{"busy", "good"})
+
+	first := httptest.NewRecorder()
+	p.soleFacade().handleHTTP(first, tc.inferenceRequest())
+	if first.Code != http.StatusOK {
+		t.Fatalf("first request status = %d, want 200 after failing over to the healthy owner", first.Code)
+	}
+	if stalled.hits() != 1 {
+		t.Fatalf("busy owner hits = %d, want 1: the timeout the stamp site reads never happened", stalled.hits())
+	}
+
+	if cooling := p.coolingSet(time.Now()); cooling["busy"] {
+		t.Errorf("cooling set = %v after a first-content timeout on a known-full owner, want no stamp: saturation is a capacity fact, not a broken node", cooling)
+	}
+
+	// The next request's candidate set still heads the busy owner; a stamp
+	// would have demoted it behind the healthy peer.
+	assertOrder(t, candidateIDs(p), []string{"busy", "good"})
+}
+
+// TestFirstContentTimeout_UnknownCeilingStillDemotes pins the stage-1
+// behavior unchanged: a ceiling that was never stated is no opinion about
+// saturation, so a timeout on an unknown-ceiling node still takes the
+// demotion stamp — unknown never skips (Review Focus 2).
+func TestFirstContentTimeout_UnknownCeilingStillDemotes(t *testing.T) {
+	setForTest(t, &firstBodyTimeout, testFirstBodyTimeout)
+
+	tc := anyCase(t)
+	stalled := newStalledEngine(t)
+	good := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.ReadAll(r.Body)
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, `{"done":true}`)
+	}))
+	defer good.Close()
+
+	disc := NewDiscovery()
+	quiet := nodeForModel(t, "quiet", stalled.url, tc.advertisedModel)
+	// A fresh record that states usage but no ceiling: unknown, never
+	// saturated. (Fresh so the only unknown is the missing ceiling, not age.)
+	quiet.Capacity = &noderec.EngineCapacity{
+		Engine:         tc.profile.Name,
+		SlotsInUse:     capacityInt(1),
+		ObservedAtUnix: time.Now().Unix(),
+	}
+	disc.AddManual(quiet)
+	disc.AddManual(nodeForModel(t, "good", good.URL, tc.advertisedModel))
+	p := testProxy(tc.profile, disc, tc.profile.FacadePort)
+	p.SetPriority([]string{"quiet", "good"})
+
+	rec := httptest.NewRecorder()
+	p.soleFacade().handleHTTP(rec, tc.inferenceRequest())
+	if rec.Code != http.StatusOK {
+		t.Fatalf("request status = %d, want 200 after failing over to the healthy owner", rec.Code)
+	}
+	if stalled.hits() != 1 {
+		t.Fatalf("quiet owner hits = %d, want 1: the timeout the stamp site reads never happened", stalled.hits())
+	}
+
+	// The stamp stands: an unknown ceiling earns no exemption.
+	assertOrder(t, candidateIDs(p), []string{"good", "quiet"})
+}
+
+// TestStaleSaturatedRecord_StillDemotes is Review Focus 2's mirror on the
+// stamp side: a record that stated full but aged past capacityFreshness
+// reads as unknown at stamp time, so the exemption never fires on a stale
+// opinion and the timeout still takes the demotion stamp.
+func TestStaleSaturatedRecord_StillDemotes(t *testing.T) {
+	setForTest(t, &firstBodyTimeout, testFirstBodyTimeout)
+
+	tc := anyCase(t)
+	stalled := newStalledEngine(t)
+	good := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.ReadAll(r.Body)
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, `{"done":true}`)
+	}))
+	defer good.Close()
+
+	disc := NewDiscovery()
+	aged := nodeForModel(t, "aged", stalled.url, tc.advertisedModel)
+	// Stated full, but the receipt stamp is old enough that the record no
+	// longer says anything believable.
+	aged.Capacity = freshCapacity(1, 1)
+	aged.Capacity.ObservedAtUnix = time.Now().Add(-capacityFreshness - time.Second).Unix()
+	disc.AddManual(aged)
+	disc.AddManual(nodeForModel(t, "good", good.URL, tc.advertisedModel))
+	p := testProxy(tc.profile, disc, tc.profile.FacadePort)
+	p.SetPriority([]string{"aged", "good"})
+
+	rec := httptest.NewRecorder()
+	p.soleFacade().handleHTTP(rec, tc.inferenceRequest())
+	if rec.Code != http.StatusOK {
+		t.Fatalf("request status = %d, want 200 after failing over to the healthy owner", rec.Code)
+	}
+	if stalled.hits() != 1 {
+		t.Fatalf("aged owner hits = %d, want 1: the timeout the stamp site reads never happened", stalled.hits())
+	}
+
+	// Unknown at stamp time ⇒ stamp as stage 1 did.
+	assertOrder(t, candidateIDs(p), []string{"good", "aged"})
 }

@@ -2171,8 +2171,14 @@ func (f *facade) handleHTTP(w http.ResponseWriter, r *http.Request) {
 		// The budget is the attempt's own: the full first-byte timeout, or — on
 		// a node that stated free slots for a loaded model — the shorter silence
 		// bound. A node stating free slots is not "known saturated", so the stamp
-		// stands for it (addendum 4.2; §6.11(1) exempts only the
-		// known-saturated).
+		// stands for it (addendum 4.2); §6.11(1) exempts only the known-saturated,
+		// which the skip below enforces: saturation is a capacity fact, not
+		// breakage, and a request that timed out behind a node's stated ceiling
+		// leaves no stamp behind. The exemption reads the candidate's record at
+		// stamp time, so a record that aged past capacityFreshness reads as
+		// unknown and takes the stamp as stage 1 did. The silence-bound path
+		// qualifies only free-slot rows, so it can never reach the skip; this is
+		// the full-budget path's exemption.
 		//
 		// A no-content attempt that did not reach the budget leaves the stamp
 		// untouched on purpose. It cost too little to be evidence of a stall, so
@@ -2184,7 +2190,12 @@ func (f *facade) handleHTTP(w http.ResponseWriter, r *http.Request) {
 		// the client's patience, not the node, which may still be generating.
 		if noContent := retry || respondedWithError; noContent {
 			if time.Since(attemptStart) >= attemptBound && r.Context().Err() == nil {
-				p.noteNoFirstByte(cand.id, time.Now())
+				if p.knownSaturated(cand.node) {
+					slog.Debug("saturation is a capacity fact, not a broken node",
+						"engine", f.profile.Name, "model", model, "node_id", cand.id)
+				} else {
+					p.noteNoFirstByte(cand.id, time.Now())
+				}
 			}
 		} else {
 			p.noteFirstByte(cand.id)
@@ -2536,6 +2547,17 @@ func nodeKnownFull(n Node, now time.Time) bool {
 		return false
 	}
 	return *c.SlotsInUse >= *c.SlotsTotal
+}
+
+// knownSaturated reads one candidate's capacity record at the moment a
+// decision is made and reports whether the record states saturation: the
+// ceiling check's own predicate (nodeKnownFull), under the name the
+// saturation rulings carry. There is one such predicate in the package and
+// this is its read at decision time — a record aged past capacityFreshness
+// by then reads as unknown, never as a frozen opinion, so a node that
+// stated full and then went quiet still takes the demotion stamp.
+func (p *Proxy) knownSaturated(n Node) bool {
+	return nodeKnownFull(n, time.Now())
 }
 
 // defaultServiceTimeByEngine is the per-engine default service time the
