@@ -42,6 +42,7 @@ func (d *daemon) refreshTelemetryOnce(ctx context.Context) {
 	var workers sync.WaitGroup
 	d.dispatchTelemetry(ctx, time.Now(), sem, &workers)
 	workers.Wait()
+	d.drainPublications(ctx)
 }
 
 func TestDiscovery_CandidateAliasesYieldBusyOriginToVerifiedTelemetry(t *testing.T) {
@@ -906,6 +907,157 @@ func (d *daemon) refreshCandidatesOnce(ctx context.Context) {
 	var workers sync.WaitGroup
 	d.dispatchCandidates(ctx, sem, &workers)
 	workers.Wait()
+	d.drainPublications(ctx)
+}
+
+// drainPublications blocks until every stdio publication queued so far has been
+// written. Publication is enqueued to a drain goroutine (OBL-20), so the codec
+// write may not have happened when the triggering call returns; tests that read
+// the output buffer afterward wait here. It is a no-op when nothing has been
+// published (the queue is created lazily on the first publication).
+func (d *daemon) drainPublications(ctx context.Context) {
+	if d.publications != nil {
+		d.publications.waitIdle(ctx)
+	}
+}
+
+// blockingWriter is an io.Writer that parks every Write until released, the
+// test-side stand-in for a broker stdio pipe whose reader has stalled. entered
+// fires once, when the first Write begins, so a test can observe "a publication
+// is in flight" before probing peerMu.
+type blockingWriter struct {
+	entered chan struct{}
+	once    sync.Once
+	release chan struct{}
+}
+
+func (w *blockingWriter) Write(p []byte) (int, error) {
+	w.once.Do(func() { close(w.entered) })
+	<-w.release
+	return len(p), nil
+}
+
+// Read is never exercised — the test only drives the write side — so it
+// satisfies io.ReadWriter by reporting end of stream.
+func (w *blockingWriter) Read([]byte) (int, error) { return 0, io.EOF }
+
+// OBL-20: a stalled broker pipe must park the publication drain, not peerMu.
+// Run a directory publication through a codec whose writer is blocked; while the
+// write is in flight, peerMu must be acquirable from another goroutine within
+// 50 ms. Against the synchronous publish path this fails: publishCandidate runs
+// its stdio write while the caller still holds peerMu, so the probe never gets
+// the lock and the test times out.
+func TestCapacityPublishDoesNotHoldPeerMu(t *testing.T) {
+	f := newDiscoveryPeerFixture(t, "2abc3d03-84cc-4e2f-85ca-c2eae6594e7d")
+	f.discover(t)
+	node, ok := f.daemon.dir.get("2abc3d03-84cc-4e2f-85ca-c2eae6594e7d")
+	require.True(t, ok, "verified peer must exist before publishing")
+
+	pipe := &blockingWriter{entered: make(chan struct{}), release: make(chan struct{})}
+	f.daemon.codec = NewCodec(pipe)
+
+	published := make(chan struct{})
+	go func() {
+		defer close(published)
+		// publishCandidate's contract: the caller holds peerMu. The write it
+		// performs must not extend that hold once publication is queued.
+		f.daemon.peerMu.Lock()
+		defer f.daemon.peerMu.Unlock()
+		f.daemon.publishCandidate(node)
+	}()
+
+	select {
+	case <-pipe.entered:
+	case <-time.After(2 * time.Second):
+		require.FailNow(t, "publication never reached the codec writer")
+	}
+
+	// Probe peerMu while the write is parked. A queued publication owns the
+	// write on the drain goroutine, so peerMu is free here.
+	acquired := make(chan bool, 1)
+	go func() {
+		deadline := time.After(50 * time.Millisecond)
+		for {
+			if f.daemon.peerMu.TryLock() {
+				f.daemon.peerMu.Unlock()
+				acquired <- true
+				return
+			}
+			select {
+			case <-deadline:
+				acquired <- false
+				return
+			case <-time.After(time.Millisecond):
+			}
+		}
+	}()
+
+	select {
+	case got := <-acquired:
+		require.True(t, got,
+			"peerMu was held across a stdio write: publication must move to the queue drain (OBL-20)")
+	case <-time.After(time.Second):
+		require.FailNow(t, "peerMu probe did not complete")
+	}
+
+	release := sync.OnceFunc(func() { close(pipe.release) })
+	t.Cleanup(func() {
+		release()
+		<-published
+		if f.daemon.publications != nil {
+			f.daemon.publications.Stop()
+			<-f.daemon.publications.Done()
+		}
+	})
+	release()
+	<-published
+}
+
+// Coalescing requirement: a publication whose key is already queued replaces
+// the queued payload (last publish wins), the same way modelsWake collapses
+// duplicate wakes. With the drain parked on a blocked writer, queue two
+// publications under one key; only the later one may reach stdio — the
+// superseded payload must never be written.
+func TestPublicationsCoalesceWhileBlocked(t *testing.T) {
+	q := newPublishQueue()
+	t.Cleanup(func() {
+		q.Stop()
+		<-q.Done()
+	})
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var mu sync.Mutex
+	var written []string
+	record := func(name string) {
+		mu.Lock()
+		written = append(written, name)
+		mu.Unlock()
+	}
+
+	// Park the drain on a blocker with its own key: its write does not return
+	// until released, so publications queued behind it stay queued.
+	q.enqueue("blocker", func() {
+		close(entered)
+		<-release
+		record("blocker")
+	})
+	<-entered
+
+	// Two publications under one key while the drain is parked. The second must
+	// replace the first in place.
+	q.enqueue("host-a", func() { record("first") })
+	q.enqueue("host-a", func() { record("second") })
+
+	close(release)
+	q.Stop()
+	<-q.Done()
+
+	mu.Lock()
+	got := written
+	mu.Unlock()
+	assert.Equal(t, []string{"blocker", "second"}, got,
+		"a superseded pending publication must not be written; last publish wins")
 }
 
 // rescheduleAuthenticationFailure checks that dispatch recorded its failure,
@@ -1174,6 +1326,10 @@ func TestDiscovery_TrustChangesRestoreUnverifiedObservations(t *testing.T) {
 			changeTrust(t, f)
 
 			f.daemon.reloadTrust()
+			// reconcileTrust restores the pairing candidate through the
+			// publication queue, so the discovery frame may not be written yet
+			// when reloadTrust returns.
+			f.daemon.drainPublications(t.Context())
 
 			_, present := f.daemon.dir.get("2abc3d03-84cc-4e2f-85ca-c2eae6594e7d")
 			assert.False(t, present, "the previous verified record must be withdrawn")

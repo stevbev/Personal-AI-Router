@@ -197,6 +197,10 @@ func TestDispatchHardwarePreviews_DiscardsResponsesWhenDiscoveryChanges(t *testi
 			change(t, d, raw)
 			releaseRead()
 			workers.Wait()
+			// onBrowse's rediscovery path publishes through the queue (OBL-20);
+			// drain it so the drain goroutine is not writing this buffer while
+			// hardwarePreviewEvents decodes it below.
+			d.drainPublications(context.Background())
 
 			assert.Empty(t, hardwarePreviewEvents(t, &output))
 		})

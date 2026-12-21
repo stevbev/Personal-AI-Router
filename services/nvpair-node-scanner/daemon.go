@@ -93,11 +93,24 @@ type daemon struct {
 	// nodeInfoClients uses exact cluster pins, independently of public display HTTP.
 	nodeInfoClients *clustertrust.PeerClientPool
 	// peerMu serializes candidate generations, proof invalidation, and accepted
-	// results. No network request runs while it is held.
+	// results. No network request runs while it is held, and neither does a
+	// broker publication: stdio writes go to d.publications (OBL-20), so a
+	// slow consumer parks the drain goroutine and not every peerMu operation.
 	peerMu      sync.Mutex
 	candidates  map[string]*discoveryCandidate
 	authWake    chan struct{}
 	authRetries telemetryRetryGate
+	// publications carries directory publications — the stdio fan-out of
+	// changed directory state — to a drain goroutine so peerMu never spans a
+	// child write (OBL-20). Created on first publication: every publication
+	// path enqueues under peerMu, which is what makes the lazy creation
+	// race-free, and a daemon that never publishes never starts a drain.
+	// run stops and joins it at shutdown.
+	// publicationsStopped, also peerMu-guarded, is set by run before it stops
+	// the queue so a worker still finishing after shutdown cannot lazily start
+	// a new drain that would outlive run.
+	publications        *publishQueue
+	publicationsStopped bool
 
 	// nodeInfoOrigins queues verified same-origin reads before http.Client starts
 	// its timeout. Candidate authentication skips busy origins and retries later.
@@ -489,6 +502,21 @@ func (d *daemon) run(ctx context.Context) {
 	// cancellation they hold nothing the wire still needs, and joining them
 	// could outlast the responder send for no retraction benefit.
 	defer func() {
+		// Stop the publication drain before the rest of the shutdown so no
+		// stdio write is still in flight while clients close. peerMu
+		// serializes this with the lazy queue creation in queuePublication:
+		// setting publicationsStopped under peerMu guarantees a worker still
+		// finishing cannot start a new drain after this point. The join is
+		// bounded — a stuck broker pipe costs only the timeout, and anything
+		// undelivered is republished on the scanner's next start.
+		d.peerMu.Lock()
+		d.publicationsStopped = true
+		publications := d.publications
+		d.peerMu.Unlock()
+		if publications != nil {
+			publications.Stop()
+			waitForShutdown(publications.Done(), shutdownJoinTimeout, "scanner publication queue")
+		}
 		if d.modelsClients != nil {
 			d.modelsClients.CloseIdle()
 		}
@@ -768,8 +796,13 @@ func (d *daemon) recordPeerInfoSuccess(uuid string) {
 
 // publishPeerInfo stores authenticated inventory and emits directory changes.
 // The caller must hold peerMu to serialize proof, cache, and directory updates
-// with peer invalidation.
+// with peer invalidation. The stdio fan-outs this used to perform synchronously
+// are queued instead (OBL-20), so peerMu is released before any child write.
 func (d *daemon) publishPeerInfo(candidateID string, sample peerInfoSample) {
+	// codec is captured once: the drain goroutine must not re-read d.codec,
+	// which tests swap between publications. Every queued write therefore
+	// carries the codec this publication was made under.
+	codec := d.codec
 	info := sample.info.Aged(time.Since(sample.receivedAt))
 	services := make(map[noderec.ServiceKey]noderec.ServiceStatus, len(info.Peer.Services))
 	for key, port := range info.Peer.Services {
@@ -787,7 +820,9 @@ func (d *daemon) publishPeerInfo(candidateID string, sample peerInfoSample) {
 	removed, discovered, changed := d.dir.promote(candidateID, node)
 	if removed.DiscoveryRecordID != "" {
 		d.forgetHardwarePreview(removed.DiscoveryRecordID)
-		d.emit(noderec.NotifyNodeRemoved, removed)
+		d.queuePublication(publicationKey(noderec.NotifyNodeRemoved, removed.DiscoveryRecordID), func() {
+			emitNodeEvent(codec, noderec.NotifyNodeRemoved, removed)
+		})
 	}
 	if changed {
 		method := noderec.NotifyNodeUpdated
@@ -795,7 +830,9 @@ func (d *daemon) publishPeerInfo(candidateID string, sample peerInfoSample) {
 			method = noderec.NotifyNodeDiscovered
 		}
 		current, _ := d.dir.get(info.HostUUID)
-		d.emit(method, current)
+		d.queuePublication(publicationKey(method, current.DiscoveryRecordID), func() {
+			emitNodeEvent(codec, method, current)
+		})
 	}
 	if refreshModels {
 		select {
@@ -809,9 +846,41 @@ func (d *daemon) publishPeerInfo(candidateID string, sample peerInfoSample) {
 			utilization = gpu.UtilizationPercent
 		}
 	}
-	info = sample.info.Aged(time.Since(sample.receivedAt))
-	d.emitTelemetry(noderec.NodeTelemetry{HostUUID: info.HostUUID, GPUUtilizationPct: utilization, TelemetryValid: info.TelemetryValid, MSSince: info.MSSince})
-	d.emitNodeInfo(node, sample.info.Aged(time.Since(sample.receivedAt)))
+	// Age the sample inside the queued writes, not here. Aged's contract is
+	// "includes time spent in a queue or cache", and the drain can park behind
+	// a blocked notification write; freezing the age at enqueue time would let
+	// a stalled pipe make old data look fresh
+	// (TestDiscovery_SnapshotAgeIncludesNotificationWait pins this).
+	d.queuePublication(publicationKey(noderec.NotifyNodeTelemetry, info.HostUUID), func() {
+		aged := sample.info.Aged(time.Since(sample.receivedAt))
+		emitTelemetryEvent(codec, noderec.NodeTelemetry{HostUUID: aged.HostUUID, GPUUtilizationPct: utilization, TelemetryValid: aged.TelemetryValid, MSSince: aged.MSSince})
+	})
+	d.queuePublication(publicationKey(noderec.NotifyNodeInfo, node.DiscoveryRecordID), func() {
+		emitNodeInfoEvent(codec, node, sample.info.Aged(time.Since(sample.receivedAt)))
+	})
+}
+
+// publicationKey is a queue coalescing identity: the notification method plus
+// the record or host it targets. Including the method keeps a removal from
+// coalescing with a later rediscovery of the same record; the identity keeps
+// two publications of different nodes from collapsing into one.
+func publicationKey(method, identity string) string {
+	return method + "\x00" + identity
+}
+
+// queuePublication hands a stdio fan-out to the publication drain so peerMu
+// never spans the child write (OBL-20). The caller must hold peerMu, which
+// serializes the lazy queue creation and the shutdown flag; write must carry
+// everything it emits — the codec included — so the drain never re-reads
+// daemon state.
+func (d *daemon) queuePublication(key string, write func()) {
+	if d.publicationsStopped {
+		return
+	}
+	if d.publications == nil {
+		d.publications = newPublishQueue()
+	}
+	d.publications.enqueue(key, write)
 }
 
 // onBrowse stores each discovery independently. Network claims never mutate a
@@ -868,13 +937,18 @@ func (d *daemon) onBrowse(ev DiscoveryEvent) {
 }
 
 // publishCandidate exposes announcement claims under their independent record ID.
+// The stdio fan-out is queued (OBL-20); the caller holds peerMu but the child
+// write runs on the drain goroutine.
 func (d *daemon) publishCandidate(node noderec.DirectoryNode) {
+	codec := d.codec
 	node.LastSeen = time.Now().Unix()
 	method := noderec.NotifyNodeUpdated
 	if d.dir.upsert(node) {
 		method = noderec.NotifyNodeDiscovered
 	}
-	d.emit(method, node)
+	d.queuePublication(publicationKey(method, node.DiscoveryRecordID), func() {
+		emitNodeEvent(codec, method, node)
+	})
 }
 
 // reloadTrust invalidates stale proofs and schedules authentication after a pin change.
@@ -940,28 +1014,45 @@ func (d *daemon) reconcileTrust() {
 // emit pushes a discovery:node-* event for a directory node. Nil-codec-safe so
 // directory-only unit tests can drive the daemon without a wired codec.
 func (d *daemon) emit(method string, node noderec.DirectoryNode) {
-	if d.codec == nil {
+	emitNodeEvent(d.codec, method, node)
+}
+
+func (d *daemon) emitTelemetry(telemetry noderec.NodeTelemetry) {
+	emitTelemetryEvent(d.codec, telemetry)
+}
+
+func (d *daemon) emitNodeInfo(node noderec.DirectoryNode, info noderec.NodeInfo) {
+	emitNodeInfoEvent(d.codec, node, info)
+}
+
+// emitNodeEvent, emitTelemetryEvent, and emitNodeInfoEvent are the
+// codec-parameterized cores of the emit methods above. Queued publications
+// (OBL-20) capture their codec at enqueue time and call these directly, so the
+// drain goroutine never re-reads d.codec — which tests swap between
+// publications — while a write is in flight.
+func emitNodeEvent(codec *Codec, method string, node noderec.DirectoryNode) {
+	if codec == nil {
 		return
 	}
-	if err := d.codec.Notify(method, noderec.NodeEvent{Node: node}); err != nil {
+	if err := codec.Notify(method, noderec.NodeEvent{Node: node}); err != nil {
 		slog.Warn("failed to emit node event", "method", method, "err", err)
 	}
 }
 
-func (d *daemon) emitTelemetry(telemetry noderec.NodeTelemetry) {
-	if d.codec == nil {
+func emitTelemetryEvent(codec *Codec, telemetry noderec.NodeTelemetry) {
+	if codec == nil {
 		return
 	}
-	if err := d.codec.Notify(noderec.NotifyNodeTelemetry, telemetry); err != nil {
+	if err := codec.Notify(noderec.NotifyNodeTelemetry, telemetry); err != nil {
 		slog.Warn("failed to emit node telemetry", "host_uuid", telemetry.HostUUID, "err", err)
 	}
 }
 
-func (d *daemon) emitNodeInfo(node noderec.DirectoryNode, info noderec.NodeInfo) {
-	if d.codec == nil {
+func emitNodeInfoEvent(codec *Codec, node noderec.DirectoryNode, info noderec.NodeInfo) {
+	if codec == nil {
 		return
 	}
-	if err := d.codec.Notify(noderec.NotifyNodeInfo, noderec.NodeInfoEvent{
+	if err := codec.Notify(noderec.NotifyNodeInfo, noderec.NodeInfoEvent{
 		DiscoveryRecordID: node.DiscoveryRecordID, HostUUID: node.HostUUID,
 		ClusterUUID: node.ClusterUUID, IdentityVerification: node.IdentityVerification, Info: info,
 	}); err != nil {

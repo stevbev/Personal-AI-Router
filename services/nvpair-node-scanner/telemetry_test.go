@@ -154,6 +154,10 @@ func TestTelemetryDispatch_BackoffDoesNotInterruptHealthyPeer(t *testing.T) {
 		var workers sync.WaitGroup
 		d.dispatchTelemetry(t.Context(), at, make(chan struct{}, telemetryRefreshConcurrency), &workers)
 		workers.Wait()
+		// Publication is queued (OBL-20); drain before the next dispatch so the
+		// healthy peer's two samples are not coalesced into one, and before the
+		// buffer is read below.
+		d.drainPublications(t.Context())
 	}
 
 	startedAt := time.Now()
