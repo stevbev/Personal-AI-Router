@@ -238,6 +238,17 @@ rejection (`WARN model/set-priority rejected ... code=-32601`) and keeps routing
 on the node-wide feed, so a mixed fleet degrades to stage-1 ordering instead of
 losing the model.
 
+The delivered `model/set-priority` params are the cached frame verbatim:
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `engine` | string | The engine serving the model |
+| `model` | string | Capacity-row (native) model name |
+| `nodes` | string[] | Ordered host UUIDs, free-first |
+| `saturated` | bool, omitted when false | True only when every owner's record is fresh and full |
+| `retryAfterSeconds` | int, omitted when 0 | Saturation hint, floored at 1 by the scheduler |
+| `generation` | uint64 | Per-key generation minted by the broker; spawn replay reuses the cached value |
+
 `schedule:priority`, `node/set-priority`, `schedule:model-priority`, and
 `model/set-priority` are internal worker contracts: the broker does not expose
 these to its connected client.

@@ -638,7 +638,11 @@ fresh stated value (unstated counts as 1) and the service time is the
 (engine, node, model) observed time-to-first-byte EMA when samples exist,
 otherwise the engine's default. A frame that states saturation without a usable
 hint gets the proxy's computed backstop rather than a zero header — a
-backpressure answer the client cannot act on is worse than none.
+backpressure answer the client cannot act on is worse than none. That backstop
+is defensive rather than load-bearing: the scheduler floors its own
+`retryAfterSeconds` hint at ≥ 1 second when it emits a saturated frame, so a
+scheduler-originated frame always carries a usable hint and the proxy's
+computed path only fires for a frame from some other origin or hand-built.
 
 The `429` stamps no cooldown — saturation is a capacity fact, not evidence of a
 broken node — and its completion record names the model and reports the status

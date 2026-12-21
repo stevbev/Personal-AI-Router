@@ -132,6 +132,18 @@ The broker relays each frame to the matching proxy as `model/set-priority`,
 minting a per-key generation (see its README). The proxy scopes that model's
 dispatch to the frame and, when `saturated`, answers a pre-dispatch 429.
 
+The proxy's `observedPeak` routing diagnostic — the highest simultaneous
+dispatch count it has seen per `(node, model)` — is advisory and proxy-local:
+it is never a scheduler ranking input, and nothing may feed it back into
+scheduling decisions (resolution 4.1).
+
+Capacity coverage differs per engine, and frames only rank what engines
+actually state: LM Studio rows carry name+loaded facts only — its recorded
+`/api/v1/models` surface states no capacity numbers (no parallelism, context
+length, queue, or running count), and that reader was built from the repo's
+recorded API knowledge rather than an independent capture — while vLLM rows
+carry served-model, slots, context, and in-flight counters.
+
 ## Requests
 
 | Method | Result |
