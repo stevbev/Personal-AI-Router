@@ -90,10 +90,12 @@ func startCapacityStub(t *testing.T, status int, body string) (*capacityStub, in
 
 func capacityInt(v int) *int { return &v }
 
-// readNotifyMethods drains a captured codec buffer and reports the notification
-// methods it recorded, in order.
-func readNotifyMethods(t *testing.T, output *bytes.Buffer) []string {
+// readNotifyMethods waits for any queued publications (OBL-20) to be written,
+// then drains a captured codec buffer and reports the notification methods it
+// recorded, in order.
+func readNotifyMethods(t *testing.T, d *daemon, output *bytes.Buffer) []string {
 	t.Helper()
+	d.drainPublications(t.Context())
 	var methods []string
 	decoder := json.NewDecoder(output)
 	for decoder.More() {
@@ -230,7 +232,7 @@ func TestApplyCapacity_FiresNodeUpdatedForEveryDifferenceIncludingQueueDrift(t *
 	target := seedEMNode(d, "peer-A", "127.0.0.1", port)
 
 	require.True(t, d.refreshNodeCapacityOnce(t.Context(), target), "initial populate is a valid fetch")
-	assert.Equal(t, []string{noderec.NotifyNodeUpdated}, readNotifyMethods(t, &output),
+	assert.Equal(t, []string{noderec.NotifyNodeUpdated}, readNotifyMethods(t, d, &output),
 		"acquiring capacity for the first time must publish the node")
 
 	// Queue and slot usage drift with the same ceiling: live counters move, the
@@ -240,7 +242,7 @@ func TestApplyCapacity_FiresNodeUpdatedForEveryDifferenceIncludingQueueDrift(t *
 	stub.set(http.StatusOK, body(8, 3, 7, 8192))
 	require.True(t, d.refreshNodeCapacityOnce(t.Context(), target),
 		"a counter-only fetch succeeded and must not be scored a failure")
-	assert.Equal(t, []string{noderec.NotifyNodeUpdated}, readNotifyMethods(t, &output),
+	assert.Equal(t, []string{noderec.NotifyNodeUpdated}, readNotifyMethods(t, d, &output),
 		"counter-only movement must publish the directory")
 	drifted, present := d.dir.get("peer-A")
 	require.True(t, present)
@@ -258,7 +260,7 @@ func TestApplyCapacity_FiresNodeUpdatedForEveryDifferenceIncludingQueueDrift(t *
 	// publication only a config change could trigger.
 	stub.set(http.StatusOK, body(4, 0, 0, 8192))
 	require.True(t, d.refreshNodeCapacityOnce(t.Context(), target), "a sweep reporting a new ceiling succeeds")
-	assert.Equal(t, []string{noderec.NotifyNodeUpdated}, readNotifyMethods(t, &output),
+	assert.Equal(t, []string{noderec.NotifyNodeUpdated}, readNotifyMethods(t, d, &output),
 		"the sweep that saw the new ceiling publishes, like every sweep")
 	got, present := d.dir.get("peer-A")
 	require.True(t, present)
@@ -272,7 +274,7 @@ func TestApplyCapacity_FiresNodeUpdatedForEveryDifferenceIncludingQueueDrift(t *
 	// facts: stored, and delivered on the sweep that saw it.
 	stub.set(http.StatusOK, body(4, 0, 0, 4096))
 	require.True(t, d.refreshNodeCapacityOnce(t.Context(), target), "a sweep reporting new per-row allocation succeeds")
-	assert.Equal(t, []string{noderec.NotifyNodeUpdated}, readNotifyMethods(t, &output),
+	assert.Equal(t, []string{noderec.NotifyNodeUpdated}, readNotifyMethods(t, d, &output),
 		"the sweep that saw the new allocation publishes, like every sweep")
 	got, present = d.dir.get("peer-A")
 	require.True(t, present)
@@ -643,14 +645,14 @@ func TestApplyCapacity_PublishesNilAndEmptyCapacityTransitionsInBothDirections(t
 	target := seedEMNode(d, "peer-G", "127.0.0.1", port)
 
 	require.True(t, d.refreshNodeCapacityOnce(t.Context(), target), "initial populate is a valid fetch")
-	require.Equal(t, []string{noderec.NotifyNodeUpdated}, readNotifyMethods(t, &output),
+	require.Equal(t, []string{noderec.NotifyNodeUpdated}, readNotifyMethods(t, d, &output),
 		"acquiring capacity for the first time must publish the node")
 
 	// Live map → "engines":null: the producer answered and read no engine
 	// this sweep. That replaces the map with nil and republishes.
 	stub.set(http.StatusOK, `{"engines":null}`)
 	require.True(t, d.refreshNodeCapacityOnce(t.Context(), target), "an all-unknown sweep is a successful fetch")
-	require.Equal(t, []string{noderec.NotifyNodeUpdated}, readNotifyMethods(t, &output))
+	require.Equal(t, []string{noderec.NotifyNodeUpdated}, readNotifyMethods(t, d, &output))
 	got, present := d.dir.get("peer-G")
 	require.True(t, present)
 	assert.Nil(t, got.CapacityByEngine, `the null sweep stores nil ("no opinion"), not an empty map`)
@@ -660,7 +662,7 @@ func TestApplyCapacity_PublishesNilAndEmptyCapacityTransitionsInBothDirections(t
 	// non-nil empty map.
 	stub.set(http.StatusOK, `{"engines":{}}`)
 	require.True(t, d.refreshNodeCapacityOnce(t.Context(), target))
-	require.Equal(t, []string{noderec.NotifyNodeUpdated}, readNotifyMethods(t, &output),
+	require.Equal(t, []string{noderec.NotifyNodeUpdated}, readNotifyMethods(t, d, &output),
 		"nil to empty must publish: no opinion and authoritative nothing are different states")
 	got, present = d.dir.get("peer-G")
 	require.True(t, present)
@@ -670,7 +672,7 @@ func TestApplyCapacity_PublishesNilAndEmptyCapacityTransitionsInBothDirections(t
 	// And back the other way, once more exactly one publication.
 	stub.set(http.StatusOK, `{"engines":null}`)
 	require.True(t, d.refreshNodeCapacityOnce(t.Context(), target))
-	require.Equal(t, []string{noderec.NotifyNodeUpdated}, readNotifyMethods(t, &output),
+	require.Equal(t, []string{noderec.NotifyNodeUpdated}, readNotifyMethods(t, d, &output),
 		"empty to nil must publish in the other direction")
 	got, present = d.dir.get("peer-G")
 	require.True(t, present)

@@ -235,7 +235,10 @@ func (d *daemon) refreshNodeCapacityOnce(ctx context.Context, target noderec.Dir
 		d.localCapacityPort = emPort
 	}
 	if changed {
-		d.emit(noderec.NotifyNodeUpdated, node)
+		codec := d.codec
+		d.queuePublication(publicationKey(noderec.NotifyNodeUpdated, node.DiscoveryRecordID), func() {
+			emitNodeEvent(codec, noderec.NotifyNodeUpdated, node)
+		})
 	}
 	// The answer arrived and was stored: this attempt succeeded whether or not
 	// it was different enough to republish.

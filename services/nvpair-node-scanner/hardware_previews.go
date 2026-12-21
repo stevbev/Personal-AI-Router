@@ -110,7 +110,14 @@ func (d *daemon) refreshHardwarePreview(ctx context.Context, target noderec.Dire
 	// The outer record describes an unverified announcement. Public response
 	// identity and membership claims have already been stripped by the reader.
 	target.ClusterUUID = ""
-	d.emitNodeInfo(target, sample.info.Aged(time.Since(sample.receivedAt)))
+	// Age the sample inside the queued write, not here: Aged's contract is
+	// "includes time spent in a queue or cache", and the drain can park behind
+	// a blocked notification write. target and sample are locals of this call,
+	// never written after the enqueue, so the closures capture them safely.
+	codec := d.codec
+	d.queuePublication(publicationKey(noderec.NotifyNodeInfo, target.DiscoveryRecordID), func() {
+		emitNodeInfoEvent(codec, target, sample.info.Aged(time.Since(sample.receivedAt)))
+	})
 	return true
 }
 

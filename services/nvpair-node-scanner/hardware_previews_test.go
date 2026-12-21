@@ -78,6 +78,9 @@ func dispatchHardwarePreviewsForTest(d *daemon, now time.Time) {
 	var workers sync.WaitGroup
 	d.dispatchHardwarePreviews(context.Background(), now, make(chan struct{}, noderec.HardwarePreviewConcurrency), &workers)
 	workers.Wait()
+	// The preview's node-info frame is queued (OBL-20); drain so tests reading
+	// the codec buffer see it and the drain goroutine is not writing it.
+	d.drainPublications(context.Background())
 }
 
 // Cancel an attempt waiting for a reader. Its claim must be released without
@@ -421,6 +424,9 @@ func TestDispatchHardwarePreviews_LimitsConcurrentReadsAcrossNodesAndAddresses(t
 
 	releaseReads()
 	workers.Wait()
+	// Every preview's node-info frame is queued (OBL-20); drain so the drain
+	// goroutine is not writing this buffer while hardwarePreviewEvents reads it.
+	d.drainPublications(context.Background())
 
 	assert.GreaterOrEqual(t, requests.Load(), int32(5))
 	assert.Len(t, hardwarePreviewEvents(t, &output), 5, "every discovery must receive a turn")
