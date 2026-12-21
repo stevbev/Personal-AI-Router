@@ -92,6 +92,46 @@ Each proxy then adds its own reservations for in-flight requests whose workload
 feedback has not arrived yet, so a burst of concurrent requests does not all
 pile onto the node that was least-loaded at ranking time.
 
+## Per-key model ordering
+
+Alongside the node-wide ranking the scheduler emits one
+`schedule:model-priority` frame per `(engine, model)` key that has demand. The
+frame is that key's constrained order — the owners that serve the model, in the
+order the proxy should prefer for it:
+
+```json
+{
+  "jsonrpc": "2.0",
+  "method": "schedule:model-priority",
+  "params": {
+    "engine": "ollama",
+    "model": "llama3:8b",
+    "nodes": ["node-b-uuid", "node-a-uuid"]
+  }
+}
+```
+
+A key's frame is emitted only when all of these hold:
+
+- **Demand** — a pending catalog workload for the key now, or a previous
+  emission within the 60-second demand window. A key with neither is dropped.
+- **At least two fresh owners** — owners whose capacity record is fresh enough
+  to rank. One owner, or only stale/unknown records, emits nothing, and the
+  proxy keeps routing that model on the node-wide order.
+- **A changed frame** — the order, saturation verdict, or retry hint differs
+  from the last emitted one (a forced tick re-emits regardless).
+
+The order is **never empty**: when every owner states it is full the frame still
+lists them, ordered by earliest expected release, and carries `saturated: true`
+with a `retryAfterSeconds` hint (both fields are omitted on an unsaturated
+frame). `saturated` is set only when every owner's record is fresh and states a
+ceiling at capacity; one unknown or aged ceiling forces `saturated: false`, so
+the proxy never answers a 429 it cannot justify.
+
+The broker relays each frame to the matching proxy as `model/set-priority`,
+minting a per-key generation (see its README). The proxy scopes that model's
+dispatch to the frame and, when `saturated`, answers a pre-dispatch 429.
+
 ## Requests
 
 | Method | Result |
@@ -113,7 +153,8 @@ behavior they produce. They exist for the broker and for diagnostics.
 | Notification | Meaning |
 | --- | --- |
 | `ready` | `{ version }` — startup handshake for the supervisor |
-| `schedule:priority` | A changed ranking for one engine |
+| `schedule:priority` | A changed node-wide ranking for one engine |
+| `schedule:model-priority` | A changed per-key constrained order for one `(engine, model)` with demand |
 
 ## Testing
 

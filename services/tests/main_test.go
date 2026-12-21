@@ -38,7 +38,11 @@ var (
 	manualNodesBin  string
 	clusterMgrBin   string
 	schedulerBin    string
-	testsConfigBase string
+	// Wire-level fixtures for the cross-version priority interop tests, built
+	// from testdata/ like the engine-manager suite builds its fakeengine.
+	fakeSchedulerBin string
+	fakeProxyBin     string
+	testsConfigBase  string
 )
 
 func TestMain(m *testing.M) {
@@ -63,6 +67,8 @@ func TestMain(m *testing.M) {
 	manualNodesBin = filepath.Join(tmpDir, "nvpair-manual-nodes"+ext)
 	clusterMgrBin = filepath.Join(tmpDir, "nvpair-cluster-manager"+ext)
 	schedulerBin = filepath.Join(tmpDir, "nvpair-job-scheduler"+ext)
+	fakeSchedulerBin = filepath.Join(tmpDir, "fakescheduler"+ext)
+	fakeProxyBin = filepath.Join(tmpDir, "fakeproxy"+ext)
 
 	// One process fronts every engine, with a facade enabled per engine, so
 	// both the Ollama and LM Studio bridge tests run against this build.
@@ -144,6 +150,21 @@ func TestMain(m *testing.M) {
 		log.Fatalf("build nvpair-job-scheduler: %v", err)
 	}
 
+	// The cross-version priority interop tests drive two wire-level fixtures
+	// from testdata/: a scheduler that emits a known frame feed, and a proxy
+	// that answers model/set-priority with method-not-found like a pre-stage-2
+	// build. Both are built from this module so they can import nvpair-shared.
+	log.Println("building testdata/fakescheduler...")
+	if err := goBuildFixture("fakescheduler", fakeSchedulerBin); err != nil {
+		os.RemoveAll(tmpDir)
+		log.Fatalf("build fakescheduler: %v", err)
+	}
+	log.Println("building testdata/fakeproxy...")
+	if err := goBuildFixture("fakeproxy", fakeProxyBin); err != nil {
+		os.RemoveAll(tmpDir)
+		log.Fatalf("build fakeproxy: %v", err)
+	}
+
 	// Every child binary inherits this environment, so its persisted state
 	// (ports, workloads, settings) lands under tmpDir instead of the
 	// developer's real config. These are the variables appdir resolves
@@ -179,6 +200,17 @@ func TestMain(m *testing.M) {
 func goBuild(srcDir, output string) error {
 	cmd := exec.Command("go", "build", "-o", output, ".")
 	cmd.Dir = srcDir
+	cmd.Stdout = os.Stderr
+	cmd.Stderr = os.Stderr
+	return cmd.Run()
+}
+
+// goBuildFixture builds one testdata/<name> fixture package. Unlike goBuild it
+// runs from the module root (the test process's working directory) and names
+// the package by its ./testdata path, because a testdata directory is skipped
+// by ./... wildcards but still buildable by an explicit path.
+func goBuildFixture(name, output string) error {
+	cmd := exec.Command("go", "build", "-o", output, "./testdata/"+name)
 	cmd.Stdout = os.Stderr
 	cmd.Stderr = os.Stderr
 	return cmd.Run()

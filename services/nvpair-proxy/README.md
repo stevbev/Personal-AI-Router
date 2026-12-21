@@ -187,6 +187,11 @@ One limit is outside the proxy's control: current Chromium-based browsers gate a
   this proxy with `node/set-priority`. Auto routing sends the request to the
   listed node carrying the least estimated load. See
   [`nvpair-job-scheduler`](../nvpair-job-scheduler/README.md).
+- **Per-key model ordering**: For a model the scheduler has a constrained order
+  for, it also pushes a per-`(engine, model)` frame (`model/set-priority`) that
+  scopes that model's dispatch to the frame's owners and walks the frame's order
+  first; a frame that scopes to nothing falls back to the node-wide priority
+  above. `spec.md` §6 is normative.
 - **Manual**: `node/select` pins traffic to a specific node. A manual pin
   **overrides the priority list only when that node is eligible** for the
   requested model.

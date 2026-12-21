@@ -609,6 +609,41 @@ and a manual node is shadowed by a relay node with the same id. A `node/select`
 pin on a node that has left both overlays is cleared with
 `node/selection-changed`.
 
+### 5.12 Saturation backpressure (pre-dispatch 429)
+
+A cluster whose owners all state they are full answers a model-bearing request
+with `429` and a `Retry-After` the client can act on — before the first dispatch
+attempt, instead of spending the whole dispatch budget failing against them and
+answering an outage the client cannot distinguish from busy. The verdict is
+never a recount here; it is the scheduler's frame or the single owner's own
+fresh record:
+
+- **The frame verdict comes first and is trusted.** When the model's
+  `model/set-priority` frame (§6) carries `saturated: true`, the scheduler — the
+  only holder of the owner set and the ceilings — has already determined that
+  every fresh owner stated a ceiling and none is free. The proxy answers `429`
+  with the frame's `retryAfterSeconds`.
+- **The single-owner self-check believes exactly one candidate.** With one
+  candidate whose own fresh record states a ceiling at capacity, the proxy
+  answers `429` with a `Retry-After` computed from that record. A single-owner
+  model is a `429`, not a ten-minute hang.
+- **Anything else is no verdict** — no frame, a frame that is not saturated,
+  more than one candidate, or an unknown or aged ceiling. The request waits and
+  dispatches exactly as it did before capacity existed; an unknown ceiling never
+  429s.
+
+The `Retry-After` is whole seconds and never below 1:
+`max(1, ceil(queueDepth × service time))`, where the queue depth is the node's
+fresh stated value (unstated counts as 1) and the service time is the
+(engine, node, model) observed time-to-first-byte EMA when samples exist,
+otherwise the engine's default. A frame that states saturation without a usable
+hint gets the proxy's computed backstop rather than a zero header — a
+backpressure answer the client cannot act on is worse than none.
+
+The `429` stamps no cooldown — saturation is a capacity fact, not evidence of a
+broken node — and its completion record names the model and reports the status
+like any other answer.
+
 ## 6. Reservations
 
 A reservation is one in-flight dispatch this process has made since the last
@@ -648,6 +683,26 @@ an entry with no id is skipped, a negative value is floored at zero, and
 pressure is capped at `schedulerwire.MaxGPUPressure`. A nodes-only payload is
 valid and gives every node a zero baseline. An empty list clears the
 scheduler's influence and leaves stable-id ordering.
+
+The same generation discipline governs the per-key `model/set-priority` frame —
+one `(engine, model)` constrained order, process-scoped like `node/set-priority`
+because a frame is per key, not per facade. The broker mints each key's
+generation from its own counter — a key's first frame is generation 1, never
+zero — and a frame is applied at most once per generation: an equal or older
+generation is an acknowledged no-op that leaves the frame and its claims
+untouched, while a newer one replaces the frame and clears only that key's
+per-model reservations. A redelivery of a generation already applied is
+therefore a no-op that leaves the per-model ledger intact — the guard that stops
+a repeated frame from clearing reservations that in-flight dispatches are still
+holding.
+
+A frame scopes dispatch; it does not gate it. When a model-bearing request has a
+frame applied for its key, the reservation argmin is scoped to the frame's
+members and their per-key claims, and the retry round walks the frame's order
+first. A frame that scopes to nothing — no candidate matches its entries, or
+every member is known-full — falls through to the unconstrained node-wide path
+instead of answering "no candidates", so a frame can narrow a dispatch but never
+starve one.
 
 ## 7. Listener personalities
 

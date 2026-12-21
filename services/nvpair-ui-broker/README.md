@@ -227,7 +227,20 @@ snapshot resets optimistic reservation deltas. On scheduler spawn/restart the
 broker replays active workloads and telemetry before discovery, then resumes all
 three live feeds.
 
-`schedule:priority` and `node/set-priority` are internal worker contracts: the broker does not expose either notification to its connected client.
+The scheduler also emits per-key `schedule:model-priority` frames (one
+`(engine, model)` constrained order). The broker caches those **per key** and
+mints each key's generation from its own counter — a key's first frame is
+generation 1, and each changed frame advances that key's generation. Frames are
+delivered to every live proxy as `model/set-priority`, and a proxy spawn replays
+the cached frames at their cached generations — the broker mints nothing on
+replay. A proxy build without the method answers `-32601`; the broker logs each
+rejection (`WARN model/set-priority rejected ... code=-32601`) and keeps routing
+on the node-wide feed, so a mixed fleet degrades to stage-1 ordering instead of
+losing the model.
+
+`schedule:priority`, `node/set-priority`, `schedule:model-priority`, and
+`model/set-priority` are internal worker contracts: the broker does not expose
+these to its connected client.
 
 **`nvpair-cluster-manager`** owns the node's stable cryptographic identity (a self-generated UUID + Ed25519 self-signed certificate), the trusted-node store, and the EAP-NOOB PIN-based pairing flow that bootstraps mTLS trust between machines. Like ollama-proxy it's a full bidirectional JSON-RPC peer, and like the rest it's supervised **optionally and non-fatally**: a missing default sibling (and no `--cluster-manager-path`) just means the broker runs without cluster pairing. The broker is a **generic relay** for it in both directions: any `cluster:*` or `nodes:*` request a client sends is forwarded verbatim and the response (result or JSON-RPC error) is relayed straight back, and every notification the manager pushes is forwarded to the client unchanged. Unlike the proxy stream these events are not opt-in — they're low-volume, important pairing/membership pushes (`cluster:invite-received`, `cluster:identity-changed`, `nodes:changed`, ...), so they always flow. `errors:report` / `errors:clear` are the one exception: like the proxy's, they target `nvpair-errors` (which the broker doesn't supervise) and are dropped. Because pairing calls drive multi-round-trip inter-node network exchanges, the relay's per-call timeout is more generous (30 s) than the proxy's local control-plane timeout.
 
