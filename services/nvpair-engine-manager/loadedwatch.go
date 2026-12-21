@@ -81,6 +81,20 @@ func (e *Executor) watchLoaded(ctx context.Context) {
 			seeded = true
 			continue // first sweep only seeds the baseline
 		}
+		if len(changed) > 0 {
+			// Class A event wake. A list changed with no engine action behind it —
+			// a JIT auto-load, a TTL/idle eviction, a pull, or a manual flip — and
+			// this watcher is the only thing that ever sees it, because the engines
+			// push nothing. The capacity cache answers the same "did an action just
+			// change something?" question an explicit poke does, so a detected change
+			// has to refresh it inside one sweep trigger instead of waiting out the
+			// next capacity tick; pokeCapacity is the same coalesced channel an
+			// action feeds, so a storm of flips collapses to one pending sweep. The
+			// nudge rides the detection rather than a second watcher of its own:
+			// the residency sweep already read the engines, and the capacity sweep
+			// it triggers re-reads them under its own bounds — it never wakes a model.
+			e.pokeCapacity()
+		}
 		for _, name := range changed {
 			e.notify(modelsChangedMethod, modelsChangedParams{Engine: name, Models: res})
 		}
@@ -325,6 +339,18 @@ func (e *Executor) pokeLoaded() {
 	case e.loadedPoke <- struct{}{}:
 	default:
 	}
+	e.pokeCapacity()
+}
+
+// pokeCapacity requests an immediate capacity refresh (non-blocking, coalesced):
+// a best-effort signal, so the send never blocks and a channel that already
+// holds a pending trigger absorbs this one. Two sources feed it — an explicit
+// action (via pokeLoaded) and the residency watcher's own models-changed
+// detection (Class A event wake, see watchLoaded) — so a list that changed
+// outside an action still reaches routing without waiting for the next capacity
+// tick. The watch's single-flight flag (startCapacitySweep) is what makes the
+// coalescing exact: however many triggers arrive, at most one sweep runs.
+func (e *Executor) pokeCapacity() {
 	select {
 	case e.capacityPoke <- struct{}{}:
 	default:
