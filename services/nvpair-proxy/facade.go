@@ -93,6 +93,15 @@ type facade struct {
 	backendMu sync.RWMutex
 	backend   localBackend
 
+	// healthMu guards health, the cached verdict of the most recent forwarded
+	// GET /health (amendment 4). Peer keepalives arrive several times a minute
+	// and every forward resets the engine's --sleep-idle-seconds timer, so
+	// within healthCacheWindow the verdict is answered from this cache instead
+	// of being forwarded. Per facade because the verdict belongs to one
+	// engine's loopback target.
+	healthMu sync.Mutex
+	health   *healthCache
+
 	// targets remembers, per node, which of its published addresses accepted a
 	// connection, so a repeated forward costs no confirmation. An entry is
 	// re-confirmed when the node's candidate list changes and forgotten on an

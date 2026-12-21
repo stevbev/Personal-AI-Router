@@ -15,9 +15,37 @@ import (
 	"net/http/httputil"
 	"net/url"
 	"strconv"
+	"time"
 )
 
 const engineIdentityProbeHeader = "X-NVPAIR-Engine-Identity-Probe"
+
+// healthCachePath is the one path the cluster ingress answers from a cached
+// verdict: the health endpoint peer keepalives probe (amendment 4). Every
+// other path is always forwarded — only this one has a sleep-defeating
+// keepalive audience.
+const healthCachePath = "/health"
+
+// healthCacheWindow is how long a forwarded GET /health verdict is answered
+// from cache without touching the engine. Peer keepalives are forwarded to the
+// local engine several times a minute, and every forward resets
+// --sleep-idle-seconds' idle timer, so a joined node never sleeps and stage
+// 3/4's residency logic never sees honest cold state. The window is far
+// shorter than any state a health verdict feeds and far longer than a
+// keepalive interval.
+//
+// It is a var (not a const) only so a test can shorten it; production never
+// reassigns it.
+var healthCacheWindow = 15 * time.Second
+
+// healthCache is the last verdict the engine itself produced for GET /health.
+// Only statuses the engine actually produced land here: a transport failure
+// never reaches the capture, so a dead engine is dialed again on the next
+// probe instead of being answered from a stale verdict.
+type healthCache struct {
+	verdict int
+	at      time.Time
+}
 
 // localBackend is the explicit loopback engine the cluster mTLS ingress
 // forwards to. It is supplied by the broker over node/set-local-backend and is
@@ -131,6 +159,10 @@ func (f *facade) handleClusterIngress(w http.ResponseWriter, r *http.Request) {
 	}
 	slog.Debug("cluster ingress forwarding to local backend",
 		"peer", peer, "method", r.Method, "path", r.URL.Path, "target", target.Host)
+	if r.Method == http.MethodGet && r.URL.Path == healthCachePath {
+		f.serveCachedHealthProbe(w, r, target)
+		return
+	}
 	if f.profile.LoadOnRequest && f.currentLocalBackend().LoadOnRequest && isInferenceRequest(f.profile, r.Method, r.URL.Path) {
 		body, model, err := bufferBodyAndModel(r, false)
 		if err != nil {
@@ -159,6 +191,51 @@ func (f *facade) handleClusterIngress(w http.ResponseWriter, r *http.Request) {
 // disconnect or shutdown tears down the upstream call and stops generation).
 func (f *facade) reverseProxyToLocal(w http.ResponseWriter, r *http.Request, target *url.URL) {
 	f.newLocalReverseProxy(target).ServeHTTP(w, r)
+}
+
+// serveCachedHealthProbe answers a forwarded GET /health from the cached
+// verdict while it is fresh, and otherwise forwards it to the engine and
+// caches the status the engine produced (amendment 4). The cached answer is
+// the verdict alone — llama.cpp's and vLLM's /health bodies are empty, so
+// there is nothing else a peer's probe needs. A transport failure is never
+// cached: ModifyResponse only fires for a response the engine actually
+// produced, so a dead engine is dialed again on the next probe rather than
+// answered from a stale verdict — the failure a peer needs to see stays
+// visible.
+func (f *facade) serveCachedHealthProbe(w http.ResponseWriter, r *http.Request, target *url.URL) {
+	if verdict, ok := f.takeHealthVerdict(); ok {
+		w.WriteHeader(verdict)
+		return
+	}
+	proxy := f.newLocalReverseProxy(target)
+	verdict := 0
+	proxy.ModifyResponse = func(resp *http.Response) error {
+		verdict = resp.StatusCode
+		return nil
+	}
+	proxy.ServeHTTP(w, r)
+	if verdict != 0 {
+		f.storeHealthVerdict(verdict)
+	}
+}
+
+// takeHealthVerdict returns the cached /health verdict while it is fresh, and
+// false once the window has passed or nothing has been cached yet.
+func (f *facade) takeHealthVerdict() (int, bool) {
+	f.healthMu.Lock()
+	defer f.healthMu.Unlock()
+	if f.health == nil || time.Since(f.health.at) >= healthCacheWindow {
+		return 0, false
+	}
+	return f.health.verdict, true
+}
+
+// storeHealthVerdict records the verdict the engine just produced, stamping
+// the start of its freshness window.
+func (f *facade) storeHealthVerdict(verdict int) {
+	f.healthMu.Lock()
+	defer f.healthMu.Unlock()
+	f.health = &healthCache{verdict: verdict, at: time.Now()}
 }
 
 func (f *facade) newLocalReverseProxy(target *url.URL) *httputil.ReverseProxy {

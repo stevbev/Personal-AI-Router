@@ -205,7 +205,7 @@ func (b *Broker) reconcileAdvertiseEngine(profile engineProxyProfile, client *ht
 	up := enginePort > 0 &&
 		proxyPort > 0 &&
 		enginePort != proxyPort &&
-		checkEngineHealth(profile, client, enginePort)
+		b.engineHealthyForAdvertise(profile, client, enginePort)
 	if up {
 		b.registerService(noderec.RegisterParams{Service: profile.DiscoveryService, Port: proxyPort})
 		b.setProxyLocalBackend(b.engineProxyHandle(profile), profile.Name, enginePort, true)
@@ -213,6 +213,21 @@ func (b *Broker) reconcileAdvertiseEngine(profile engineProxyProfile, client *ht
 	}
 	b.unregisterService(profile.DiscoveryService)
 	b.setProxyLocalBackend(b.engineProxyHandle(profile), profile.Name, enginePort, false)
+}
+
+// engineHealthyForAdvertise reports whether the engine may be advertised as
+// answering. A quiesced engine that engine-manager attests running is trusted
+// without a dial (amendment 4): polling its health endpoint every reconcile
+// defeats --sleep-idle-seconds exactly like a peer keepalive. Every other
+// engine is probed as before. The verdict only rests the probe while the
+// attestation stands — a stopped verdict arrives through
+// engine:state-changed, which fires the failure actions itself, and until a
+// running verdict arrives again the probe resumes.
+func (b *Broker) engineHealthyForAdvertise(profile engineProxyProfile, client *http.Client, enginePort int) bool {
+	if profile.QuiesceHealthProbes && b.engineProxy(profile).engineRunning.Load() {
+		return true
+	}
+	return checkEngineHealth(profile, client, enginePort)
 }
 
 // proxyLocalBackend is the node/set-local-backend payload: the loopback engine

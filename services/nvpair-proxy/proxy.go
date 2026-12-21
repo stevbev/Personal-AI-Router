@@ -451,6 +451,14 @@ type Proxy struct {
 	// input.
 	ttfbEmas map[dispatchPair]ttfbEma
 
+	// pairTouch stamps the last time each dispatch key's ledgers were
+	// written — a dispatch counted against it (notePairDispatchLocked) or a
+	// TTFB sample recorded for it (notePairTtfb). reapLedgers reads it to
+	// decide which observations have gone idle. Production writers always
+	// stamp, so a key present without a stamp is reaped rather than kept
+	// forever.
+	pairTouch map[dispatchPair]time.Time
+
 	// appliedPriorityAt is when appliedPriorityGeneration was applied, so a
 	// reader can tell a stale dump from a fresh one. Written and read under
 	// priorityMu.
@@ -587,6 +595,11 @@ func (p *Proxy) Run(ctx context.Context) error {
 	// so the loopback rewrite in nodeURL stays correct after VPN/dock changes
 	// or a sleep/wake IP reassignment.
 	startLocalAddrWatch(ctx)
+
+	// The measurement ledgers are bounded by a sweeper rather than by their
+	// writers: it only deletes idle cells, so no request path pays for the
+	// bound, and it never dials an engine.
+	go p.runLedgerReaper(ctx)
 
 	// No facade is brought up here: the process serves the JSON-RPC channel
 	// first and binds only when the broker enables an engine. A bind failure is
@@ -3231,10 +3244,21 @@ func (p *Proxy) notePairDispatchLocked(engine, nodeID, model string) {
 		p.observedPeakPair = make(map[dispatchPair]int)
 	}
 	key := dispatchPair{engine: engine, nodeID: nodeID, model: model}
+	p.stampPairTouchLocked(key)
 	p.pairInFlight[key]++
 	if p.pairInFlight[key] > p.observedPeakPair[key] {
 		p.observedPeakPair[key] = p.pairInFlight[key]
 	}
+}
+
+// stampPairTouchLocked records that key's ledgers were written at now, which
+// is what keeps its observations alive past ledgerIdleTTL. Caller holds
+// priorityMu.
+func (p *Proxy) stampPairTouchLocked(key dispatchPair) {
+	if p.pairTouch == nil {
+		p.pairTouch = make(map[dispatchPair]time.Time)
+	}
+	p.pairTouch[key] = time.Now()
 }
 
 // clearPairDispatchLocked retires one in-flight dispatch. Caller holds
@@ -3249,6 +3273,83 @@ func (p *Proxy) clearPairDispatchLocked(engine, nodeID, model string) {
 		return
 	}
 	p.pairInFlight[key]--
+}
+
+// ledgerReapInterval is how often reapLedgers sweeps the idle dispatch
+// ledgers.
+//
+// It is a var (not a const) only so a test can shorten it; production never
+// reassigns it.
+var ledgerReapInterval = 5 * time.Minute
+
+// ledgerIdleTTL is how long an observedPeakPair or ttfbEmas entry may go
+// untouched before reapLedgers drops it (resolution 4.1: an hour; a live
+// peak never rotates out).
+//
+// It is a var (not a const) only so a test can shorten it; production never
+// reassigns it.
+var ledgerIdleTTL = time.Hour
+
+// reapLedgers bounds the per-key measurement ledgers (amendment 5):
+// pairInFlight cells at zero go, and observedPeakPair / ttfbEmas entries
+// untouched for ledgerIdleTTL go with them. A pair with a live pairInFlight
+// count is never reaped — resolution 4.1's bound is that a live peak never
+// rotates out — and neither modelReservations nor priorityReservations is
+// touched: the reaper owns the measurement ledgers only.
+//
+// It is pure map surgery under priorityMu and never dials an engine, so
+// reaping can never wake a sleeping one.
+func (p *Proxy) reapLedgers(now time.Time) {
+	p.priorityMu.Lock()
+	defer p.priorityMu.Unlock()
+	for key, count := range p.pairInFlight {
+		if count <= 0 {
+			delete(p.pairInFlight, key)
+		}
+	}
+	idle := func(key dispatchPair) bool {
+		if p.pairInFlight[key] > 0 {
+			return false
+		}
+		touch, ok := p.pairTouch[key]
+		return !ok || now.Sub(touch) >= ledgerIdleTTL
+	}
+	for key := range p.observedPeakPair {
+		if idle(key) {
+			delete(p.observedPeakPair, key)
+		}
+	}
+	for key := range p.ttfbEmas {
+		if idle(key) {
+			delete(p.ttfbEmas, key)
+		}
+	}
+	for key := range p.pairTouch {
+		if _, live := p.pairInFlight[key]; live {
+			continue
+		}
+		if _, peak := p.observedPeakPair[key]; peak {
+			continue
+		}
+		if _, ema := p.ttfbEmas[key]; ema {
+			continue
+		}
+		delete(p.pairTouch, key)
+	}
+}
+
+// runLedgerReaper sweeps the idle dispatch ledgers until ctx is cancelled.
+func (p *Proxy) runLedgerReaper(ctx context.Context) {
+	t := time.NewTicker(ledgerReapInterval)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			p.reapLedgers(time.Now())
+		}
+	}
 }
 
 // nodeAdvertisesModel reports whether a node's advertised inventory contains

@@ -59,6 +59,15 @@ type engineProxyProfile struct {
 	// Ollama's liveness convention is a plain GET of the root; an
 	// OpenAI-compatible engine answers on its model list.
 	HealthProbePath string
+
+	// QuiesceHealthProbes stops this engine's periodic health probe once
+	// engine-manager attests it running (amendment 4). A poller that dials the
+	// engine's health endpoint every reconcile defeats --sleep-idle-seconds
+	// exactly like a peer keepalive, and stage 3's residency logic needs
+	// honest sleep. Readiness stays event-driven: engine:state-changed records
+	// the running verdict, and a stopped verdict fires the same failure
+	// actions the prober would have taken on its next tick.
+	QuiesceHealthProbes bool
 }
 
 // mayMoveRunningEngine reports whether engine-manager can be asked to
@@ -119,6 +128,12 @@ type engineProxyRuntime struct {
 	// as a reason to fail closed rather than assume a default.
 	backendPort atomic.Int32
 
+	// engineRunning is engine-manager's latest lifecycle verdict for this
+	// engine (engine:state-changed), consulted by the advertiser to decide
+	// whether a quiesced engine's periodic health probe may rest (amendment
+	// 4). Only written for profiles carrying QuiesceHealthProbes.
+	engineRunning atomic.Bool
+
 	// startupPort is the explicit port the next spawn should bind. Zero lets
 	// the proxy restore its own persisted port.
 	startupPort atomic.Int32
@@ -158,6 +173,26 @@ func (b *Broker) engineProxy(p engineProxyProfile) *engineProxyRuntime {
 func (b *Broker) ollamaState() *engineProxyRuntime   { return b.engineProxy(ollamaProxyProfile) }
 func (b *Broker) lmstudioState() *engineProxyRuntime { return b.engineProxy(lmstudioProxyProfile) }
 
+// quiesceEngineOnStateChange records engine-manager's lifecycle verdict for an
+// engine whose periodic health probe rests while it runs (amendment 4), and on
+// a stopped verdict fires the failure actions the prober would have taken on
+// its next tick: unregister the discovery service and clear the proxy's local
+// backend. The broker keeps advertising an engine only while something
+// attests it is up; once the probe rests, that attestation is engine-manager's
+// event, and the failure must not wait for a poll that is no longer running.
+//
+// engine-manager guarantees engine:state-changed on an unexpected exit, so
+// the event-driven path covers the crash case the probe used to catch.
+func (b *Broker) quiesceEngineOnStateChange(profile engineProxyProfile, running bool) {
+	runtime := b.engineProxy(profile)
+	runtime.engineRunning.Store(running)
+	if running {
+		return
+	}
+	b.unregisterService(profile.DiscoveryService)
+	b.setProxyLocalBackend(b.engineProxyHandle(profile), profile.Name, int(runtime.backendPort.Load()), false)
+}
+
 // engineProxyProfiles is the broker's engine set, in preparation order.
 // Ollama is first because its preparation reserves any inherited OLLAMA_HOST
 // alias that later engines must route around.
@@ -169,7 +204,14 @@ func buildEngineProxyProfiles() []engineProxyProfile {
 		// LM Studio's command-mode runtime has an official stop command;
 		// llama.cpp's managed process is stopped directly by engine-manager.
 		"lmstudio": {Ownership: managedEngine, HealthProbePath: "/v1/models"},
-		"llamacpp": {Ownership: managedEngine, HealthProbePath: "/health"},
+		// llama.cpp is the one managed engine the broker dials on a timer:
+		// its probe rests once engine-manager attests it running (amendment
+		// 4). vllm carries no QuiesceHealthProbes: its LoadOnRequest reconcile
+		// is engine:status-driven and never dials the engine's /health, so
+		// there is no broker probe to rest — and a stopped-verdict unregister
+		// would contradict the model-on-request routing that outlives the
+		// serving process.
+		"llamacpp": {Ownership: managedEngine, HealthProbePath: "/health", QuiesceHealthProbes: true},
 		"vllm":     {Ownership: managedEngine, HealthProbePath: "/health"},
 	}
 	out := make([]engineProxyProfile, 0, len(engines.All()))

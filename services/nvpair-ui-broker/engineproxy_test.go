@@ -5,11 +5,18 @@ package main
 
 import (
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strconv"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"nvpair-ui-broker/relay"
 )
 
 // The broker's table must cover exactly the shared engine set, in the same
@@ -227,4 +234,66 @@ func TestAStrangerOnTheFacade_BlocksEveryEngine(t *testing.T) {
 			require.Equal(t, "the compatibility port is already in use", got.Blocked, "plan (%v)", got)
 		})
 	}
+}
+
+// TestEngineProxy_RunningEngineHealthProbeStopsButFailureTransitionStillSurfaces
+// is amendment 4's broker pin. Once engine-manager attests the engine running,
+// the periodic /health probe rests — a poller that dials the engine every
+// reconcile defeats --sleep-idle-seconds exactly like a peer keepalive — but a
+// lifecycle event saying the engine died must still surface through the prober's
+// existing failure actions (unregister + cleared local backend) without waiting
+// for a probe.
+func TestEngineProxy_RunningEngineHealthProbeStopsButFailureTransitionStillSurfaces(t *testing.T) {
+	var hits atomic.Int32
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer backend.Close()
+	backendURL, err := url.Parse(backend.URL)
+	require.NoError(t, err)
+	backendPort, err := strconv.Atoi(backendURL.Port())
+	require.NoError(t, err)
+	proxyPort := 44000
+	if backendPort == proxyPort {
+		proxyPort++
+	}
+
+	profile, ok := engineProxyProfileFor("llamacpp")
+	require.True(t, ok)
+	require.True(t, profile.QuiesceHealthProbes, "llamacpp must carry the quiesce policy")
+	b := &Broker{}
+	b.regCache = relay.NewRegistrationCache()
+	b.engineProxy(profile).backendPort.Store(int32(backendPort))
+	updates := attachAdvertiserProxy(t, b, profile, proxyPort)
+
+	// engine-manager attests the engine running: the verdict is recorded and
+	// the registration re-asserted without dialing the engine.
+	engineStateDidChange(t, b, profile.Name, true, backendPort)
+	require.True(t, b.engineProxy(profile).engineRunning.Load(), "the lifecycle verdict is recorded")
+	b.reconcileAdvertiseEngine(profile, backend.Client())
+	assert.Equal(t, int32(0), hits.Load(), "a running engine's periodic health probe must rest")
+	registrations := b.regCache.Snapshot()
+	require.Len(t, registrations, 1, "a running engine stays advertised")
+	assert.Equal(t, proxyPort, registrations[0].Port)
+	update := <-updates
+	assert.True(t, update.Healthy, "a running engine's local backend stays healthy")
+	assert.Equal(t, backendPort, update.Port)
+
+	// The engine dies: engine-manager's state-changed carries the failure, and
+	// the prober's failure path fires event-driven.
+	engineStateDidChange(t, b, profile.Name, false, backendPort)
+	assert.Empty(t, b.regCache.Snapshot(), "the failure transition must unregister the engine")
+	update = <-updates
+	assert.False(t, update.Healthy, "the failure transition must clear the local backend")
+	assert.Equal(t, backendPort, update.Port, "the failure transition keeps the last known port")
+}
+
+// engineStateDidChange pushes one engine:state-changed notification through the
+// broker's real notification handler — the wiring engine-manager's lifecycle
+// events actually travel.
+func engineStateDidChange(t *testing.T, b *Broker, engine string, running bool, port int) {
+	t.Helper()
+	b.forwardEngineNotification("engine:state-changed", json.RawMessage(
+		`{"engine":"`+engine+`","installed":true,"enabled":true,"running":`+strconv.FormatBool(running)+`,"port":`+strconv.Itoa(port)+`}`))
 }

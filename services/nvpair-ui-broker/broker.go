@@ -1554,14 +1554,23 @@ func (b *Broker) forwardEngineNotification(method string, params json.RawMessage
 			Port      int    `json:"port"`
 			Installed bool   `json:"installed"`
 			Enabled   bool   `json:"enabled"`
+			Running   bool   `json:"running"`
 		}
-		if json.Unmarshal(params, &state) == nil && state.Port > 0 && state.Port <= 65535 {
-			if profile, known := engineProxyProfileFor(state.Engine); known && profile.LoadOnRequest {
-				runtime := b.engineProxy(profile)
-				runtime.backendPort.Store(int32(state.Port))
-				runtime.requestEnabled.Store(state.Installed && state.Enabled)
-				if b.nodeID != "" {
-					b.callProxyManual(b.engineProxyHandle(profile), profile.Name, "node/set-local-models", modelrequest.LocalInventory{Engine: profile.Name, ID: b.nodeID, EnginePort: state.Port, Enabled: runtime.requestEnabled.Load()}, "model-availability")
+		if json.Unmarshal(params, &state) == nil {
+			if profile, known := engineProxyProfileFor(state.Engine); known {
+				// The quiesce verdict is recorded regardless of the port
+				// fields: a stopped engine's status may omit its port, and
+				// the lifecycle verdict is what the rested probe relies on.
+				if profile.QuiesceHealthProbes {
+					b.quiesceEngineOnStateChange(profile, state.Running)
+				}
+				if state.Port > 0 && state.Port <= 65535 && profile.LoadOnRequest {
+					runtime := b.engineProxy(profile)
+					runtime.backendPort.Store(int32(state.Port))
+					runtime.requestEnabled.Store(state.Installed && state.Enabled)
+					if b.nodeID != "" {
+						b.callProxyManual(b.engineProxyHandle(profile), profile.Name, "node/set-local-models", modelrequest.LocalInventory{Engine: profile.Name, ID: b.nodeID, EnginePort: state.Port, Enabled: runtime.requestEnabled.Load()}, "model-availability")
+					}
 				}
 			}
 		}

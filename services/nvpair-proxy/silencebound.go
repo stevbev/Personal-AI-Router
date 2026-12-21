@@ -66,6 +66,7 @@ func (p *Proxy) notePairTtfb(engine, nodeID, model string, sampleMs float64) {
 		p.ttfbEmas = make(map[dispatchPair]ttfbEma)
 	}
 	key := dispatchPair{engine: engine, nodeID: nodeID, model: model}
+	p.stampPairTouchLocked(key)
 	ema := p.ttfbEmas[key]
 	if ema.samples == 0 {
 		ema.meanMs = sampleMs
