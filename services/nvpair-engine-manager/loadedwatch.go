@@ -125,7 +125,7 @@ func (e *Executor) watchLoaded(ctx context.Context) {
 // request (enginestate_llamacpp.go:138), so neither adds latency or a wake-up.)
 // That is a capacity blackout with a healthy engine on the other side, and it
 // is why the first missed sweep is said at Warn below and the ones after it at
-// Debug, counted — see startCapacitySweep.
+// Debug, counted — see runCapacitySweep.
 const capacitySweepTimeout = 4 * time.Second
 
 // watchCapacity keeps the executor's capacity cache (enginestate.go) fresh for
@@ -159,10 +159,15 @@ func (e *Executor) watchCapacity(ctx context.Context) {
 }
 
 // startCapacitySweep launches one capacity sweep unless one is already in
-// flight, in which case the trigger is dropped with one debug line. Only the
-// background watch calls this, and engineCapacity publishes its own result, so
-// a dropped trigger costs nothing: the sweep already running is reading the
-// same engines, and the next tick is at most an interval away.
+// flight. A trigger that arrives mid-sweep is not dropped: it sets the pending
+// flag, and the running sweep's completion re-fires exactly one follow-up (see
+// the goroutine's tail). The follow-up is the existing read path under the
+// same bounds, and because it starts after the running sweep's reads are done,
+// it sees every flip that landed while that sweep ran — a flip detected
+// mid-sweep therefore reaches the cache inside one more sweep trigger, not the
+// next tick. A burst of deferred triggers coalesces into that single follow-up:
+// the flag is a bool, not a queue. Only the background watch and the completion
+// path call this, and engineCapacity publishes its own result.
 //
 // A sweep fails only when its own deadline or the watch's context ends it, and
 // a failed sweep publishes nothing, which leaves the previous sample in the
@@ -177,42 +182,61 @@ func (e *Executor) watchCapacity(ctx context.Context) {
 // capacity publishes the unknown.
 func (e *Executor) startCapacitySweep(ctx context.Context) {
 	if !e.capacitySweeping.CompareAndSwap(false, true) {
-		slog.Debug("capacity sweep skipped", "reason", "one is already in flight")
+		e.capacitySweepPending.Store(true)
+		slog.Debug("capacity sweep deferred", "reason", "one is already in flight; its completion re-fires one follow-up")
 		return
 	}
 	go func() {
-		defer e.capacitySweeping.Store(false)
-		sweepCtx, cancel := context.WithTimeout(ctx, capacitySweepTimeout)
-		defer cancel()
-		_, err := e.engineCapacity(sweepCtx)
-		if err == nil {
-			e.capacitySweepStreak.Store(0)
-			return
+		e.runCapacitySweep(ctx)
+		// Done: release the single-flight flag, then re-fire at most one
+		// follow-up for whatever this sweep deferred. The order matters — a
+		// follow-up's CAS would meet this sweep's own flag if it ran first, and
+		// the deferred trigger would sit until some later sweep's completion
+		// happened to re-fire it. A trigger arriving between the two steps is
+		// taken by the watch itself (the CAS above now succeeds); if the flag is
+		// still set when that new sweep starts, it rides into that sweep's own
+		// completion — one trigger, one follow-up, never two at once.
+		e.capacitySweeping.Store(false)
+		if e.capacitySweepPending.Swap(false) {
+			e.startCapacitySweep(ctx)
 		}
-		if ctx.Err() != nil {
-			return // the watch itself is being torn down; nothing is going stale
-		}
-		// The first missed sweep of a streak is said at Warn, and the ones after
-		// it at Debug. The transition is the operator-relevant fact: until now
-		// the cache was being replaced, and from here the sample routing reads
-		// is frozen at whatever it last was — which is also how a slow-but-alive
-		// engine whose fan-out cannot fit capacitySweepTimeout behaves, since
-		// for it every sweep fails. Saying it once per blackout rather than
-		// every sweep keeps the line worth reading at a level people see; the
-		// continuing lines carry the streak, so the duration is still there for
-		// anyone following up. A streak is counted rather than remembered as a
-		// "published before" flag because the count is what a reader of the log
-		// wants, and it distinguishes a one-sweep blip from a blackout without
-		// the cache having to carry error state.
-		streak := e.capacitySweepStreak.Add(1)
-		if streak == 1 {
-			slog.Warn("capacity sweeps are missing their deadline; the cached sample is no longer current",
-				"timeout", capacitySweepTimeout, "error", err)
-			return
-		}
-		slog.Debug("capacity sweep incomplete; keeping the previous sample",
-			"consecutive", streak, "timeout", capacitySweepTimeout, "error", err)
 	}()
+}
+
+// runCapacitySweep performs one engineCapacity read and reports the outcome to
+// the streak log. Its early returns end only this sweep; startCapacitySweep's
+// completion path — flag release, deferred re-fire — runs either way.
+func (e *Executor) runCapacitySweep(ctx context.Context) {
+	sweepCtx, cancel := context.WithTimeout(ctx, capacitySweepTimeout)
+	defer cancel()
+	_, err := e.engineCapacity(sweepCtx)
+	if err == nil {
+		e.capacitySweepStreak.Store(0)
+		return
+	}
+	if ctx.Err() != nil {
+		return // the watch itself is being torn down; nothing is going stale
+	}
+	// The first missed sweep of a streak is said at Warn, and the ones after
+	// it at Debug. The transition is the operator-relevant fact: until now
+	// the cache was being replaced, and from here the sample routing reads
+	// is frozen at whatever it last was — which is also how a slow-but-alive
+	// engine whose fan-out cannot fit capacitySweepTimeout behaves, since
+	// for it every sweep fails. Saying it once per blackout rather than
+	// every sweep keeps the line worth reading at a level people see; the
+	// continuing lines carry the streak, so the duration is still there for
+	// anyone following up. A streak is counted rather than remembered as a
+	// "published before" flag because the count is what a reader of the log
+	// wants, and it distinguishes a one-sweep blip from a blackout without
+	// the cache having to carry error state.
+	streak := e.capacitySweepStreak.Add(1)
+	if streak == 1 {
+		slog.Warn("capacity sweeps are missing their deadline; the cached sample is no longer current",
+			"timeout", capacitySweepTimeout, "error", err)
+		return
+	}
+	slog.Debug("capacity sweep incomplete; keeping the previous sample",
+		"consecutive", streak, "timeout", capacitySweepTimeout, "error", err)
 }
 
 // capacityRow is one model's last successfully observed in-flight count, and
@@ -349,7 +373,8 @@ func (e *Executor) pokeLoaded() {
 // detection (Class A event wake, see watchLoaded) — so a list that changed
 // outside an action still reaches routing without waiting for the next capacity
 // tick. The watch's single-flight flag (startCapacitySweep) is what makes the
-// coalescing exact: however many triggers arrive, at most one sweep runs.
+// coalescing exact: at most one sweep runs at a time, and a trigger arriving
+// mid-sweep defers into exactly one follow-up sweep instead of being lost.
 func (e *Executor) pokeCapacity() {
 	select {
 	case e.capacityPoke <- struct{}{}:

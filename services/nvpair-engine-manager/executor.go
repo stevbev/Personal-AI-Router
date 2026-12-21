@@ -249,11 +249,19 @@ type Executor struct {
 	// action, one refresh each for the two sweeps.
 	capacityPoke chan struct{}
 	// capacitySweeping is the capacity watch's single-flight flag: one fan-out
-	// over the engines at a time, so a trigger that arrives mid-sweep is
-	// dropped rather than queued behind it. engineCapacity has no other
-	// production caller, so this flag is also what keeps one writer per field
-	// in the cache.
+	// over the engines at a time, so a trigger that arrives mid-sweep never
+	// starts a second concurrent one. engineCapacity has no other production
+	// caller, so this flag is also what keeps one writer per field in the
+	// cache.
 	capacitySweeping atomic.Bool
+	// capacitySweepPending marks a trigger that arrived while a sweep was in
+	// flight: the running sweep's completion re-fires exactly one follow-up
+	// (startCapacitySweep), so a flip it read before happening still lands
+	// inside one more sweep trigger instead of the next tick. A bool, not a
+	// queue: a burst of mid-sweep triggers coalesces into that single
+	// follow-up, and every sweep re-reads the engines, so the follow-up sees
+	// every flip that landed before it started.
+	capacitySweepPending atomic.Bool
 	// capacitySweepStreak counts capacity sweeps that have missed their
 	// deadline since the last publish, reset by a publish. The first miss of a
 	// streak is said at Warn and the ones after it at Debug with this count, so

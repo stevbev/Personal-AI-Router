@@ -271,11 +271,15 @@ func TestWatchCapacity_RefreshesTheSampleOnItsOwnCadenceWithResidencyPollingDisa
 	require.Equal(t, before, h.gate.hitCount("/models"), "the capacity watch kept sweeping after its context was cancelled")
 }
 
-// TestWatchCapacity_RunsOneSweepAtATimeAndSkipsATriggerThatArrivesMidSweep is
-// ruling R22's single-flight requirement: overlapping fan-outs double the
-// requests an engine sees and interleave publication, so a trigger arriving
-// while a sweep is in flight is dropped with one debug line, never queued.
-func TestWatchCapacity_RunsOneSweepAtATimeAndSkipsATriggerThatArrivesMidSweep(t *testing.T) {
+// TestWatchCapacity_RunsOneSweepAtATimeAndRefiresOnceForMidSweepTriggers is
+// ruling R22's single-flight requirement as amended by the Task 14 fix:
+// overlapping fan-outs double the requests an engine sees and interleave
+// publication, so a trigger arriving while a sweep is in flight never starts a
+// second concurrent fan-out. It is not dropped either: each one defers into
+// the pending flag, and the running sweep's completion re-fires exactly one
+// follow-up — a burst of mid-sweep triggers costs one extra sweep, not one per
+// trigger.
+func TestWatchCapacity_RunsOneSweepAtATimeAndRefiresOnceForMidSweepTriggers(t *testing.T) {
 	h := newCapacityWatchHarness(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -284,27 +288,52 @@ func TestWatchCapacity_RunsOneSweepAtATimeAndSkipsATriggerThatArrivesMidSweep(t 
 	setCapacityCeiling(t, h, 8)
 	go h.ex.watchCapacity(ctx)
 	waitForCapacity(t, "the first capacity sweep", func() bool { return capacityCeiling(h) != nil })
+	// The seeding sweep publishes before it releases the single-flight flag;
+	// wait the flag out so the sweep the poke below starts is deterministically
+	// the one that hangs.
+	waitForCapacity(t, "the seeding sweep to release the single-flight flag", func() bool {
+		return !h.ex.capacitySweeping.Load()
+	})
 
 	captured := &captureDebug{}
 	previousLogger := slog.Default()
 	slog.SetDefault(slog.New(captured))
 	t.Cleanup(func() { slog.SetDefault(previousLogger) })
 
-	h.gate.gateOn("/slots", false) // never released until cleanup
+	h.gate.gateOn("/slots", false) // parked until the test releases it below
 	sweepsBefore := h.gate.hitCount("/models")
+	slotsBefore := h.gate.hitCount("/slots")
 	h.ex.pokeLoaded() // this one is the sweep that hangs
-	waitForCapacity(t, "the hung sweep to reach /slots", func() bool { return h.gate.hitCount("/slots") > 0 })
-	h.ex.pokeLoaded() // both of these arrive mid-sweep
+	waitForCapacity(t, "the hung sweep to reach /slots", func() bool {
+		return h.gate.hitCount("/slots") > slotsBefore
+	})
+
+	// Both triggers arrive while the sweep is parked. Each defers — one debug
+	// line each — and the pending flag, a bool, holds one follow-up for them.
+	// The line waits are what make "mid-sweep" exact: the next trigger is only
+	// sent once the previous one has been observed deferred.
 	h.ex.pokeLoaded()
+	waitForCapacity(t, "the first mid-sweep trigger to defer", func() bool {
+		return len(captured.matching("capacity sweep deferred")) >= 1
+	})
+	h.ex.pokeLoaded()
+	waitForCapacity(t, "the second mid-sweep trigger to defer", func() bool {
+		return len(captured.matching("capacity sweep deferred")) >= 2
+	})
 
 	time.Sleep(200 * time.Millisecond)
 	require.Equal(t, sweepsBefore+1, h.gate.hitCount("/models"), "one blocked sweep must not let a second fan-out start")
-	require.Len(t, captured.matching("capacity sweep skipped"), 1,
-		"a dropped mid-sweep trigger logs exactly one debug line, got: %v", captured.recs)
+	require.Len(t, captured.matching("capacity sweep deferred"), 2,
+		"each deferred mid-sweep trigger says so exactly once, got: %v", captured.recs)
 
+	// Release: gate off first so the follow-up's reads are free, then let the
+	// parked read through. The parked sweep finishes; its completion re-fires
+	// exactly one follow-up for the two deferred triggers.
+	h.gate.gateOff()
 	h.gate.releaseAll()
 	time.Sleep(200 * time.Millisecond)
-	require.Equal(t, sweepsBefore+1, h.gate.hitCount("/models"), "a skipped trigger is never queued behind the sweep that beat it")
+	require.Equal(t, sweepsBefore+2, h.gate.hitCount("/models"),
+		"the deferred mid-sweep triggers coalesce into exactly one follow-up sweep, not one each")
 }
 
 // TestWatchCapacity_AHungSweepDoesNotDelayTheResidencyWatchOrItsModelsChangedPush
