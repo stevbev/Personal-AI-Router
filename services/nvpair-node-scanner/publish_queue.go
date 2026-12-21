@@ -37,12 +37,16 @@ type publishItem struct {
 //
 // Ordering: the slice is one global FIFO whose append order is peerMu order.
 // A single global FIFO preserves every per-source ordering as a subsequence,
-// so the publication sources (peer-info samples and candidate announcements)
-// keep their relative order without needing separate queues. Coalescing never
-// reorders what survives: a replacement keeps the position of the item it
-// superseded, and an item the drain has already dequeued is never superseded
-// (the dequeue and the pending-set removal are one locked step), so at most
-// one payload per key is ever unwritten and it is the newest one.
+// so the publication sources — candidate announcements, peer-info samples,
+// browse/trust/expiry removals, self-node publications, and models-sweep
+// updates — keep their relative order without needing separate queues.
+// Coalescing never reorders what survives: a replacement keeps the position of
+// the item it superseded, and an item the drain has already dequeued is never
+// superseded (the dequeue and the pending-set removal are one locked step), so
+// at most one payload per key is ever unwritten and it is the newest one.
+// publicationKey pairs the method with the record or host, so a removal never
+// coalesces with a rediscovery or update of the same record — those must all
+// reach the wire, in order.
 //
 // Shutdown is drain-with-timeout: Stop asks the drain to flush what is queued
 // and exit; publications enqueued after Stop are dropped. The daemon joins Done

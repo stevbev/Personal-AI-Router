@@ -343,6 +343,9 @@ func TestLocalNodeInfo_UsesMeasurementsFromLocalWorker(t *testing.T) {
 			d.publishSelf()
 			node, _ = d.dir.get("bc3b42fd-0371-4038-89ff-34eff3ef7305")
 			assert.Equal(t, want.GPUs, node.GPUs, "registration must retain local inventory")
+			// acceptLocalNodeInfo's node update is queued (OBL-20); drain so the
+			// drain goroutine is not writing this buffer while the decoder reads it.
+			d.drainPublications(t.Context())
 			var telemetry noderec.NodeTelemetry
 			decoder := json.NewDecoder(&output)
 			for decoder.More() {
@@ -362,45 +365,57 @@ func TestLocalNodeInfo_UsesMeasurementsFromLocalWorker(t *testing.T) {
 	test("after leaving", true)
 }
 
-type localNodePublicationWriter struct {
-	bytes.Buffer
-	modelUpdateMu         *sync.Mutex
-	modelUpdateCouldEnter bool
-}
-
-func (w *localNodePublicationWriter) Write(frame []byte) (int, error) {
-	var message Message
-	if err := json.Unmarshal(frame, &message); err != nil {
-		return 0, err
-	}
-	// Model and hardware updates must stay serialized from mutation through
-	// publication, or an older full-node event can overwrite newer models.
-	// Probe the shared lock here without relying on goroutine timing. Blocking
-	// this writer would serialize both notifications behind the codec's lock.
-	if message.Method == noderec.NotifyNodeUpdated && w.modelUpdateMu.TryLock() {
-		w.modelUpdateCouldEnter = true
-		w.modelUpdateMu.Unlock()
-	}
-	return w.Buffer.Write(frame)
-}
-
-func TestLocalNodeInfo_SerializesHardwarePublicationWithModelUpdates(t *testing.T) {
-	d := newSelfTestDaemon("bc3b42fd-0371-4038-89ff-34eff3ef7305", "192.0.2.17")
+// Hardware publication and model updates used to be serialized by peerMu
+// spanning the node-updated write; the old pin probed the lock at write time.
+// The publication queue (OBL-20) moves the write off peerMu by design, so the
+// pin moves to the observable that replaced the lock: both full-node frames
+// queue under the same key, and the wire's LAST node-updated frame must carry
+// the newest directory state — the hardware snapshot together with the newer
+// models. An older frame may precede it (drain timing) or be coalesced away
+// (same key); neither may follow it, or stale models would be the consumer's
+// final word.
+func TestLocalNodeInfo_HardwarePublicationConvergesWithModelUpdates(t *testing.T) {
+	const selfUUID = "bc3b42fd-0371-4038-89ff-34eff3ef7305"
+	d := newSelfTestDaemon(selfUUID, "192.0.2.17")
 	// Start with a local record but no hardware so the snapshot emits a full update.
 	d.publishSelf()
-	output := &localNodePublicationWriter{modelUpdateMu: &d.peerMu}
-	d.codec = NewCodec(output)
-	info := noderec.NodeInfo{HostUUID: "bc3b42fd-0371-4038-89ff-34eff3ef7305", GPUs: []GPUInfo{{Name: "GPU"}}}
+	var output bytes.Buffer
+	d.codec = NewCodec(&output)
+	info := noderec.NodeInfo{HostUUID: selfUUID, GPUs: []GPUInfo{{Name: "GPU"}}}
 
 	d.acceptLocalNodeInfo(info)
 
-	message, err := NewCodec(&output.Buffer).Read()
-	require.NoError(t, err)
-	require.Equal(t, noderec.NotifyNodeUpdated, message.Method)
-	var event noderec.NodeEvent
-	require.NoError(t, json.Unmarshal(message.Params, &event))
-	assert.Equal(t, info.GPUs, event.Node.GPUs)
-	assert.False(t, output.modelUpdateCouldEnter, "model updates must not overtake a hardware publication")
+	// A model sweep lands after the hardware snapshot is queued: it mutates the
+	// same record and queues its own full-node frame.
+	_, port := startModelsStub(t, http.StatusOK, map[string]any{
+		"modelsByEngine": map[string][]string{"ollama": {"newer-model"}},
+	})
+	d.reg.register(noderec.RegisterParams{Service: noderec.ServiceEngineManager, Port: port})
+	d.publishSelf()
+	target, present := d.dir.get(selfUUID)
+	require.True(t, present)
+	require.True(t, d.refreshNodeModels(target), "model inventory must report a change")
+	d.drainPublications(t.Context())
+
+	codec := NewCodec(&output)
+	var last *noderec.NodeEvent
+	for {
+		message, err := codec.Read()
+		if err == io.EOF {
+			break
+		}
+		require.NoError(t, err)
+		if message.Method != noderec.NotifyNodeUpdated {
+			continue
+		}
+		var event noderec.NodeEvent
+		require.NoError(t, json.Unmarshal(message.Params, &event))
+		last = &event
+	}
+	require.NotNil(t, last, "hardware publication must reach the wire")
+	assert.Equal(t, info.GPUs, last.Node.GPUs, "the final frame must carry the hardware snapshot")
+	assert.Equal(t, map[string][]string{"ollama": {"newer-model"}}, last.Node.ModelsByEngine,
+		"the final frame must carry the newer models — an older full-node event must not be the consumer's last word")
 }
 
 func TestLocalNodeInfo_UsageChangesEmitMeasurementsWithoutDirectoryUpdates(t *testing.T) {
@@ -467,6 +482,10 @@ func TestLocalNodeInfo_IncludesBrokerPipeWaitInGPUAge(t *testing.T) {
 
 	require.True(t, d.handle(&Message{Method: noderec.MethodLocalNodeInfo, Params: params}))
 
+	// applyLocalInfo found no record, so publishSelfLocked queued the self
+	// discovered frame (OBL-20); drain so the drain goroutine is not writing
+	// this buffer while the decoder reads it.
+	d.drainPublications(t.Context())
 	message := readTelemetryMessage(t, json.NewDecoder(&output))
 	var sample noderec.NodeTelemetry
 	require.NoError(t, json.Unmarshal(message.Params, &sample))
@@ -491,6 +510,10 @@ func TestLocalNodeInfo_ReportsHighestGPUUtilization(t *testing.T) {
 
 	require.True(t, d.handle(&Message{Method: noderec.MethodLocalNodeInfo, Params: params}))
 
+	// applyLocalInfo found no record, so publishSelfLocked queued the self
+	// discovered frame (OBL-20); drain so the drain goroutine is not writing
+	// this buffer while the decoder reads it.
+	d.drainPublications(t.Context())
 	message := readTelemetryMessage(t, json.NewDecoder(&output))
 	var sample noderec.NodeTelemetry
 	require.NoError(t, json.Unmarshal(message.Params, &sample))
@@ -1013,6 +1036,86 @@ func TestCapacityPublishDoesNotHoldPeerMu(t *testing.T) {
 	<-published
 }
 
+// OBL-20 sibling of TestCapacityPublishDoesNotHoldPeerMu, covering the periodic
+// models sweep: refreshNodeModels' NotifyNodeUpdated publication used to run
+// synchronously under peerMu, so a stuck broker pipe parked every peerMu
+// operation on a routine sweep — the hazard recurs without any user action.
+// peerMu must be acquirable within 50 ms while that write is parked.
+func TestCapacityModelRefreshDoesNotHoldPeerMu(t *testing.T) {
+	const peerUUID = "2abc3d03-84cc-4e2f-85ca-c2eae6594e7d"
+	f := newDiscoveryPeerFixture(t, peerUUID)
+	f.info.Peer.Services[noderec.ServiceEngineManager] = portFromURL(t, f.server.URL)
+	f.respond = func(w http.ResponseWriter, r *http.Request) bool {
+		if r.URL.Path != "/v1/models" {
+			return false
+		}
+		assert.NoError(t, json.NewEncoder(w).Encode(map[string]any{
+			"modelsByEngine": map[string][]string{"ollama": {"reported-model"}},
+			"loadedByEngine": map[string][]string{"ollama": {"reported-model"}},
+		}))
+		return true
+	}
+	// discover ends with a drain, so the queue is empty before the codec swap
+	// and the only publication in flight can be the models sweep's.
+	f.discover(t)
+	target, present := f.daemon.dir.get(peerUUID)
+	require.True(t, present)
+
+	pipe := &blockingWriter{entered: make(chan struct{}), release: make(chan struct{})}
+	f.daemon.codec = NewCodec(pipe)
+
+	// The sweep runs in its own goroutine: against the synchronous path it
+	// would never return while the write is parked, and the probe below is
+	// what catches that.
+	refreshed := make(chan bool, 1)
+	go func() { refreshed <- f.daemon.refreshNodeModels(target) }()
+
+	select {
+	case <-pipe.entered:
+	case <-time.After(2 * time.Second):
+		require.FailNow(t, "models-sweep publication never reached the codec writer")
+	}
+
+	// Probe peerMu while the write is parked. The queued publication owns the
+	// write on the drain goroutine, so peerMu is free here.
+	acquired := make(chan bool, 1)
+	go func() {
+		deadline := time.After(50 * time.Millisecond)
+		for {
+			if f.daemon.peerMu.TryLock() {
+				f.daemon.peerMu.Unlock()
+				acquired <- true
+				return
+			}
+			select {
+			case <-deadline:
+				acquired <- false
+				return
+			case <-time.After(time.Millisecond):
+			}
+		}
+	}()
+
+	select {
+	case got := <-acquired:
+		require.True(t, got,
+			"peerMu was held across the models-sweep stdio write: publication must move to the queue drain (OBL-20)")
+	case <-time.After(time.Second):
+		require.FailNow(t, "peerMu probe did not complete")
+	}
+
+	release := sync.OnceFunc(func() { close(pipe.release) })
+	t.Cleanup(func() {
+		release()
+		if f.daemon.publications != nil {
+			f.daemon.publications.Stop()
+			<-f.daemon.publications.Done()
+		}
+	})
+	release()
+	assert.True(t, <-refreshed, "populating an empty inventory must report a change")
+}
+
 // Coalescing requirement: a publication whose key is already queued replaces
 // the queued payload (last publish wins), the same way modelsWake collapses
 // duplicate wakes. With the drain parked on a blocked writer, queue two
@@ -1058,6 +1161,46 @@ func TestPublicationsCoalesceWhileBlocked(t *testing.T) {
 	mu.Unlock()
 	assert.Equal(t, []string{"blocker", "second"}, got,
 		"a superseded pending publication must not be written; last publish wins")
+}
+
+// Ordering pin for the converted publication surface: publicationKey's method
+// component must keep a removal distinct from a rediscovery/update of the same
+// record, and the global FIFO must deliver them in publication order. Drive a
+// never-promoted record through announce → remove → rediscover → re-announce:
+// with the method dropped from the key, the rediscovery would replace the
+// queued removal (last publish wins) and frames would vanish or reorder.
+func TestPublications_RemovalThenRediscoveryKeepsOrderAndDoesNotCoalesce(t *testing.T) {
+	d := newSelfTestDaemon("bc3b42fd-0371-4038-89ff-34eff3ef7305", "192.168.1.17")
+	var output bytes.Buffer
+	d.codec = NewCodec(&output)
+	raw := RawNode{ID: "peer", TXT: []string{"v=1", "uuid=2abc3d03-84cc-4e2f-85ca-c2eae6594e7d", "ip=192.168.1.99"}}
+
+	d.onBrowse(DiscoveryEvent{Type: "discovered", Node: raw}) // node enters the directory
+	// Settle the setup frame first: it shares its key with the rediscovery
+	// below, and letting it coalesce with that one would make the test race
+	// the drain's dequeue timing instead of pinning the method component.
+	d.drainPublications(t.Context())
+	d.onBrowse(DiscoveryEvent{Type: "removed", Node: raw})    // removal queues
+	d.onBrowse(DiscoveryEvent{Type: "discovered", Node: raw}) // rediscovery queues
+	d.onBrowse(DiscoveryEvent{Type: "discovered", Node: raw}) // node exists again: update queues
+	d.drainPublications(t.Context())
+
+	codec := NewCodec(&output)
+	var methods []string
+	for {
+		message, err := codec.Read()
+		if err == io.EOF {
+			break
+		}
+		require.NoError(t, err)
+		methods = append(methods, message.Method)
+	}
+	assert.Equal(t, []string{
+		noderec.NotifyNodeDiscovered,
+		noderec.NotifyNodeRemoved,
+		noderec.NotifyNodeDiscovered,
+		noderec.NotifyNodeUpdated,
+	}, methods, "a removal and a rediscovery of the same record must not coalesce; the wire keeps publication order")
 }
 
 // rescheduleAuthenticationFailure checks that dispatch recorded its failure,
@@ -2067,6 +2210,10 @@ func TestDiscovery_RetainedPeerExpiresAfterAvailabilityEvidenceEnds(t *testing.T
 		// Advance dispatch time past any failed attempt's retry deadline.
 		f.daemon.dispatchTelemetry(context.Background(), time.Now().Add(24*time.Hour), make(chan struct{}, telemetryRefreshConcurrency), &workers)
 		workers.Wait()
+		// expireRetainedPeer's removed frame is queued (OBL-20); drain so the
+		// buffer read after the final refresh is not raced by the drain
+		// goroutine and is complete.
+		f.daemon.drainPublications(context.Background())
 	}
 	f.daemon.onBrowse(DiscoveryEvent{Type: "removed", Node: f.raw})
 	assert.Empty(t, f.daemon.candidates)

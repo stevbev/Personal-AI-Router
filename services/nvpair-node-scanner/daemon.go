@@ -94,18 +94,22 @@ type daemon struct {
 	nodeInfoClients *clustertrust.PeerClientPool
 	// peerMu serializes candidate generations, proof invalidation, and accepted
 	// results. No network request runs while it is held, and neither does a
-	// broker publication: stdio writes go to d.publications (OBL-20), so a
-	// slow consumer parks the drain goroutine and not every peerMu operation.
+	// broker publication: every directory publication under peerMu goes to
+	// d.publications (OBL-20), so a slow consumer parks the drain goroutine
+	// and not every peerMu operation. The only synchronous emits left are
+	// selfMu-only paths (dropSelf; acceptLocalNodeInfo's telemetry/node-info).
 	peerMu      sync.Mutex
 	candidates  map[string]*discoveryCandidate
 	authWake    chan struct{}
 	authRetries telemetryRetryGate
 	// publications carries directory publications — the stdio fan-out of
 	// changed directory state — to a drain goroutine so peerMu never spans a
-	// child write (OBL-20). Created on first publication: every publication
-	// path enqueues under peerMu, which is what makes the lazy creation
-	// race-free, and a daemon that never publishes never starts a drain.
-	// run stops and joins it at shutdown.
+	// child write (OBL-20). Every peerMu-held publication site enqueues here:
+	// candidate announcements, peer-info samples, browse/trust/expiry removals,
+	// self-node publications, and models-sweep updates. Created on first
+	// publication, which is what makes the lazy creation race-free, and a
+	// daemon that never publishes never starts a drain. run stops and joins it
+	// at shutdown.
 	// publicationsStopped, also peerMu-guarded, is set by run before it stops
 	// the queue so a worker still finishing after shutdown cannot lazily start
 	// a new drain that would outlive run.
@@ -869,10 +873,11 @@ func publicationKey(method, identity string) string {
 }
 
 // queuePublication hands a stdio fan-out to the publication drain so peerMu
-// never spans the child write (OBL-20). The caller must hold peerMu, which
-// serializes the lazy queue creation and the shutdown flag; write must carry
-// everything it emits — the codec included — so the drain never re-reads
-// daemon state.
+// never spans the child write (OBL-20). Every directory publication under
+// peerMu goes through here — a direct emit under the lock re-opens the door
+// this closes. The caller must hold peerMu, which serializes the lazy queue
+// creation and the shutdown flag; write must carry everything it emits — the
+// codec included — so the drain never re-reads daemon state.
 func (d *daemon) queuePublication(key string, write func()) {
 	if d.publicationsStopped {
 		return
@@ -910,7 +915,11 @@ func (d *daemon) onBrowse(ev DiscoveryEvent) {
 		d.forgetHardwarePreview(recordID)
 		d.enrichHosts.forget(hostKey{recordKey: recordID, service: noderec.ServiceNodeInfo})
 		if d.dir.remove(recordID) {
-			d.emit(noderec.NotifyNodeRemoved, candidate.node)
+			removed := candidate.node
+			codec := d.codec
+			d.queuePublication(publicationKey(noderec.NotifyNodeRemoved, removed.DiscoveryRecordID), func() {
+				emitNodeEvent(codec, noderec.NotifyNodeRemoved, removed)
+			})
 		}
 		return
 	}
@@ -928,7 +937,10 @@ func (d *daemon) onBrowse(ev DiscoveryEvent) {
 		if observation, present := d.dir.get(node.DiscoveryRecordID); present {
 			d.dir.remove(node.DiscoveryRecordID)
 			d.forgetHardwarePreview(node.DiscoveryRecordID)
-			d.emit(noderec.NotifyNodeRemoved, observation)
+			codec := d.codec
+			d.queuePublication(publicationKey(noderec.NotifyNodeRemoved, observation.DiscoveryRecordID), func() {
+				emitNodeEvent(codec, noderec.NotifyNodeRemoved, observation)
+			})
 		}
 	} else {
 		d.publishCandidate(node)
@@ -986,13 +998,16 @@ func (d *daemon) reconcileIdentity() {
 func (d *daemon) reconcileTrust() {
 	d.peerMu.Lock()
 	defer d.peerMu.Unlock()
+	codec := d.codec
 	for _, node := range d.dir.snapshot("") {
 		if node.IdentityVerification != noderec.IdentityPinned || d.currentPeerRecord(node) {
 			continue
 		}
 		d.forget(node.HostUUID)
 		d.dir.remove(node.HostUUID)
-		d.emit(noderec.NotifyNodeRemoved, node)
+		d.queuePublication(publicationKey(noderec.NotifyNodeRemoved, node.DiscoveryRecordID), func() {
+			emitNodeEvent(codec, noderec.NotifyNodeRemoved, node)
+		})
 	}
 	for _, candidate := range d.candidates {
 		if candidate.peerUUID == "" || d.candidatePeerCurrent(candidate) {
@@ -1013,6 +1028,8 @@ func (d *daemon) reconcileTrust() {
 
 // emit pushes a discovery:node-* event for a directory node. Nil-codec-safe so
 // directory-only unit tests can drive the daemon without a wired codec.
+// Every peerMu-held publication site enqueues through queuePublication
+// instead (OBL-20); the remaining callers are selfMu-only paths.
 func (d *daemon) emit(method string, node noderec.DirectoryNode) {
 	emitNodeEvent(d.codec, method, node)
 }
@@ -1298,7 +1315,10 @@ func (d *daemon) publishSelfLocked() {
 	if isNew := d.dir.upsert(node); isNew {
 		method = noderec.NotifyNodeDiscovered
 	}
-	d.emit(method, node)
+	codec := d.codec
+	d.queuePublication(publicationKey(method, node.DiscoveryRecordID), func() {
+		emitNodeEvent(codec, method, node)
+	})
 	select {
 	case d.modelsWake <- struct{}{}:
 	default:
@@ -1322,7 +1342,10 @@ func (d *daemon) acceptLocalNodeInfo(info noderec.NodeInfo) {
 	d.peerMu.Lock()
 	node, result := d.dir.applyLocalInfo(info)
 	if result == localInfoUpdated {
-		d.emit(noderec.NotifyNodeUpdated, node)
+		codec := d.codec
+		d.queuePublication(publicationKey(noderec.NotifyNodeUpdated, node.DiscoveryRecordID), func() {
+			emitNodeEvent(codec, noderec.NotifyNodeUpdated, node)
+		})
 	}
 	d.peerMu.Unlock()
 	if result == localInfoMissing {
@@ -1655,7 +1678,10 @@ func (d *daemon) expireRetainedPeer(target noderec.DirectoryNode) {
 	}
 	d.forget(peer.HostUUID)
 	d.dir.remove(peer.HostUUID)
-	d.emit(noderec.NotifyNodeRemoved, peer)
+	codec := d.codec
+	d.queuePublication(publicationKey(noderec.NotifyNodeRemoved, peer.DiscoveryRecordID), func() {
+		emitNodeEvent(codec, noderec.NotifyNodeRemoved, peer)
+	})
 }
 
 // refreshModelsOnce refreshes local and authenticated peer model inventories.
@@ -1726,7 +1752,10 @@ func (d *daemon) refreshNodeModels(target noderec.DirectoryNode) bool {
 	}
 
 	if changed {
-		d.emit(noderec.NotifyNodeUpdated, node)
+		codec := d.codec
+		d.queuePublication(publicationKey(noderec.NotifyNodeUpdated, node.DiscoveryRecordID), func() {
+			emitNodeEvent(codec, noderec.NotifyNodeUpdated, node)
+		})
 	}
 	return changed
 }
