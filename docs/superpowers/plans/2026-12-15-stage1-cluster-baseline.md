@@ -160,3 +160,66 @@ F1's mixed-fleet hang: **old peers are routable but unmeasurable, and the new
 proxy has no timeout policy that saves clients from their engines.** Stage 2
 should size constraints assuming deferral-regime owners with multi-second
 first-byte tails and carry F1 into the changelog as rolling-upgrade guidance.
+
+## Stage 2 — Constraint checkpoint (Checkpoint 1)
+
+**Status: PENDING — fleet-prep runbook recorded; no numbers exist yet.** When a
+metric cannot be run, it is recorded here as an unknown with the reason, never
+skipped silently. Per the plan (Task 17), a failing metric stops stage 3.
+
+### Cluster roster (record state BEFORE any numbers — plan Step 1)
+
+| Role | Node | Build | Engine | Notes |
+| --- | --- | --- | --- | --- |
+| Hub | arcturus | branch dev instance (user-run) | llama.cpp facade :8080, ollama :11434 | macOS |
+| Second owner | Debian node (Turing) | branch build, headless | managed llama.cpp, test model | see fitness below |
+| Not participating | canopus + busy peers | old build — DO NOT UPDATE | custom engine / strata (branch lacks) | mixed-fleet members by circumstance |
+
+Ollama / vLLM / LM Studio capacity rows: **recorded unknowns** at this
+checkpoint (R-D permits; two llama.cpp owners are the stated minimum).
+
+Second-owner node fitness (verified 2026-12-23): Debian amd64, Quadro T2000
+Max-Q 4 GB (sm_75), driver 620.70.10 (CUDA UMD 13.5, backward-compatible with
+the manifest's b11146 ubuntu-cuda-12.8 artifacts). The b11146 release build
+carries `75-virtual` PTX (ggml-cuda default arch set) → works via first-run
+JIT. Test model `mradermacher/Qwen2.5-0.5B-GGUF:Q4_K_M` ≈ 0.4 GB weights +
+≈ 96 MB KV per 8K slot → `--parallel 4` fits with headroom despite the
+gnome-shell display co-tenant. First engine launch after install is slow
+(PTX JIT) — **warm up before any timed run** or cold-JIT lands in the TTFB
+medians.
+
+### Runbook (Debian second owner)
+
+1. Prereqs: git, `jq`, Go ≥ 1.25 (`docs/building.mdx`).
+2. `git clone -b feat/routing-capacity-truth`, then stage the standalone
+   bundle: `make build-services` (binaries → `services/build/bin/`).
+3. Start headless via the terminal interface — it supervises its own broker
+   (`docs/building.mdx` §Run Without the Desktop Application):
+   `./build/bin/nvpair-tui`.
+4. Pair to the hub from the TUI's cluster nodes view (invite/approve).
+5. Add the managed llama.cpp engine, load the test model, let it warm once.
+6. Verify the peer emits capacity rows (hub-side `routing/diagnostics` or the
+   directory rows; TUI node detail also shows the per-engine rows).
+7. Fill the roster table above (builds, facades, `--parallel` values) — first
+   commit of the checkpoint record.
+
+### Measurement steps (fill at run time)
+
+- **Dispatch distribution (plan Step 2):** 4–8 concurrent burst, model
+  resident on hub + Debian while hub is loaded-but-free; tabulate
+  `node scripts/routing-baseline.mjs`. **Method deviation (recorded):** the
+  stage-1 T14-M8 1:3 skew baseline was measured hub↔canopus; this run is a
+  different hardware pair, so the comparison is directional (skew falls, no
+  node blackholed), not same-pair. Value: ______
+- **Saturation (plan Step 3):** single-owner `--parallel 1`, N=3 clients →
+  429s with sane `Retry-After` (never 502; exhaustion answers 503), zero
+  cooldown demotions. Then brief scanner kill on the owner → NO 429s, waits
+  resume. Values: ______
+- **Sleep maturity (plan Step 4):** 15 min idle, keepalives flowing →
+  `--sleep-idle-seconds` matures on the joined node. Value: ______
+
+### Tooling cautions carried into this run
+
+- `routing-baseline.mjs` totals: count model-tagged 429 rows that lack
+  `node_id`; skips are NOT passes (name every skip class, incl. port-1234
+  conflicts).
