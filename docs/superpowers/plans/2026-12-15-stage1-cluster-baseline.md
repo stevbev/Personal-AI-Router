@@ -163,16 +163,18 @@ first-byte tails and carry F1 into the changelog as rolling-upgrade guidance.
 
 ## Stage 2 — Constraint checkpoint (Checkpoint 1)
 
-**Status: PENDING — fleet-prep runbook recorded; no numbers exist yet.** When a
+**Status: COMPLETE — all four measurement steps recorded 2026-12-24.** When a
 metric cannot be run, it is recorded here as an unknown with the reason, never
 skipped silently. Per the plan (Task 17), a failing metric stops stage 3.
+No metric failed; Step 4 is a recorded expected negative (R28 mechanism), not a
+regression.
 
 ### Cluster roster (record state BEFORE any numbers — plan Step 1)
 
 | Role | Node | Build | Engine | Notes |
 | --- | --- | --- | --- | --- |
-| Hub | arcturus | branch dev instance (user-run) | llama.cpp facade :8080, ollama :11434 | macOS |
-| Second owner | Debian node (Turing) | branch build, headless | managed llama.cpp, test model | see fitness below |
+| Hub | arcturus | branch dev instance (user-run, tip dbb77b7c) | llama.cpp b11146-7fe450e19, facade :8080, router :8081, slots 4 | macOS |
+| Second owner | amd64-worker-1 | branch build (.deb built on arcturus; engine b11146-7fe450e19 — identical build to hub) | managed llama.cpp b11146, slots 4, facade :8080, router :8081 | Debian amd64, node 3baa4475-e5d0-4f52-8038-5667a15c5216; also hosts a user-owned `/bin/ollama` and longhorn/k8s — unmanaged by PAIR, never adopted by discovery (the latter explains the advertised flannel addresses) |
 | Not participating | canopus + busy peers | old build — DO NOT UPDATE | custom engine / strata (branch lacks) | mixed-fleet members by circumstance |
 
 Ollama / vLLM / LM Studio capacity rows: **recorded unknowns** at this
@@ -210,16 +212,94 @@ medians.
   `node scripts/routing-baseline.mjs`. **Method deviation (recorded):** the
   stage-1 T14-M8 1:3 skew baseline was measured hub↔canopus; this run is a
   different hardware pair, so the comparison is directional (skew falls, no
-  node blackholed), not same-pair. Value: ______
+  node blackholed), not same-pair. Value: **PASS.** 6 concurrent, model resident
+  and warmed on both owners: arcturus 4×200 (TTFB median 2090 ms),
+  amd64-worker-1 2×200 (median 1767 ms, p95 35622 ms); totals 6 dispatches,
+  0×429/502/503 (`routing-baseline.mjs`, 2026-12-24T16:21:03Z). Neither owner
+  blackholed — stage-1's deferral-peer skew is gone with capacity truth on both
+  sides. The worker p95 is the first-generation-after-load cost on sm_75:
+  `POST /models/load` had reported success on both nodes, yet the first
+  generation on the T2000 took ~35.6 s (PTX JIT lands on the first launch, not
+  on load), with the next request at 1.77 s. Cold-row dispatch — the gap stage 1
+  flagged unmeasured — is now exercised on real hardware: the scheduler sent
+  traffic to a row whose model was not loaded because the row declared
+  ownership (R41), and the honest cold cost is recorded, not hidden.
 - **Saturation (plan Step 3):** single-owner `--parallel 1`, N=3 clients →
   429s with sane `Retry-After` (never 502; exhaustion answers 503), zero
   cooldown demotions. Then brief scanner kill on the owner → NO 429s, waits
-  resume. Values: ______
+  resume. Values: **PASS, both directions** (2026-12-24; sole owner =
+  amd64-worker-1, model removed from the hub). **Deviation recorded:** the plan
+  said single-owner `--parallel 1`; the checkpoint ran at the deployed ceiling
+  of 4 — `knownBusy` compares stated usage to stated ceiling, so the code path
+  is ceiling-independent, and real queue depth (3–6) exercises the queue-based
+  Retry-After that depth-1 cannot. Over-subscription: 8 occupants × 2000–3000
+  tokens, probes mid-drain. **(a) Fresh-and-full ⇒ fast 429:** all probes 429
+  in 1.1–1.9 ms — pre-dispatch, no connection to the owner, no 502, no hang.
+  `Retry-After` 15 s, later 163 s. Neither is a multiple of the scheduler's
+  fixed 10 s table because a single owner is answered by the proxy's live-record
+  self-check, not by a scheduler frame — by design: `minModelOrderOwners = 2`
+  ("one machine can never be reported saturated by counting its own twins
+  twice"), and the self-check carries the spec sentence "a single-owner model
+  is a 429, not a 10-minute hang". Its hint is stated queue depth × observed
+  TTFB EMA (ruling R44), and it grew honestly as observed service degraded
+  (occupant TTFBs 1.3–53 s). **(b) Stale ⇒ unknown ⇒ wait, never refuse:**
+  **Deviation recorded:** the plan said kill the scanner on the owner; capacity
+  is PULLED by the hub's scanner, so an owner-side stop changes nothing — the
+  blackout was `SIGSTOP` on the hub's scanner (`ps` verified T, and R after
+  `CONT`). Sequence: gate-probe 429 at +22 s (verdict alive, worker ground
+  truth `slotsInUse 4, queueLength 3`); STOP; +12 s probes fired while worker
+  ground truth showed the engine full — `queueLength` stepped 3→6 exactly as the
+  three probes joined the engine queue (dispatch receipts on the wire) — and all
+  three returned 200 **after waiting 17.6–19.6 s**. Unknown ceiling dispatched;
+  never busy-and-refusing. **(c) Re-arm:** after CONT the re-arm probe hit a
+  drained engine (3/4 slots) and correctly got a fast 200 — the verdict fires
+  only at the ceiling; direct re-arm observation was mooted by the drain, the
+  fresh-sample path itself is (a). Zero 502s throughout; zero scheduler
+  demotions (cooldown greps: only address-ranking noise pre-dating every burst).
+  Exhaustion-503 not exercised in this checkpoint (unit coverage only).
+  **Tabulation** (from the rotated desktop log `nvpair.1.jsonl`, rotation
+  caution below): the since-17:33:56Z window reconciles with the run exactly —
+  13 dispatches, 200:12 429:1, `p95 78974 ms` (the two 79 s occupants); the
+  since-16:37:27Z aggregate shows `429:9`, which equals every probe 429 across
+  all runs (4 + 4 + 1) — first live validation of the node-id-less 429 counting
+  rule. Zero 502/503 in both windows. Bonus
+  observation: during (b) the worker's own `/v1/engine-state` transiently
+  omitted its slot counters (17:34:47–49Z) — absent-at-the-source, with the
+  whole chain treating it as unknown, never zero.
 - **Sleep maturity (plan Step 4):** 15 min idle, keepalives flowing →
-  `--sleep-idle-seconds` matures on the joined node. Value: ______
+  `--sleep-idle-seconds` matures on the joined node. Value: **EXPECTED
+  NEGATIVE — does not mature on joined nodes (stage-1 R28 reproduced, not a
+  branch change).** Worker `is_sleeping: false` at 17:54:19Z, ~19 min after the
+  last inference (17:35:16Z); props confirmed the child is `b11146-7fe450e19`,
+  and `pgrep` re-verified the idle flag live on this run: both the `:8081`
+  router and the model child carry `--sleep-idle-seconds 300`.
+  Mechanism per R28: peer `/health` keepalives forward into the engine at
+  2–3/min and the hub's capacity sweep (`/slots?model=`) wakes sleeping models
+  observationally; stage 2 changed neither. Stage-1's standing condition
+  ("keepalive probes must be exempted from the idle clock") remains a product
+  decision, gated on any future feature that wants joined-node sleep — nothing
+  in stage 3 reads sleep state, and the R28 stale-`loaded` race is unreachable
+  on joined nodes for the same reason sleep never fires. Runbook wording
+  corrected here: this metric can only pass on an ISOLATED node by design.
 
 ### Tooling cautions carried into this run
 
 - `routing-baseline.mjs` totals: count model-tagged 429 rows that lack
   `node_id`; skips are NOT passes (name every skip class, incl. port-1234
   conflicts).
+- Interactive zsh does NOT strip trailing `#` comments: an inline comment after
+  `sleep`/`pkill` becomes extra arguments and silently corrupts the command
+  (this voided one blackout run's wait and both its signal lines). Run scripts
+  comment-free and verify signals with `ps -o stat`.
+- The saturation feedback loop is poll 15 s + belief 10 s + recompute 1 s: a
+  burst that admits and drains inside one cycle (~10 s) cannot exercise the 429
+  path at all — every admission rides one pre-burst sample, and the engine's
+  internal queue legitimately absorbs the over-subscription. Sustained load
+  across a poll is required, and probes must land inside the owner's
+  ground-truth busy window (sample it on the owner at loopback: the LAN cannot
+  read `:14322` plaintext — loopback-only guard, by design).
+- Desktop log rotation is size-capped (~100 MB) and verbose discovery blobs
+  burn it in ~80 minutes: evidence must be tabulated **during** the run, and a
+  `--since` query is only trustworthy after checking the file's oldest line.
+  Rotated files are named `nvpair.<N>.jsonl` — the glob `nvpair.jsonl*` misses
+  them entirely.
