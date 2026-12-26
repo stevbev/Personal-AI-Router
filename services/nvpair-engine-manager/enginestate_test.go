@@ -1222,6 +1222,115 @@ func TestReadOllamaCapacity_MalformedRowsAreDroppedNotFatal(t *testing.T) {
 	})
 }
 
+// The supervised ollama serve's runner children state the engine's effective
+// slot count in their argv. When they agree, every loaded row carries that
+// figure tagged runner-argv; an unloaded row keeps slots absent (the declared
+// and derived rungs are Task 4's). The enumeration seam is stubbed here so the
+// test drives the reader's ladder without touching the process table.
+func TestReadOllamaCapacity_LoadedRowsCarryRunnerArgvSlotsAndTag(t *testing.T) {
+	old := supervisedRunnerArgvs
+	t.Cleanup(func() { supervisedRunnerArgvs = old })
+	supervisedRunnerArgvs = func(_ *Executor, _ string) ([][]string, bool) {
+		return [][]string{
+			{runnerProc, "--model", "/blobs/sha256-aaa", "-c", "4096", "-np", "4"},
+			{runnerProc, "--model", "/blobs/sha512-bbb", "-c", "4096", "-np", "4"},
+		}, true
+	}
+
+	ex := llamaTestExecutor(t, "ollama")
+	ex.client = capacityTransport(t, map[string]capacityRoute{
+		"/api/tags": ok(`{"models":[` +
+			`{"name":"qwen2.5-coder:0.5b","model":"qwen2.5-coder:0.5b","details":{"context_length":32768}},` +
+			`{"name":"llama3.2:1b","model":"llama3.2:1b","details":{"context_length":4096}},` +
+			`{"name":"gemma:3b","model":"gemma:3b","details":{"context_length":8192}}` +
+			`]}`),
+		"/api/ps": ok(`{"models":[` +
+			`{"name":"qwen2.5-coder:0.5b","model":"qwen2.5-coder:0.5b","context_length":8192,"runner":"llamacpp"},` +
+			`{"name":"llama3.2:1b","model":"llama3.2:1b","context_length":4096,"runner":"llamacpp"}` +
+			`]}`),
+	}, nil)
+	markRunning(t, ex, "ollama", nil)
+
+	sample, err := ex.readEngineCapacity(context.Background(), "ollama", 8123, false)
+	require.NoError(t, err)
+
+	// Both resident rows carry the agreed figure and its source tag.
+	for _, name := range []string{"qwen2.5-coder:0.5b", "llama3.2:1b"} {
+		row := sample.Models[name]
+		require.True(t, row.Loaded, "%s is resident", name)
+		requireReported(t, "Models["+name+"].SlotsShare (the runners agree on 4)", row.SlotsShare, 4)
+		require.Equal(t, noderec.SlotsSourceRunnerArgv, row.SlotsSource, "the figure is tagged where it came from")
+	}
+
+	// The downloaded-but-cold row keeps slots absent: the runner-argv rung
+	// states loaded models only.
+	cold := sample.Models["gemma:3b"]
+	require.False(t, cold.Loaded, "absent from /api/ps, the model is not resident")
+	requireUnknown(t, "Models[gemma:3b].SlotsShare (unloaded rows keep slots absent)", cold.SlotsShare)
+	require.Empty(t, cold.SlotsSource, "an unstated row carries no source tag")
+}
+
+// Forward-compat rung: if a future Ollama build states the loaded model's
+// effective slot count as "parallel" on /api/ps, that stated fact wins for the
+// row over the runner argv's figure. Both carry the runner-argv tag (Task 6
+// maps both to engine-stated). The runner argv here states 4, so a reader that
+// took the argv over the ps row fails.
+func TestReadOllamaCapacity_PsStatedParallelBeatsRunnerArgv(t *testing.T) {
+	old := supervisedRunnerArgvs
+	t.Cleanup(func() { supervisedRunnerArgvs = old })
+	supervisedRunnerArgvs = func(_ *Executor, _ string) ([][]string, bool) {
+		return [][]string{
+			{runnerProc, "--model", "/blobs/sha256-aaa", "-np", "4"},
+		}, true
+	}
+
+	ex := llamaTestExecutor(t, "ollama")
+	ex.client = capacityTransport(t, map[string]capacityRoute{
+		"/api/tags": ok(`{"models":[{"name":"qwen2.5-coder:0.5b","model":"qwen2.5-coder:0.5b","details":{"context_length":32768}}]}`),
+		"/api/ps":   ok(`{"models":[{"name":"qwen2.5-coder:0.5b","model":"qwen2.5-coder:0.5b","context_length":8192,"parallel":2,"runner":"llamacpp"}]}`),
+	}, nil)
+	markRunning(t, ex, "ollama", nil)
+
+	sample, err := ex.readEngineCapacity(context.Background(), "ollama", 8123, false)
+	require.NoError(t, err)
+
+	row := sample.Models["qwen2.5-coder:0.5b"]
+	require.True(t, row.Loaded)
+	requireReported(t, "Models[qwen2.5-coder:0.5b].SlotsShare (the ps-stated parallel beats the runner argv)", row.SlotsShare, 2)
+	require.Equal(t, noderec.SlotsSourceRunnerArgv, row.SlotsSource)
+}
+
+// Enumeration failure keeps slots absent: with no supervised process handle (or
+// a process-table read that failed), no runner argv is available, so every row
+// — loaded or not — keeps SlotsShare nil and no source tag. Absent is never
+// zero, and a failed enumeration is never a stated capacity of zero.
+func TestReadOllamaCapacity_EnumerationFailureKeepsSlotsAbsent(t *testing.T) {
+	old := supervisedRunnerArgvs
+	t.Cleanup(func() { supervisedRunnerArgvs = old })
+	supervisedRunnerArgvs = func(_ *Executor, _ string) ([][]string, bool) {
+		return nil, false
+	}
+
+	ex := llamaTestExecutor(t, "ollama")
+	ex.client = capacityTransport(t, map[string]capacityRoute{
+		"/api/tags": ok(`{"models":[` +
+			`{"name":"qwen2.5-coder:0.5b","model":"qwen2.5-coder:0.5b","details":{"context_length":32768}},` +
+			`{"name":"llama3.2:1b","model":"llama3.2:1b","details":{"context_length":4096}}` +
+			`]}`),
+		"/api/ps": ok(`{"models":[{"name":"qwen2.5-coder:0.5b","model":"qwen2.5-coder:0.5b","context_length":8192,"runner":"llamacpp"}]}`),
+	}, nil)
+	markRunning(t, ex, "ollama", nil)
+
+	sample, err := ex.readEngineCapacity(context.Background(), "ollama", 8123, false)
+	require.NoError(t, err)
+
+	require.Len(t, sample.Models, 2, "the rows still publish; only their slots stay absent")
+	for name, row := range sample.Models {
+		requireUnknown(t, "Models["+name+"].SlotsShare (enumeration failed)", row.SlotsShare)
+		require.Empty(t, row.SlotsSource, "an unstated row carries no source tag")
+	}
+}
+
 // TestReadEngineCapacity_ReadsTheFakeEngineServingItsRecordedRouterShape drives
 // the reader against the fake engine process itself, now rewritten to answer
 // in the shapes recorded from b11146. It is the end-to-end proof that reader
