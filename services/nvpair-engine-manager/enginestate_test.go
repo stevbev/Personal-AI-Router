@@ -615,13 +615,16 @@ func TestReadEngineCapacity_LeavesAllCapacityUnknownForAnAdoptedOllama(t *testin
 	require.False(t, sample.ObservedAt.IsZero())
 	require.Empty(t, hits, "an adopted engine is nobody's to interrogate: no capacity read is attempted at all")
 
-	// Not adopted either: Ollama has no capacity surface, so the answer is
-	// the same empty sample and it still is not an error.
+	// Not adopted either: the Ollama capacity reader now exists, so the read
+	// IS attempted — and with every surface refusing, the answer is still the
+	// all-unknown sample and it still is not an error. The inventory read
+	// failing first ends the reads: the residency surface is not consulted.
 	sample, err = ex.readEngineCapacity(context.Background(), "ollama", 11434, false)
 	require.NoError(t, err)
 	requireUnknown(t, "SlotsTotal", sample.SlotsTotal)
-	require.Nil(t, sample.Models, "no capacity surface means no inventory was read, never an empty one")
-	require.Empty(t, hits, "no capacity read is attempted for an engine with no capacity surface")
+	require.Nil(t, sample.Models, "an unreadable inventory means no inventory was read, never an empty one")
+	require.Equal(t, 1, hits["/api/tags"], "the inventory read was attempted")
+	require.NotContains(t, hits, "/api/ps", "the failed inventory ends the reads")
 }
 
 // captureDebug collects Debug records so a test can require the corroboration
@@ -983,6 +986,242 @@ func TestReadVLLMCapacity_UnnameableInventoryLeavesModelsNil(t *testing.T) {
 	}
 }
 
+// ---------------------------------------------------------------------------
+// Ollama capacity reading: the inventory (/api/tags), the residency overlay
+// (/api/ps), and the context each surface states. The fixtures below are the
+// live capture of Ollama 0.40.25 on the PAIR-managed engine (2026-12-26, the
+// hub — see enginestate_ollama.go's provenance record): tags rows name the
+// model with "name" and nest the STATIC context under details.context_length;
+// ps rows state the ACTUAL context top-level and no parallel field anywhere.
+// ---------------------------------------------------------------------------
+
+// The reader's whole surface is the two captured reads — never a load, never
+// /api/generate — because the sweep runs every 5 s against engines real users
+// are inference on.
+func TestReadOllamaCapacity_ListsModelsAsDownloadedNotLoaded(t *testing.T) {
+	ex := llamaTestExecutor(t, "ollama")
+	hits := map[string]int{}
+	ex.client = capacityTransport(t, map[string]capacityRoute{
+		"/api/tags": ok(`{"models":[` +
+			`{"name":"qwen2.5-coder:0.5b","model":"qwen2.5-coder:0.5b","modified_at":"2026-12-24T12:44:45.236701658-07:00","size":397821516,` +
+			`"digest":"4ff64a7f502a08b7616edb8ca0a79eb1853fc363d842b7df4b46915d11a3fb09",` +
+			`"details":{"parent_model":"","format":"gguf","family":"qwen2","families":["qwen2"],"parameter_size":"494.03M",` +
+			`"quantization_level":"Q4_K_M","context_length":32768,"embedding_length":896,"runner":"ggml"},` +
+			`"capabilities":["completion","tools","insert"]},` +
+			// A second listed model whose row states no static context at all:
+			// its per-slot figure stays unknown, never zero.
+			`{"name":"llama3.2:1b","model":"llama3.2:1b","size":1234}` +
+			`]}`),
+		"/api/ps": ok(`{"models":[]}`),
+	}, hits)
+	markRunning(t, ex, "ollama", nil)
+
+	sample, err := ex.readEngineCapacity(context.Background(), "ollama", 8123, false)
+	require.NoError(t, err)
+	require.False(t, sample.ObservedAt.IsZero())
+
+	// The sweep is exactly the two captured reads, once each: anything else
+	// here — /api/generate above all — is a wake-on-read defect.
+	require.Equal(t, map[string]int{"/api/tags": 1, "/api/ps": 1}, hits,
+		"the reader's whole surface is the inventory and residency reads")
+
+	require.Len(t, sample.Models, 2, "every listed model carries a row: the row is the ownership claim")
+	for _, name := range []string{"qwen2.5-coder:0.5b", "llama3.2:1b"} {
+		row := sample.Models[name]
+		require.False(t, row.Loaded, "a tags row is not a residency claim (name %s)", name)
+		require.NotNil(t, row.Downloaded, "the tags listing states the file is on disk (name %s)", name)
+		require.True(t, *row.Downloaded, "Downloaded for %s", name)
+		requireUnknown(t, "Models["+name+"].SlotsShare (the capture states no parallel)", row.SlotsShare)
+		requireUnknown(t, "Models["+name+"].InFlightEngine (no usage surface is read)", row.InFlightEngine)
+		require.Empty(t, row.SlotsSource, "this reader states no slot source yet")
+	}
+	requireReported(t, "Models[qwen2.5-coder:0.5b].ContextPerSlot (the tags static)", sample.Models["qwen2.5-coder:0.5b"].ContextPerSlot, 32768)
+	requireUnknown(t, "Models[llama3.2:1b].ContextPerSlot (the row states none)", sample.Models["llama3.2:1b"].ContextPerSlot)
+
+	// The captured surfaces state no process-wide fact: every engine-level
+	// counter stays unknown, never zero.
+	requireUnknown(t, "SlotsTotal", sample.SlotsTotal)
+	requireUnknown(t, "SlotsInUse", sample.SlotsInUse)
+	requireUnknown(t, "QueueLength", sample.QueueLength)
+	requireUnknown(t, "ContextPool", sample.ContextPool)
+	requireUnknown(t, "ContextPerSlot", sample.ContextPerSlot)
+	requireUnknown(t, "SlotsTotalArgs", sample.SlotsTotalArgs)
+}
+
+// A loaded row's residency and context come from /api/ps: the ps row's
+// top-level context_length is the loaded model's actual context and wins over
+// the tags row's static figure (the capture shows the two spellings nested
+// differently on purpose: tags nests under details, ps states top-level).
+func TestReadOllamaCapacity_PsRowWinsLoadedAndActualContext(t *testing.T) {
+	ex := llamaTestExecutor(t, "ollama")
+	ex.client = capacityTransport(t, map[string]capacityRoute{
+		"/api/tags": ok(`{"models":[` +
+			`{"name":"qwen2.5-coder:0.5b","model":"qwen2.5-coder:0.5b",` +
+			`"details":{"format":"gguf","context_length":32768,"runner":"ggml"}},` +
+			`{"name":"llama3.2:1b","model":"llama3.2:1b","details":{"context_length":4096}}` +
+			`]}`),
+		// The loaded row states 8192 — different from the 32768 static above,
+		// so a reader that took the tags figure for a loaded model fails here.
+		"/api/ps": ok(`{"models":[` +
+			`{"name":"qwen2.5-coder:0.5b","model":"qwen2.5-coder:0.5b","size":928755219,` +
+			`"digest":"4ff64a7f502a08b7616edb8ca0a79eb1853fc363d842b7df4b46915d11a3fb09",` +
+			`"details":{"parent_model":"","format":"gguf","family":"qwen2","families":["qwen2"],` +
+			`"parameter_size":"494.03M","quantization_level":"Q4_K_M"},` +
+			`"expires_at":"2026-12-26T15:27:30.387765-07:00","size_vram":928755219,` +
+			`"context_length":8192,"runner":"llamacpp"}` +
+			`]}`),
+	}, nil)
+	markRunning(t, ex, "ollama", nil)
+
+	sample, err := ex.readEngineCapacity(context.Background(), "ollama", 8123, false)
+	require.NoError(t, err)
+
+	require.Len(t, sample.Models, 2)
+	warm := sample.Models["qwen2.5-coder:0.5b"]
+	require.True(t, warm.Loaded, "every /api/ps row is a resident model")
+	require.NotNil(t, warm.Downloaded)
+	require.True(t, *warm.Downloaded, "the tags listing still states the download")
+	requireReported(t, "Models[qwen2.5-coder:0.5b].ContextPerSlot (the loaded actual over the static)", warm.ContextPerSlot, 8192)
+
+	cold := sample.Models["llama3.2:1b"]
+	require.False(t, cold.Loaded, "absent from /api/ps, the model is not resident")
+	requireReported(t, "Models[llama3.2:1b].ContextPerSlot (the tags static)", cold.ContextPerSlot, 4096)
+}
+
+// The whole-surface failure doctrine, with the ruling this reader is built to:
+// a row's Loaded comes ONLY from /api/ps, so a reader that cannot read the
+// surface has no right to publish rows at all — neither the refusal, nor an
+// undecodable body, nor a residency read that failed while the inventory
+// answered. Models stays nil (never the serves-nothing list) and the failure
+// is an unknown answer, not a failed sweep.
+func TestReadOllamaCapacity_UnreadableEngineIsUnknownNotEmpty(t *testing.T) {
+	tagsOneModel := ok(`{"models":[{"name":"qwen2.5-coder:0.5b","model":"qwen2.5-coder:0.5b","details":{"context_length":32768}}]}`)
+	cases := []struct {
+		name   string
+		routes map[string]capacityRoute
+	}{
+		{
+			name:   "the inventory is refused",
+			routes: map[string]capacityRoute{"/api/tags": refused(http.StatusServiceUnavailable, `{"error":"engine starting"}`)},
+		},
+		{
+			name:   "the inventory body does not decode",
+			routes: map[string]capacityRoute{"/api/tags": ok("this is not the engine's JSON")},
+		},
+		{
+			name: "the residency read fails while the inventory answers",
+			routes: map[string]capacityRoute{
+				"/api/tags": tagsOneModel,
+				"/api/ps":   refused(http.StatusInternalServerError, `{"error":"boom"}`),
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ex := llamaTestExecutor(t, "ollama")
+			markRunning(t, ex, "ollama", nil)
+			ex.client = capacityTransport(t, tc.routes, nil)
+
+			sample, err := ex.readEngineCapacity(context.Background(), "ollama", 8123, false)
+			require.NoError(t, err, "an unreadable surface is an unknown answer, not a failed sweep")
+			require.Nil(t, sample.Models, "an unreadable surface stays nil, never the [] that claims serves-nothing")
+			require.Empty(t, sample.Models)
+			requireUnknown(t, "SlotsTotal", sample.SlotsTotal)
+			requireUnknown(t, "SlotsInUse", sample.SlotsInUse)
+			requireUnknown(t, "QueueLength", sample.QueueLength)
+			requireUnknown(t, "ContextPerSlot", sample.ContextPerSlot)
+		})
+	}
+
+	// The inventory read failing first ends the sweep's reads: without the
+	// inventory, a ps-only row list would publish an incomplete inventory —
+	// an omitted row reads as "this machine does not serve that" — so the
+	// residency surface is not consulted at all.
+	t.Run("the failed inventory ends the reads", func(t *testing.T) {
+		ex := llamaTestExecutor(t, "ollama")
+		markRunning(t, ex, "ollama", nil)
+		hits := map[string]int{}
+		ex.client = capacityTransport(t, map[string]capacityRoute{
+			"/api/tags": refused(http.StatusServiceUnavailable, `{"error":"engine starting"}`),
+			"/api/ps":   ok(`{"models":[]}`),
+		}, hits)
+
+		sample, err := ex.readEngineCapacity(context.Background(), "ollama", 8123, false)
+		require.NoError(t, err)
+		require.Nil(t, sample.Models)
+		require.Equal(t, map[string]int{"/api/tags": 1}, hits, "the reader stops at the unreadable inventory")
+	})
+}
+
+// A model the engine reports resident but the tags list omits still carries a
+// row — the residency is the stronger fact — with Downloaded nil, because the
+// tags listing is the only download statement this reader sees.
+func TestReadOllamaCapacity_LoadedRowMissingFromTagsStillCounts(t *testing.T) {
+	ex := llamaTestExecutor(t, "ollama")
+	ex.client = capacityTransport(t, map[string]capacityRoute{
+		"/api/tags": ok(`{"models":[{"name":"llama3.2:1b","model":"llama3.2:1b","details":{"context_length":4096}}]}`),
+		"/api/ps": ok(`{"models":[{"name":"qwen2.5-coder:0.5b","model":"qwen2.5-coder:0.5b",` +
+			`"expires_at":"2026-12-26T15:27:30.387765-07:00","size_vram":928755219,` +
+			`"context_length":32768,"runner":"llamacpp"}]}`),
+	}, nil)
+	markRunning(t, ex, "ollama", nil)
+
+	sample, err := ex.readEngineCapacity(context.Background(), "ollama", 8123, false)
+	require.NoError(t, err)
+
+	require.Len(t, sample.Models, 2, "the resident model the tags list omits still carries a row")
+	ghost := sample.Models["qwen2.5-coder:0.5b"]
+	require.True(t, ghost.Loaded, "the /api/ps row is the residency fact")
+	require.Nil(t, ghost.Downloaded, "the tags listing never named it, so download state is unstated — never off disk")
+	requireReported(t, "Models[qwen2.5-coder:0.5b].ContextPerSlot (the ps row states it)", ghost.ContextPerSlot, 32768)
+
+	listed := sample.Models["llama3.2:1b"]
+	require.False(t, listed.Loaded)
+	require.NotNil(t, listed.Downloaded)
+	require.True(t, *listed.Downloaded)
+	requireReported(t, "Models[llama3.2:1b].ContextPerSlot", listed.ContextPerSlot, 4096)
+}
+
+// Per-row hostility on both surfaces: a row that cannot be named (the capture
+// spells the name field "name"; a null element decodes to a rowless shape) is
+// dropped, and the rows that can be named publish. One malformed row is never
+// fatal to the inventory.
+func TestReadOllamaCapacity_MalformedRowsAreDroppedNotFatal(t *testing.T) {
+	ex := llamaTestExecutor(t, "ollama")
+	markRunning(t, ex, "ollama", nil)
+
+	t.Run("an unnamed tags row is dropped, the rest publish", func(t *testing.T) {
+		ex.client = capacityTransport(t, map[string]capacityRoute{
+			"/api/tags": ok(`{"models":[` +
+				`{"name":"qwen2.5-coder:0.5b","model":"qwen2.5-coder:0.5b","details":{"context_length":32768}},` +
+				`{"model":"nameless-but-present","size":123},` + // no "name": unnameable
+				`null` +
+				`]}`),
+			"/api/ps": ok(`{"models":[]}`),
+		}, nil)
+
+		sample, err := ex.readEngineCapacity(context.Background(), "ollama", 8123, false)
+		require.NoError(t, err, "one malformed row is not a failed sweep")
+		require.Len(t, sample.Models, 1, "only the nameable row publishes")
+		row := sample.Models["qwen2.5-coder:0.5b"]
+		require.NotNil(t, row.Downloaded)
+		require.True(t, *row.Downloaded)
+		requireReported(t, "Models[qwen2.5-coder:0.5b].ContextPerSlot", row.ContextPerSlot, 32768)
+	})
+
+	t.Run("an unnamed ps row is dropped, the inventory stands", func(t *testing.T) {
+		ex.client = capacityTransport(t, map[string]capacityRoute{
+			"/api/tags": ok(`{"models":[{"name":"qwen2.5-coder:0.5b","model":"qwen2.5-coder:0.5b","details":{"context_length":32768}}]}`),
+			"/api/ps":   ok(`{"models":[{"model":"ghost","size_vram":1}]}`),
+		}, nil)
+
+		sample, err := ex.readEngineCapacity(context.Background(), "ollama", 8123, false)
+		require.NoError(t, err)
+		require.Len(t, sample.Models, 1, "the unnamed ps row invents no row")
+		require.Contains(t, sample.Models, "qwen2.5-coder:0.5b")
+	})
+}
+
 // TestReadEngineCapacity_ReadsTheFakeEngineServingItsRecordedRouterShape drives
 // the reader against the fake engine process itself, now rewritten to answer
 // in the shapes recorded from b11146. It is the end-to-end proof that reader
@@ -1101,6 +1340,69 @@ func TestReadEngineCapacity_ReadsTheFakeEngineServingItsLMStudioCapacityShape(t 
 		requireUnknown(t, "Models["+name+"].ContextPerSlot", row.ContextPerSlot)
 		requireUnknown(t, "Models["+name+"].InFlightEngine", row.InFlightEngine)
 	}
+}
+
+// TestReadEngineCapacity_ReadsTheFakeEngineServingItsOllamaCapacityShape
+// drives the Ollama reader against the fake engine process itself, the same
+// end-to-end proof the llama.cpp and LM Studio readers have: reader and fake
+// must agree with the LIVE CAPTURE of Ollama 0.40.25 over real HTTP and the
+// real readEngineCapacity dispatch, not merely with each other through a
+// route table. The fake's /api/tags and /api/ps handlers render that captured
+// shape from their registries (see testdata/fakeengine/main.go), so this test
+// pins that the capture's spellings — details-nested static context on tags,
+// top-level actual context on ps, no parallel field anywhere — survive the
+// trip, and that the reader decodes rows, residency, and context from them.
+func TestReadEngineCapacity_ReadsTheFakeEngineServingItsOllamaCapacityShape(t *testing.T) {
+	m := testEngineManifest(fakeEngineBin)
+	m.Engine = "ollama"
+	ex := newTestExecutor(t, m)
+	t.Cleanup(func() { _ = ex.Stop("ollama") })
+	require.NoError(t, ex.Start(context.Background(), "ollama"), "start")
+	// Two models on disk, one resident: the warm row takes its context from
+	// the ps overlay, the cold row from the tags static.
+	paintFakeModelRegistry(t, ex, "ollama", []string{"qwen2.5-coder:0.5b"}, []string{"qwen2.5-coder:0.5b"})
+	st := engineStatusPort(t, ex, "ollama")
+
+	// The fake's answers, verbatim: the captured shape and nothing it never
+	// captured — the capture states no parallel field, and the fake must not
+	// invent one for a slot reader to trip over.
+	code, body := getFromFake(t, ex, "ollama", "/api/tags")
+	require.Equal(t, http.StatusOK, code, "GET /api/tags")
+	require.Contains(t, body, `"details"`, "the captured tags shape nests facts under details: %s", body)
+	require.Contains(t, body, `"context_length"`, "the captured tags shape states the static context: %s", body)
+	require.Contains(t, body, `"capabilities"`, "the captured tags shape carries capabilities: %s", body)
+	require.NotContains(t, body, "parallel", "the capture states no parallel field: %s", body)
+	code, body = getFromFake(t, ex, "ollama", "/api/ps")
+	require.Equal(t, http.StatusOK, code, "GET /api/ps")
+	require.Contains(t, body, `"size_vram"`, "the captured ps shape states size_vram: %s", body)
+	require.Contains(t, body, `"context_length"`, "the captured ps shape states the actual context top-level: %s", body)
+	require.Contains(t, body, `"runner"`, "the captured ps shape states the runner: %s", body)
+	require.NotContains(t, body, "parallel", "the capture states no parallel field: %s", body)
+
+	sample, err := ex.readEngineCapacity(context.Background(), "ollama", st.Port, false)
+	require.NoError(t, err)
+	require.Len(t, sample.Models, 2, "every registry model carries a row")
+	warm := sample.Models["qwen2.5-coder:0.5b"]
+	require.True(t, warm.Loaded, "the resident model is listed by /api/ps")
+	require.NotNil(t, warm.Downloaded)
+	require.True(t, *warm.Downloaded)
+	requireReported(t, "Models[qwen2.5-coder:0.5b].ContextPerSlot", warm.ContextPerSlot, 32768)
+	cold := sample.Models["llama3.2:1b"]
+	require.False(t, cold.Loaded, "a registered model the engine does not list as resident is not")
+	require.NotNil(t, cold.Downloaded)
+	require.True(t, *cold.Downloaded)
+	requireReported(t, "Models[llama3.2:1b].ContextPerSlot", cold.ContextPerSlot, 32768)
+	for name, row := range sample.Models {
+		requireUnknown(t, "Models["+name+"].SlotsShare (the capture states no parallel)", row.SlotsShare)
+		requireUnknown(t, "Models["+name+"].InFlightEngine (no usage surface is read)", row.InFlightEngine)
+		require.Empty(t, row.SlotsSource, "this reader states no slot source yet")
+	}
+	// The captured surfaces state no process-wide fact either.
+	requireUnknown(t, "SlotsTotal", sample.SlotsTotal)
+	requireUnknown(t, "SlotsInUse", sample.SlotsInUse)
+	requireUnknown(t, "QueueLength", sample.QueueLength)
+	requireUnknown(t, "ContextPool", sample.ContextPool)
+	requireUnknown(t, "ContextPerSlot", sample.ContextPerSlot)
 }
 
 func TestReadEngineCapacity_TreatsAMissingMetricsEndpointAsNoOpinion(t *testing.T) {

@@ -62,6 +62,68 @@ func loadedNames() []string {
 	return out
 }
 
+// The fake's Ollama-shape surfaces render the shapes live-captured from
+// Ollama 0.40.25, the PAIR-managed engine (2026-12-26, the hub): /api/tags
+// rows carry name/model, modified_at, size, digest, a details object whose
+// context_length is the model's STATIC context, and capabilities; /api/ps
+// rows carry the identity keys plus expires_at, size_vram, a TOP-LEVEL
+// context_length (the loaded model's actual context — unlike the tags row's,
+// which nests under details), and the runner. The capture states no parallel
+// field on either surface, and the fake states none either. The capacity
+// reader's decode is pinned to this capture (enginestate_ollama.go). The
+// values are stand-ins; the shape is the recorded fact.
+const (
+	ollamaFakeContextLength = 32768 // the captured context_length, stated on both surfaces
+	ollamaFakeDigest        = "4ff64a7f502a08b7616edb8ca0a79eb1853fc363d842b7df4b46915d11a3fb09"
+)
+
+// ollamaFakeDetails is the details object the capture carries on both
+// surfaces. The /api/ps variant leaves out context_length, embedding_length
+// and runner: the ps row states context_length and runner at its top level
+// instead, and its details carry no embedding_length at all.
+func ollamaFakeDetails(withStaticContext bool) map[string]any {
+	details := map[string]any{
+		"parent_model":       "",
+		"format":             "gguf",
+		"family":             "standin",
+		"families":           []string{"standin"},
+		"parameter_size":     "1.00B",
+		"quantization_level": "Q4_K_M",
+	}
+	if withStaticContext {
+		details["context_length"] = ollamaFakeContextLength
+		details["embedding_length"] = 1024
+		details["runner"] = "ggml"
+	}
+	return details
+}
+
+func ollamaFakeTagsRow(name string) map[string]any {
+	return map[string]any{
+		"name":         name,
+		"model":        name,
+		"modified_at":  "2026-12-26T00:00:00Z",
+		"size":         397821516,
+		"digest":       ollamaFakeDigest,
+		"details":      ollamaFakeDetails(true),
+		"capabilities": []string{"completion", "tools", "insert"},
+	}
+}
+
+func ollamaFakePsRow(name string) map[string]any {
+	return map[string]any{
+		"name":           name,
+		"model":          name,
+		"size":           928755219,
+		"digest":         ollamaFakeDigest,
+		"details":        ollamaFakeDetails(false),
+		"expires_at":     "2026-01-01T00:00:00Z",
+		"size_vram":      1712345088,
+		"context_length": ollamaFakeContextLength,
+		"runner":         "llamacpp",
+	}
+}
+
 // engineState is the llama.cpp-router-shaped capacity picture a test paints
 // with /testctl/state, mirrored from the pinned build b11146: a router owns
 // the port and answers /props (router form, no capacity keys) and /models
@@ -588,9 +650,9 @@ func main() {
 		}
 	})
 	mux.HandleFunc("/api/tags", func(w http.ResponseWriter, r *http.Request) {
-		ms := make([]map[string]string, 0)
+		ms := make([]map[string]any, 0)
 		for _, n := range modelNames() {
-			ms = append(ms, map[string]string{"name": n, "model": n})
+			ms = append(ms, ollamaFakeTagsRow(n))
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{"models": ms})
@@ -661,12 +723,13 @@ func main() {
 		_ = json.NewEncoder(w).Encode(map[string]any{"model": model, "response": "ack:" + bstr(b, "prompt"), "done": true})
 	})
 	// Ollama-shape loaded-models API: /api/ps lists only resident models (every
-	// row is loaded), mirroring the real endpoint's {models:[{name,size_vram,
-	// expires_at}]} shape.
+	// row is loaded), rendering the live-captured shape (ollamaFakePsRow): the
+	// resident set from /testctl/loaded decides the rows, exactly as a real
+	// load/unload would.
 	mux.HandleFunc("/api/ps", func(w http.ResponseWriter, r *http.Request) {
 		ms := make([]map[string]any, 0)
 		for _, n := range loadedNames() {
-			ms = append(ms, map[string]any{"name": n, "model": n, "size_vram": 1712345088, "expires_at": "2026-01-01T00:00:00Z"})
+			ms = append(ms, ollamaFakePsRow(n))
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{"models": ms})
