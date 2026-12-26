@@ -225,6 +225,60 @@ describe('capacity by engine in the desktop bridge', () => {
         )
     })
 
+    it('a slots-source tag arriving on a model row reaches the renderer', () => {
+        const state = getModularBridgeState()
+        state.setSelfId('capacity-by-engine-self')
+
+        publishCapacity({ llamacpp: llamaCapacity([residentEntry(), idleEntry()]) })
+        vi.mocked(emitBridgePush).mockClear()
+
+        // `slotsSource` is a config fact, not a counter (ruling R61): the
+        // row's slot figure gains a provenance tag, and a comparator that
+        // ignored it would gate the change away — the renderer would keep
+        // serving the untagged row. The tag is stable per row, so stating
+        // it once never churns the renderer afterwards.
+        publishCapacity({
+            llamacpp: llamaCapacity([residentEntry({ slotsSource: 'runner-argv' }), idleEntry()])
+        })
+
+        expect(emitBridgePush).toHaveBeenCalledWith(
+            'nodes:upsert',
+            expect.objectContaining({ id: nodeId })
+        )
+
+        // And back again: a peer that stops stating the tag has made a change
+        // of its own — the last answer does not carry forward.
+        vi.mocked(emitBridgePush).mockClear()
+        publishCapacity({ llamacpp: llamaCapacity([residentEntry(), idleEntry()]) })
+
+        expect(emitBridgePush).toHaveBeenCalledWith(
+            'nodes:upsert',
+            expect.objectContaining({ id: nodeId })
+        )
+    })
+
+    it('a slotsSource that is not a string is dropped like an absent tag', () => {
+        const state = getModularBridgeState()
+        state.setSelfId('capacity-by-engine-self')
+
+        publishCapacity({ llamacpp: llamaCapacity([residentEntry(), idleEntry()]) })
+        vi.mocked(emitBridgePush).mockClear()
+
+        // The parser accepts the tag only when the row states a JSON string.
+        // A number or null is not a statement and must not become one: had
+        // the parser kept them, these records would differ from the untagged
+        // baseline and fire a push for a node that said nothing.
+        publishCapacity({
+            llamacpp: llamaCapacity([residentEntry({ slotsSource: 42 }), idleEntry()])
+        })
+        expect(emitBridgePush).not.toHaveBeenCalled()
+
+        publishCapacity({
+            llamacpp: llamaCapacity([residentEntry({ slotsSource: null }), idleEntry()])
+        })
+        expect(emitBridgePush).not.toHaveBeenCalled()
+    })
+
     it('a proxy event keeps the capacity records the broker reported', () => {
         const state = getModularBridgeState()
         state.setSelfId('capacity-by-engine-self')

@@ -40,9 +40,13 @@ import (
 // nil, which means "this reader does not report download state" — never
 // "the model is off disk".
 type modelCapacity struct {
-	Loaded         bool
-	Downloaded     *bool
-	SlotsShare     *int
+	Loaded     bool
+	Downloaded *bool
+	SlotsShare *int
+	// SlotsSource tags where SlotsShare came from — a noderec.SlotsSource*
+	// value. No engine reader states it yet; a row that states nothing keeps
+	// the empty string, which is no statement, never a default class.
+	SlotsSource    string
 	ContextPerSlot *int
 	InFlightEngine *int
 }
@@ -228,12 +232,15 @@ func (s engineCapacitySample) toWire(engine string) noderec.EngineCapacity {
 			// included (R41): it is the fact that separates "on disk, loads on
 			// demand" from "not on disk yet" on a row whose engine has no child
 			// process. It stays nil for a reader that never sees a download
-			// surface, and nil means no statement, never off disk.
+			// surface, and nil means no statement, never off disk. SlotsSource
+			// travels the same way: whatever tag the reader stated, verbatim —
+			// toWire never invents one, and an unstated row stays unstated.
 			record.Models = append(record.Models, noderec.ModelEntry{
 				Name:           name,
 				Loaded:         model.Loaded,
 				Downloaded:     model.Downloaded,
 				SlotsShare:     model.SlotsShare,
+				SlotsSource:    model.SlotsSource,
 				ContextPerSlot: model.ContextPerSlot,
 				InFlightEngine: model.InFlightEngine,
 			})

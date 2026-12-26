@@ -8,6 +8,22 @@ import (
 	"strings"
 )
 
+// The slot-source tags a capacity row may state — the wire vocabulary for
+// where the row's slot figure came from (ruling R60). A row states at most
+// one; absent or empty is no statement, and a value outside this set passes
+// through the wire unchanged and means unknown downstream.
+const (
+	// SlotsSourceRunnerArgv: the figure was read from the engine's own
+	// supervised runner command line — engine-stated.
+	SlotsSourceRunnerArgv = "runner-argv"
+	// SlotsSourceLaunchEnv: the figure was declared through the engine's
+	// launch environment — operator-declared.
+	SlotsSourceLaunchEnv = "launch-env"
+	// SlotsSourceDerivedDefault: the figure is a derived default, falsifiable
+	// against observed usage — not stated by engine or operator.
+	SlotsSourceDerivedDefault = "derived-default"
+)
+
 // ModelEntry is one model's row inside an engine's capacity record. What the
 // fields carry today: Name and Loaded are read from the engine by
 // engine-manager's capacity reader (Loaded is true for its loaded and sleeping
@@ -40,6 +56,15 @@ type ModelEntry struct {
 	// load-bearing: SlotsShare is compared by EqualConfig, so filling it from
 	// live usage would republish the directory on every 2 s sweep.
 	SlotsShare *int `json:"slotsShare,omitempty"`
+	// SlotsSource states where this row's slot figure came from — one of the
+	// SlotsSource* tags above — and is a config fact: EqualConfig compares it
+	// (ruling R61), so DirectoryNode.Equals sees it too. A row's tag is
+	// stable, so it never causes publish churn by itself. The empty string
+	// means no statement: a reader that did not tag the row says nothing, and
+	// nothing may normalize that silence into a class. Values outside the
+	// three known tags pass through the wire unchanged and mean unknown
+	// downstream.
+	SlotsSource string `json:"slotsSource,omitempty"`
 	// ContextPerSlot is the context length one slot of this model is sized for —
 	// again an allocation, the configured window, not the tokens currently in
 	// use. EqualConfig compares it for the same reason it compares SlotsShare.
@@ -90,13 +115,14 @@ type EngineCapacity struct {
 
 // EqualConfig reports whether two records state the same configuration: which
 // engine, the slot ceiling, the context pool, and per model its name,
-// residency, download, slot share, and per-slot context. It ignores the live
-// counters — SlotsInUse, QueueLength, InFlightEngine — and ObservedAtUnix,
-// because DirectoryNode.Equals drives a change decision that travels over the
-// network and a queue-depth wobble on a 2 s fetch must never cause one. Loaded
-// counts as config, not as a counter: residency already republishes today
-// through LoadedByEngine and routing reads it. Model rows are compared by name
-// in a stable order, so a peer that reorders its list is not a change.
+// residency, download, slot share, per-slot context, and slots-source tag. It
+// ignores the live counters — SlotsInUse, QueueLength, InFlightEngine — and
+// ObservedAtUnix, because DirectoryNode.Equals drives a change decision that
+// travels over the network and a queue-depth wobble on a 2 s fetch must never
+// cause one. Loaded counts as config, not as a counter: residency already
+// republishes today through LoadedByEngine and routing reads it. Model rows
+// are compared by name in a stable order, so a peer that reorders its list is
+// not a change.
 //
 // This ignores the live numbers; it does not make them invisible. The
 // node-scanner's capacity fetch republishes on them using Equal, below. The
@@ -159,14 +185,16 @@ func equalBoolPtr(a, b *bool) bool {
 	return (a == nil) == (b == nil) && (a == nil || *a == *b)
 }
 
-// equalModelEntryConfig compares the config facts of two model rows; InFlightEngine
-// is a live counter and deliberately absent here.
+// equalModelEntryConfig compares the config facts of two model rows, the
+// slots-source tag included (ruling R61); InFlightEngine is a live counter and
+// deliberately absent here.
 func equalModelEntryConfig(a, b ModelEntry) bool {
 	return a.Name == b.Name &&
 		a.Loaded == b.Loaded &&
 		equalBoolPtr(a.Downloaded, b.Downloaded) &&
 		equalIntPtr(a.SlotsShare, b.SlotsShare) &&
-		equalIntPtr(a.ContextPerSlot, b.ContextPerSlot)
+		equalIntPtr(a.ContextPerSlot, b.ContextPerSlot) &&
+		a.SlotsSource == b.SlotsSource
 }
 
 // equalModelEntrySlice compares two model lists under the given row comparison,

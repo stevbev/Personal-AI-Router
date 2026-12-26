@@ -19,7 +19,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"nvpair-shared/noderec"
 )
 
 // The fixtures in this file are transcribed from the pinned llama.cpp build
@@ -734,6 +737,30 @@ func TestEngineCapacity_DoesNotReportZeroWhenAnEngineReadFails(t *testing.T) {
 	require.Error(t, err, "a canceled sweep is a failed sweep")
 	require.Nil(t, samples, "a canceled sweep publishes nothing")
 	require.Len(t, ex.capacitySnapshot(), 1, "the cache keeps the last completed sweep")
+}
+
+func TestEngineCapacitySampleToWire_CarriesTheSlotsSourceVerbatim(t *testing.T) {
+	// toWire is the only exit from a sample to the shared wire type. A tag a
+	// reader stated must ride out unchanged; a row that states nothing must
+	// stay unstated — the empty string, never a default class.
+	sample := engineCapacitySample{
+		Models: map[string]modelCapacity{
+			"tagged": {Loaded: true, SlotsShare: intPtr(4), SlotsSource: noderec.SlotsSourceRunnerArgv},
+			"untag":  {Loaded: false},
+		},
+	}
+
+	record := sample.toWire("ollama")
+	require.Len(t, record.Models, 2)
+
+	// Rows leave a Go map, so this looks each one up by name rather than
+	// relying on the sort order to line them up.
+	byName := make(map[string]noderec.ModelEntry, len(record.Models))
+	for _, row := range record.Models {
+		byName[row.Name] = row
+	}
+	assert.Equal(t, noderec.SlotsSourceRunnerArgv, byName["tagged"].SlotsSource, "the stated tag travels verbatim")
+	assert.Empty(t, byName["untag"].SlotsSource, "a row that states nothing stays unstated")
 }
 
 func TestReadEngineCapacity_TakesVLLMUsageFromMetricsAndTheCeilingFromLaunchArgs(t *testing.T) {

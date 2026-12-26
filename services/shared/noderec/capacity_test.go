@@ -169,3 +169,52 @@ func TestEngineCapacity_EqualConfigIgnoresSlotUsageAndQueueDepthButNotTheCeiling
 	assert.False(t, idle.EqualConfig(residencyChanged))
 	assert.False(t, residencyChanged.EqualConfig(idle))
 }
+
+func TestModelEntry_RoundTripsASlotsSourceTag(t *testing.T) {
+	// The tag is part of the row's wire contract: the key is "slotsSource",
+	// the value travels verbatim, and the round trip gives the row back.
+	body, err := json.Marshal(ModelEntry{Name: "model-a", Loaded: true, SlotsSource: SlotsSourceRunnerArgv})
+	require.NoError(t, err)
+
+	var decoded map[string]any
+	require.NoError(t, json.Unmarshal(body, &decoded))
+	assert.Equal(t, SlotsSourceRunnerArgv, decoded["slotsSource"], "the wire key is slotsSource and the value travels verbatim")
+
+	var roundTripped ModelEntry
+	require.NoError(t, json.Unmarshal(body, &roundTripped))
+	assert.Equal(t, ModelEntry{Name: "model-a", Loaded: true, SlotsSource: SlotsSourceRunnerArgv}, roundTripped)
+}
+
+func TestModelEntry_KeepsAnUnstatedSlotsSourceOffTheWire(t *testing.T) {
+	// A row that states no tag makes no statement, and omitempty keeps the key
+	// off the wire instead of sending an empty string — a peer on an older
+	// build sees the same "no statement" the producer had.
+	body, err := json.Marshal(ModelEntry{Name: "model-a", Loaded: true})
+	require.NoError(t, err)
+
+	var decoded map[string]any
+	require.NoError(t, json.Unmarshal(body, &decoded))
+	assert.NotContains(t, decoded, "slotsSource", "an unstated tag must not appear on the wire")
+}
+
+func TestEngineCapacity_SlotsSourceIsAConfigFact(t *testing.T) {
+	// R61: the tag is config, not a counter. Two rows that differ only in the
+	// tag are different statements, so EqualConfig — which drives
+	// DirectoryNode.Equals — and Equal, which drives the scanner's republish
+	// decision, must both see it. A row that states nothing is equal only to
+	// another row that also states nothing.
+	unstated := EngineCapacity{Engine: "ollama", Models: []ModelEntry{{Name: "model-a", Loaded: true}}}
+	runnerArgv := EngineCapacity{Engine: "ollama", Models: []ModelEntry{{Name: "model-a", Loaded: true, SlotsSource: SlotsSourceRunnerArgv}}}
+	launchEnv := EngineCapacity{Engine: "ollama", Models: []ModelEntry{{Name: "model-a", Loaded: true, SlotsSource: SlotsSourceLaunchEnv}}}
+
+	assert.True(t, unstated.EqualConfig(unstated), "two rows that both make no statement are equal")
+	assert.False(t, unstated.EqualConfig(runnerArgv), "a row starting to state a tag is a config change")
+	assert.False(t, runnerArgv.EqualConfig(unstated))
+	assert.False(t, runnerArgv.EqualConfig(launchEnv), "two different tags are two different statements")
+	assert.False(t, launchEnv.EqualConfig(runnerArgv))
+
+	assert.True(t, unstated.Equal(unstated))
+	assert.True(t, runnerArgv.Equal(runnerArgv))
+	assert.False(t, unstated.Equal(runnerArgv), "Equal compares every field, the tag included")
+	assert.False(t, runnerArgv.Equal(unstated))
+}

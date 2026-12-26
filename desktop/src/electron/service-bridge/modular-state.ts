@@ -156,13 +156,15 @@ interface NodeHardware {
  * sleeping model counts); `downloaded` is a stated disk fact, and `null`
  * means this reader says nothing about download — never "off disk". The
  * counters keep the same rule: `null` is "the engine did not report it",
- * never zero.
+ * never zero. `slotsSource` tags where the row's slot figure came from;
+ * absent means no statement — never a class.
  */
 interface ModelEntry {
     name: string
     loaded: boolean
     downloaded: boolean | null
     slotsShare: number | null
+    slotsSource?: string
     contextPerSlot: number | null
     inFlightEngine: number | null
 }
@@ -414,6 +416,16 @@ function nullableBooleanValue(value: JsonValue | undefined): boolean | null {
 }
 
 /**
+ * A stated string, or undefined when the value is absent or of another type —
+ * the "no statement is not an empty statement" rule {@link nullableBooleanValue}
+ * states, for the one row field whose absence must stay absence instead of
+ * collapsing to an empty string.
+ */
+function optionalStringValue(value: JsonValue | undefined): string | undefined {
+    return typeof value === 'string' ? value : undefined
+}
+
+/**
  * One row of a capacity record. A row without a usable object shape is
  * dropped by {@link parseCapacityByEngine} rather than guessed at; a row
  * whose counters are absent parses them as null, the wire's own "not
@@ -427,6 +439,7 @@ function parseCapacityModel(value: JsonValue): ModelEntry | null {
         loaded: booleanValue(obj.loaded),
         downloaded: nullableBooleanValue(obj.downloaded),
         slotsShare: nullableNumberValue(obj.slotsShare),
+        slotsSource: optionalStringValue(obj.slotsSource),
         contextPerSlot: nullableNumberValue(obj.contextPerSlot),
         inFlightEngine: nullableNumberValue(obj.inFlightEngine)
     }
@@ -1120,9 +1133,9 @@ function sameModelsByEngine(
 /**
  * Compare two capacity rows by the config facts `EngineCapacity.EqualConfig`
  * compares: name, residency, download (presence-sensitive — "not reported"
- * is not false), slot share, and per-slot context. The live in-flight
- * counter is deliberately absent, so a model merely gaining a request never
- * looks like a changed node.
+ * is not false), slot share, per-slot context, and the slots-source tag
+ * (absent is not stated). The live in-flight counter is deliberately absent,
+ * so a model merely gaining a request never looks like a changed node.
  */
 function sameCapacityModelConfig(left: ModelEntry, right: ModelEntry): boolean {
     return (
@@ -1130,7 +1143,8 @@ function sameCapacityModelConfig(left: ModelEntry, right: ModelEntry): boolean {
         left.loaded === right.loaded &&
         left.downloaded === right.downloaded &&
         left.slotsShare === right.slotsShare &&
-        left.contextPerSlot === right.contextPerSlot
+        left.contextPerSlot === right.contextPerSlot &&
+        left.slotsSource === right.slotsSource
     )
 }
 
@@ -1165,8 +1179,8 @@ function sameCapacityModels(left: ModelEntry[] | null, right: ModelEntry[] | nul
 /**
  * Compare one engine's capacity records by config facts only — the TypeScript
  * reading of `EngineCapacity.EqualConfig`: engine, slot ceiling, context
- * pool, and per model its name, residency, download, slot share, and
- * per-slot context. SlotsInUse, QueueLength, InFlightEngine and
+ * pool, and per model its name, residency, download, slot share, per-slot
+ * context, and slots-source tag. SlotsInUse, QueueLength, InFlightEngine and
  * observedAtUnix are deliberately absent: capacity-bearing nodes republish
  * every ~2 s with those advanced (ruling R36), so a gate that counted them
  * would churn the renderer on every sweep. This decides only whether to
