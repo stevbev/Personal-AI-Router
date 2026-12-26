@@ -44,8 +44,12 @@ type modelCapacity struct {
 	Downloaded *bool
 	SlotsShare *int
 	// SlotsSource tags where SlotsShare came from — a noderec.SlotsSource*
-	// value. No engine reader states it yet; a row that states nothing keeps
-	// the empty string, which is no statement, never a default class.
+	// value. Readers may state it: the Ollama ladder states three classes
+	// today — runner-argv (the engine's own ps/argv figures), launch-env
+	// (the operator's recorded declaration), and derived-default (the one
+	// derived figure, which the availability endpoint may demote). A row
+	// that states nothing keeps the empty string, which is no statement,
+	// never a default class.
 	SlotsSource    string
 	ContextPerSlot *int
 	InFlightEngine *int
