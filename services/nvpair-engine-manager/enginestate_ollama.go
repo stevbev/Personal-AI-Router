@@ -43,24 +43,54 @@
 // error this reader returns: the sweep must not publish a timed-out "nothing
 // anywhere".
 //
-// The slot ladder, and what stays nil. A loaded row's SlotsShare comes from
-// the engine's own statement of it: a `parallel` figure stated on the /api/ps
-// row wins for that row (forward-compatibility — the live 0.40.25 capture
-// states none), else the supervised `ollama serve`'s runner children agree on
-// one figure for every loaded row (their argv carries `-np N`, the Ollama.app
-// bundle's llama-server, observed live). Both statements are the engine's own,
-// both carry the runner-argv tag, and a short of full agreement — an unflagged
-// runner, a disagreement, a failed enumeration — leaves slots absent rather
-// than zero. The declared-env and derived-default rungs apply to unloaded
-// models and are Task 4's. InFlightEngine and every engine-level counter stay
-// nil: the capture states none of them, and inventing any would be PAIR's
-// number, not the engine's.
+// The slot ladder — four statements in precedence order under three rung
+// labels — and what stays nil.
+//
+// Rung 1, the engine's own statements, two decodes:
+//
+//  1. A `parallel` figure stated on the /api/ps row wins for that row
+//     (forward-compatibility — the live 0.40.25 capture states none).
+//  2. Else the supervised `ollama serve`'s runner children agree on one
+//     figure for every loaded row (their argv carries `-np N`, the
+//     Ollama.app bundle's llama-server, observed live). Both decodes carry
+//     the runner-argv tag, and a short of full agreement — an unflagged
+//     runner, a disagreement, a failed enumeration — leaves the row
+//     unstated rather than zero.
+//
+// Rung 2, the operator's declaration:
+//
+//  3. OLLAMA_NUM_PARALLEL in the recorded launch environment of PAIR's own
+//     launch states a slot figure for every row rung 1 left unstated —
+//     loaded or not, an operator declaration is still an operator
+//     declaration — tagged launch-env. A recorded value of zero, less, or
+//     unparseable is treated as UNSET, the vendor FAQ's own semantics for
+//     those values: an unusable figure falls through to the rungs below
+//     instead of publishing as a count, and the one debug line that says
+//     so names the engine and the key, never the value.
+//
+// Rung 3, the derived default:
+//
+//  4. Unloaded rows only: a model whose last readable /api/ps sweep stated
+//     `runner: "llamacpp"` derives slots 1, tagged derived-default. A
+//     model that never appeared loaded, or whose last stated runner was
+//     anything else (mlx above all), states nothing. The runner memory is
+//     Executor state (ollamaRunners), pruned to the tags listing each
+//     sweep, and empty after a restart: nothing observed, nothing derived.
+//
+// The derived rung is the ONLY non-stated number this reader emits, and it
+// carries its tag precisely so it can be falsified: demotion of a
+// derived-default row happens in the proxy's endpoint projection, resolution
+// 4.1 — this file only states the class. A row no rung reached keeps slots
+// absent: absent is never zero. InFlightEngine and every engine-level
+// counter stay nil: the capture states none of them, and inventing any
+// would be PAIR's number, not the engine's.
 
 package main
 
 import (
 	"context"
 	"log/slog"
+	"strconv"
 	"time"
 
 	"nvpair-shared/noderec"
@@ -97,6 +127,58 @@ type ollamaPsRow struct {
 	// capture states no such field on either surface (file comment), so it is
 	// nil on this build's surfaces and the runner-argv rung decides instead.
 	Parallel *int `json:"parallel"`
+	// Runner is the engine's stated runner kind for the resident model — the
+	// live capture states "llamacpp" on the PAIR-managed hub. The reader
+	// remembers it per model in Executor.ollamaRunners; the derived-default
+	// rung keys off that memory and never off anything one sweep alone can
+	// see, so a model that never appeared loaded derives nothing.
+	Runner string `json:"runner"`
+}
+
+// ollamaNumParallelEnv is the launch-environment variable through which an
+// operator declares ollama serve's slot-count figure (the vendor's own knob).
+// The recorded value is the rung-2 statement; Task 7's launch-settings path
+// is what puts it on the process record launchEnvIfOurs reads.
+const ollamaNumParallelEnv = "OLLAMA_NUM_PARALLEL"
+
+// ollamaRunnerLlamaCpp is the runner kind the derived-default rung gates on:
+// only a model the engine last stated ran under this runner derives.
+const ollamaRunnerLlamaCpp = "llamacpp"
+
+// recordOllamaRunnerObservations updates Executor.ollamaRunners from one
+// readable /api/ps sweep and prunes the cache to the current tags listing.
+// A row whose runner the engine did not state leaves the model's last stated
+// kind untouched — absence is never a retraction — and a model the inventory
+// no longer lists loses its entry: the tags listing is the row list's only
+// source, so a cache entry for an unlisted model could only ever state slots
+// for a row that does not exist. The mutex is a leaf (file comment on the
+// field): it is never taken under an engine's mu.
+func (e *Executor) recordOllamaRunnerObservations(models []ollamaPsRow, listed map[string]bool) {
+	e.ollamaRunnersMu.Lock()
+	defer e.ollamaRunnersMu.Unlock()
+	if e.ollamaRunners == nil {
+		e.ollamaRunners = map[string]string{}
+	}
+	for _, row := range models {
+		if row.Name == "" || row.Runner == "" {
+			continue // an unnameable or unstated row states no runner kind
+		}
+		e.ollamaRunners[row.Name] = row.Runner
+	}
+	for name := range e.ollamaRunners {
+		if !listed[name] {
+			delete(e.ollamaRunners, name)
+		}
+	}
+}
+
+// lastStatedOllamaRunner returns the runner kind the engine last stated for
+// this model on a readable /api/ps sweep, or "" when it never did. The
+// derived-default rung states slots 1 only when this returns llamacpp.
+func (e *Executor) lastStatedOllamaRunner(model string) string {
+	e.ollamaRunnersMu.Lock()
+	defer e.ollamaRunnersMu.Unlock()
+	return e.ollamaRunners[model]
 }
 
 // statedContext returns a context figure for publication, or nil when the
@@ -131,14 +213,16 @@ func (e *Executor) readOllamaCapacity(ctx context.Context, engine string, port i
 	}
 
 	rows := map[string]modelCapacity{}
-	for _, listed := range tags.Models {
-		if listed.Name == "" {
+	listed := map[string]bool{}
+	for _, listedRow := range tags.Models {
+		if listedRow.Name == "" {
 			// A row that cannot be named is dropped; the rest publish.
 			continue
 		}
-		rows[listed.Name] = modelCapacity{
+		listed[listedRow.Name] = true
+		rows[listedRow.Name] = modelCapacity{
 			Downloaded:     boolPtr(true), // the engine lists the file as on disk
-			ContextPerSlot: statedContext(listed.Details.ContextLength),
+			ContextPerSlot: statedContext(listedRow.Details.ContextLength),
 		}
 	}
 
@@ -155,10 +239,11 @@ func (e *Executor) readOllamaCapacity(ctx context.Context, engine string, port i
 		slog.Debug("Ollama residency surface unreadable", "engine", engine, "error", err)
 		return sample, nil // unknown, not empty
 	}
-	// Forward-compat rung 4: a future build may state the loaded model's
-	// effective slot count on the ps row as "parallel". Remember it per row
-	// (positive only — a stated zero is not a count a model serves anything
-	// in, the same doctrine as a context); it wins over the runner argv below.
+	// The ladder's first statement (file comment): a future build may state
+	// the loaded model's effective slot count on the ps row as "parallel".
+	// Remember it per row (positive only — a stated zero is not a count a
+	// model serves anything in, the same doctrine as a context); it wins over
+	// the runner argv below.
 	psSlots := map[string]*int{}
 	for _, loaded := range ps.Models {
 		if loaded.Name == "" {
@@ -177,6 +262,12 @@ func (e *Executor) readOllamaCapacity(ctx context.Context, engine string, port i
 		}
 		rows[loaded.Name] = row
 	}
+
+	// Every readable ps sweep updates the runner memory: the kinds stated
+	// here gate the derived rung for models that unload later, and the cache
+	// is pruned to this sweep's tags listing — a model the inventory no longer
+	// lists has no row for its cached kind to state slots for.
+	e.recordOllamaRunnerObservations(ps.Models, listed)
 
 	if len(rows) == 0 {
 		return sample, nil // nil Models: never the serves-nothing list
@@ -199,21 +290,58 @@ func (e *Executor) readOllamaCapacity(ctx context.Context, engine string, port i
 	slog.Debug("ollama slot figure decoded from supervised runner argv",
 		"engine", engine, "runners", len(runnerArgvs), "slots", slotsReported)
 
-	// Apply the ladder to the loaded rows: the ps-stated parallel wins per row;
-	// else the agreeing runners set every loaded row. Both facts are the
-	// engine's own, so both carry the runner-argv tag (Task 6 maps either to
-	// engine-stated). An unloaded row keeps slots absent — the declared-env and
-	// derived rungs are Task 4's.
-	for name, row := range rows {
-		if !row.Loaded {
-			continue
+	// Rung 2: the operator's declaration. OLLAMA_NUM_PARALLEL in the
+	// remembered launch environment of PAIR's own launch states a slot figure
+	// for every row rung 1 left unstated — loaded or not, an operator
+	// declaration is still an operator declaration. The value is parsed here,
+	// at the call site: zero, less, or unparseable is not a declaration the
+	// engine honors (the vendor FAQ's own semantics for those values), so it
+	// is treated as UNSET, and the one debug line that says so names the
+	// engine and the key — never the value.
+	var declaredSlots int
+	declared := false
+	if raw, present := e.launchEnvIfOurs(engine, ollamaNumParallelEnv); present {
+		if n, err := strconv.Atoi(raw); err == nil && n > 0 {
+			declaredSlots, declared = n, true
+		} else {
+			slog.Debug("Ollama declared slot figure unusable, treated as unset",
+				"engine", engine, "key", ollamaNumParallelEnv)
 		}
-		if stated := psSlots[name]; stated != nil {
-			row.SlotsShare = stated
-			row.SlotsSource = noderec.SlotsSourceRunnerArgv
-		} else if runnerStated {
-			row.SlotsShare = intPtr(runnerSlots)
-			row.SlotsSource = noderec.SlotsSourceRunnerArgv
+	}
+
+	// Apply the ladder in precedence order to every row: the ps-stated
+	// parallel wins per row; else the agreeing runners; else the declared
+	// env; else — unloaded rows only — the derived default for a model the
+	// engine last stated ran under llamacpp. Rungs 1 and 2 are statements
+	// with a source tag; the derived rung is the one non-stated number this
+	// reader emits, and it carries its tag precisely so the endpoint can
+	// demote it (file comment). A row no rung reached keeps slots absent —
+	// absent is never zero.
+	for name, row := range rows {
+		switch {
+		case row.Loaded:
+			if stated := psSlots[name]; stated != nil {
+				row.SlotsShare = stated
+				row.SlotsSource = noderec.SlotsSourceRunnerArgv
+			} else if runnerStated {
+				row.SlotsShare = intPtr(runnerSlots)
+				row.SlotsSource = noderec.SlotsSourceRunnerArgv
+			} else if declared {
+				row.SlotsShare = intPtr(declaredSlots)
+				row.SlotsSource = noderec.SlotsSourceLaunchEnv
+			}
+		case declared:
+			row.SlotsShare = intPtr(declaredSlots)
+			row.SlotsSource = noderec.SlotsSourceLaunchEnv
+		case e.lastStatedOllamaRunner(name) == ollamaRunnerLlamaCpp:
+			// Rung 3: the derived default. The engine last stated this model
+			// ran under llamacpp and it is not resident now, so the figure
+			// this rung states is a derivation, not a statement — which is
+			// exactly what its tag is for: the proxy's endpoint projection
+			// demotes it once observed reality contradicts it (resolution
+			// 4.1), while the scheduler still sees a conservative floor.
+			row.SlotsShare = intPtr(1)
+			row.SlotsSource = noderec.SlotsSourceDerivedDefault
 		}
 		rows[name] = row
 	}

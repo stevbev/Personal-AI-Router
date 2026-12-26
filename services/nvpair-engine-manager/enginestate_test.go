@@ -212,6 +212,21 @@ func markRunning(t *testing.T, ex *Executor, engine string, procArgs []string) {
 	st.mu.Unlock()
 }
 
+// markRunningWithEnv is markRunning with a remembered launch environment on
+// the fake supervised process — the record the declared-env rung reads
+// through launchEnvIfOurs. procArgs must be non-nil: an environment needs a
+// process to be a record of.
+func markRunningWithEnv(t *testing.T, ex *Executor, engine string, procArgs, env []string) {
+	t.Helper()
+	require.NotNil(t, procArgs, "a remembered launch environment needs a process to carry it")
+	markRunning(t, ex, engine, procArgs)
+	st, err := ex.state(engine)
+	require.NoError(t, err)
+	st.mu.Lock()
+	st.proc.cmd.Env = env
+	st.mu.Unlock()
+}
+
 func requireReported(t *testing.T, name string, got *int, want int) {
 	t.Helper()
 	require.NotNil(t, got, "%s must be reported, not nil", name)
@@ -1224,9 +1239,11 @@ func TestReadOllamaCapacity_MalformedRowsAreDroppedNotFatal(t *testing.T) {
 
 // The supervised ollama serve's runner children state the engine's effective
 // slot count in their argv. When they agree, every loaded row carries that
-// figure tagged runner-argv; an unloaded row keeps slots absent (the declared
-// and derived rungs are Task 4's). The enumeration seam is stubbed here so the
-// test drives the reader's ladder without touching the process table.
+// figure tagged runner-argv; the one unloaded row keeps slots absent because
+// neither rung below reaches it — there is no declared env (no process record)
+// and it never appeared in /api/ps, so no llamacpp runner memory gates a
+// derivation for it. The enumeration seam is stubbed here so the test drives
+// the reader's ladder without touching the process table.
 func TestReadOllamaCapacity_LoadedRowsCarryRunnerArgvSlotsAndTag(t *testing.T) {
 	old := supervisedRunnerArgvs
 	t.Cleanup(func() { supervisedRunnerArgvs = old })
@@ -1238,6 +1255,7 @@ func TestReadOllamaCapacity_LoadedRowsCarryRunnerArgvSlotsAndTag(t *testing.T) {
 	}
 
 	ex := llamaTestExecutor(t, "ollama")
+	hits := map[string]int{}
 	ex.client = capacityTransport(t, map[string]capacityRoute{
 		"/api/tags": ok(`{"models":[` +
 			`{"name":"qwen2.5-coder:0.5b","model":"qwen2.5-coder:0.5b","details":{"context_length":32768}},` +
@@ -1248,11 +1266,16 @@ func TestReadOllamaCapacity_LoadedRowsCarryRunnerArgvSlotsAndTag(t *testing.T) {
 			`{"name":"qwen2.5-coder:0.5b","model":"qwen2.5-coder:0.5b","context_length":8192,"runner":"llamacpp"},` +
 			`{"name":"llama3.2:1b","model":"llama3.2:1b","context_length":4096,"runner":"llamacpp"}` +
 			`]}`),
-	}, nil)
+	}, hits)
 	markRunning(t, ex, "ollama", nil)
 
 	sample, err := ex.readEngineCapacity(context.Background(), "ollama", 8123, false)
 	require.NoError(t, err)
+
+	// The slot ladder reads nothing the two captured reads do not already
+	// carry: no new HTTP surface, and never a wake-on-read.
+	require.Equal(t, map[string]int{"/api/tags": 1, "/api/ps": 1}, hits,
+		"the sweep is exactly the inventory and residency reads")
 
 	// Both resident rows carry the agreed figure and its source tag.
 	for _, name := range []string{"qwen2.5-coder:0.5b", "llama3.2:1b"} {
@@ -1284,20 +1307,51 @@ func TestReadOllamaCapacity_PsStatedParallelBeatsRunnerArgv(t *testing.T) {
 		}, true
 	}
 
-	ex := llamaTestExecutor(t, "ollama")
-	ex.client = capacityTransport(t, map[string]capacityRoute{
-		"/api/tags": ok(`{"models":[{"name":"qwen2.5-coder:0.5b","model":"qwen2.5-coder:0.5b","details":{"context_length":32768}}]}`),
-		"/api/ps":   ok(`{"models":[{"name":"qwen2.5-coder:0.5b","model":"qwen2.5-coder:0.5b","context_length":8192,"parallel":2,"runner":"llamacpp"}]}`),
-	}, nil)
-	markRunning(t, ex, "ollama", nil)
+	tags := `{"models":[{"name":"qwen2.5-coder:0.5b","model":"qwen2.5-coder:0.5b","details":{"context_length":32768}}]}`
 
-	sample, err := ex.readEngineCapacity(context.Background(), "ollama", 8123, false)
-	require.NoError(t, err)
+	t.Run("a stated positive parallel beats the runner argv", func(t *testing.T) {
+		ex := llamaTestExecutor(t, "ollama")
+		hits := map[string]int{}
+		ex.client = capacityTransport(t, map[string]capacityRoute{
+			"/api/tags": ok(tags),
+			"/api/ps":   ok(`{"models":[{"name":"qwen2.5-coder:0.5b","model":"qwen2.5-coder:0.5b","context_length":8192,"parallel":2,"runner":"llamacpp"}]}`),
+		}, hits)
+		markRunning(t, ex, "ollama", nil)
 
-	row := sample.Models["qwen2.5-coder:0.5b"]
-	require.True(t, row.Loaded)
-	requireReported(t, "Models[qwen2.5-coder:0.5b].SlotsShare (the ps-stated parallel beats the runner argv)", row.SlotsShare, 2)
-	require.Equal(t, noderec.SlotsSourceRunnerArgv, row.SlotsSource)
+		sample, err := ex.readEngineCapacity(context.Background(), "ollama", 8123, false)
+		require.NoError(t, err)
+
+		row := sample.Models["qwen2.5-coder:0.5b"]
+		require.True(t, row.Loaded)
+		requireReported(t, "Models[qwen2.5-coder:0.5b].SlotsShare (the ps-stated parallel beats the runner argv)", row.SlotsShare, 2)
+		require.Equal(t, noderec.SlotsSourceRunnerArgv, row.SlotsSource)
+		require.Equal(t, map[string]int{"/api/tags": 1, "/api/ps": 1}, hits,
+			"the sweep is exactly the inventory and residency reads")
+	})
+
+	// The documented fall-through: a ps row stating a non-positive parallel is
+	// no statement a model serves anything in — the same doctrine as a stated
+	// context — so the row takes the runner argv's figure instead, never zero
+	// and never the ps zero.
+	t.Run("a non-positive parallel falls through to the runner argv", func(t *testing.T) {
+		ex := llamaTestExecutor(t, "ollama")
+		hits := map[string]int{}
+		ex.client = capacityTransport(t, map[string]capacityRoute{
+			"/api/tags": ok(tags),
+			"/api/ps":   ok(`{"models":[{"name":"qwen2.5-coder:0.5b","model":"qwen2.5-coder:0.5b","context_length":8192,"parallel":0,"runner":"llamacpp"}]}`),
+		}, hits)
+		markRunning(t, ex, "ollama", nil)
+
+		sample, err := ex.readEngineCapacity(context.Background(), "ollama", 8123, false)
+		require.NoError(t, err)
+
+		row := sample.Models["qwen2.5-coder:0.5b"]
+		require.True(t, row.Loaded)
+		requireReported(t, "Models[qwen2.5-coder:0.5b].SlotsShare (the ps zero falls through to the agreeing runner)", row.SlotsShare, 4)
+		require.Equal(t, noderec.SlotsSourceRunnerArgv, row.SlotsSource)
+		require.Equal(t, map[string]int{"/api/tags": 1, "/api/ps": 1}, hits,
+			"the sweep is exactly the inventory and residency reads")
+	})
 }
 
 // Enumeration failure keeps slots absent: with no supervised process handle (or
@@ -1312,23 +1366,292 @@ func TestReadOllamaCapacity_EnumerationFailureKeepsSlotsAbsent(t *testing.T) {
 	}
 
 	ex := llamaTestExecutor(t, "ollama")
+	hits := map[string]int{}
 	ex.client = capacityTransport(t, map[string]capacityRoute{
 		"/api/tags": ok(`{"models":[` +
 			`{"name":"qwen2.5-coder:0.5b","model":"qwen2.5-coder:0.5b","details":{"context_length":32768}},` +
 			`{"name":"llama3.2:1b","model":"llama3.2:1b","details":{"context_length":4096}}` +
 			`]}`),
 		"/api/ps": ok(`{"models":[{"name":"qwen2.5-coder:0.5b","model":"qwen2.5-coder:0.5b","context_length":8192,"runner":"llamacpp"}]}`),
-	}, nil)
+	}, hits)
 	markRunning(t, ex, "ollama", nil)
 
 	sample, err := ex.readEngineCapacity(context.Background(), "ollama", 8123, false)
 	require.NoError(t, err)
+
+	// A failed rung never becomes a new HTTP read: the sweep is still exactly
+	// the two captured reads.
+	require.Equal(t, map[string]int{"/api/tags": 1, "/api/ps": 1}, hits,
+		"the sweep is exactly the inventory and residency reads")
 
 	require.Len(t, sample.Models, 2, "the rows still publish; only their slots stay absent")
 	for name, row := range sample.Models {
 		requireUnknown(t, "Models["+name+"].SlotsShare (enumeration failed)", row.SlotsShare)
 		require.Empty(t, row.SlotsSource, "an unstated row carries no source tag")
 	}
+}
+
+// Rung 2: the operator's declaration. OLLAMA_NUM_PARALLEL in the remembered
+// launch environment of PAIR's own launch states a slot figure for every row
+// rung 1 left unstated — the loaded rows keep the engine's own runner-argv
+// figure (rung 1 outranks the declaration), the downloaded-but-cold row takes
+// the declaration tagged launch-env. None of it is an HTTP read: the sweep
+// stays the two captured reads.
+func TestReadOllamaCapacity_DeclaredEnvStatesUnloadedSlots(t *testing.T) {
+	old := supervisedRunnerArgvs
+	t.Cleanup(func() { supervisedRunnerArgvs = old })
+	supervisedRunnerArgvs = func(_ *Executor, _ string) ([][]string, bool) {
+		return [][]string{
+			{runnerProc, "--model", "/blobs/sha256-aaa", "-c", "4096", "-np", "4"},
+			{runnerProc, "--model", "/blobs/sha512-bbb", "-c", "4096", "-np", "4"},
+		}, true
+	}
+
+	ex := llamaTestExecutor(t, "ollama")
+	hits := map[string]int{}
+	ex.client = capacityTransport(t, map[string]capacityRoute{
+		"/api/tags": ok(`{"models":[` +
+			`{"name":"qwen2.5-coder:0.5b","model":"qwen2.5-coder:0.5b","details":{"context_length":32768}},` +
+			`{"name":"llama3.2:1b","model":"llama3.2:1b","details":{"context_length":4096}},` +
+			`{"name":"gemma:3b","model":"gemma:3b","details":{"context_length":8192}}` +
+			`]}`),
+		"/api/ps": ok(`{"models":[` +
+			`{"name":"qwen2.5-coder:0.5b","model":"qwen2.5-coder:0.5b","context_length":8192,"runner":"llamacpp"},` +
+			`{"name":"llama3.2:1b","model":"llama3.2:1b","context_length":4096,"runner":"llamacpp"}` +
+			`]}`),
+	}, hits)
+	markRunningWithEnv(t, ex, "ollama", []string{"/opt/ollama", "serve"},
+		[]string{"PATH=/usr/bin", "OLLAMA_NUM_PARALLEL=3"})
+
+	sample, err := ex.readEngineCapacity(context.Background(), "ollama", 8123, false)
+	require.NoError(t, err)
+	require.Equal(t, map[string]int{"/api/tags": 1, "/api/ps": 1}, hits,
+		"the declaration comes from the process record, never from a new HTTP read")
+
+	// The loaded rows keep the engine's own figure.
+	for _, name := range []string{"qwen2.5-coder:0.5b", "llama3.2:1b"} {
+		row := sample.Models[name]
+		require.True(t, row.Loaded, "%s is resident", name)
+		requireReported(t, "Models["+name+"].SlotsShare (the runners' figure outranks the declaration)", row.SlotsShare, 4)
+		require.Equal(t, noderec.SlotsSourceRunnerArgv, row.SlotsSource,
+			"a stated engine figure keeps its own tag")
+	}
+
+	// The cold row takes the declared figure, tagged where it came from.
+	cold := sample.Models["gemma:3b"]
+	require.False(t, cold.Loaded, "absent from /api/ps, the model is not resident")
+	requireReported(t, "Models[gemma:3b].SlotsShare (the operator's declaration)", cold.SlotsShare, 3)
+	require.Equal(t, noderec.SlotsSourceLaunchEnv, cold.SlotsSource,
+		"the declared figure is tagged launch-env")
+}
+
+// Rung 2's falsifier, per the vendor FAQ's own semantics: a recorded
+// OLLAMA_NUM_PARALLEL of zero, less, or unparseable is not a declaration the
+// engine honors, so it is treated as UNSET and the rows behave exactly like an
+// engine launched with no declaration. The one debug line that says so names
+// the engine and the key — never the value.
+func TestReadOllamaCapacity_DeclaredEnvZeroOrGarbageIsUnset(t *testing.T) {
+	old := supervisedRunnerArgvs
+	t.Cleanup(func() { supervisedRunnerArgvs = old })
+	supervisedRunnerArgvs = func(_ *Executor, _ string) ([][]string, bool) {
+		return nil, false // rung 1 silent: only the declaration is in play
+	}
+
+	cases := []struct {
+		name  string
+		value string
+	}{
+		{name: "zero", value: "0"},
+		{name: "negative", value: "-2"},
+		{name: "unparseable garbage", value: "four"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name+" behaves exactly like unset", func(t *testing.T) {
+			ex := llamaTestExecutor(t, "ollama")
+			ex.client = capacityTransport(t, map[string]capacityRoute{
+				"/api/tags": ok(`{"models":[` +
+					`{"name":"qwen2.5-coder:0.5b","model":"qwen2.5-coder:0.5b","details":{"context_length":32768}},` +
+					`{"name":"gemma:3b","model":"gemma:3b","details":{"context_length":8192}}` +
+					`]}`),
+				"/api/ps": ok(`{"models":[` +
+					`{"name":"qwen2.5-coder:0.5b","model":"qwen2.5-coder:0.5b","context_length":8192,"runner":"llamacpp"}` +
+					`]}`),
+			}, nil)
+			markRunningWithEnv(t, ex, "ollama", []string{"/opt/ollama", "serve"},
+				[]string{"OLLAMA_NUM_PARALLEL=" + tc.value})
+
+			captured := &captureDebug{}
+			previousLogger := slog.Default()
+			slog.SetDefault(slog.New(captured))
+			t.Cleanup(func() { slog.SetDefault(previousLogger) })
+
+			sample, err := ex.readEngineCapacity(context.Background(), "ollama", 8123, false)
+			require.NoError(t, err)
+
+			for name, row := range sample.Models {
+				requireUnknown(t, "Models["+name+"].SlotsShare (an unusable declaration is no declaration)", row.SlotsShare)
+				require.Empty(t, row.SlotsSource, "an unstated row carries no source tag")
+			}
+
+			// The unusable value is announced, never published: exactly one
+			// debug line, naming the engine and the key, and that line does
+			// not carry the value.
+			announcements := captured.matching("treated as unset")
+			require.Len(t, announcements, 1,
+				"exactly one debug line announces the unusable declaration, got: %v", captured.recs)
+			require.Contains(t, announcements[0], "engine=ollama",
+				"the announcement names the engine")
+			require.NotContains(t, announcements[0], tc.value,
+				"the announcement never carries the declared value")
+
+			// The garbage case, pinned by the brief: no line anywhere in the
+			// buffer carries the value. ("0" is exempt from the whole-buffer
+			// scan only because the rung-1 line's own "runners=0" contains
+			// it; the announcement scan above already pins the one line this
+			// rung could say.)
+			if tc.value != "0" {
+				for _, rec := range captured.recs {
+					require.NotContains(t, rec, tc.value,
+						"no log line may carry the declared value, got: %v", captured.recs)
+				}
+			}
+		})
+	}
+}
+
+// Rung 3: the derived default, and its gates. A model whose last readable
+// /api/ps sweep stated runner "llamacpp" and that is NOT resident now derives
+// slots 1, tagged derived-default — the only non-stated number this reader
+// emits. A model that never appeared loaded derives nothing (after a restart
+// the cache is empty, and nothing is derived for the same honest reason), a
+// model last seen under any other runner — mlx above all — never derives, and
+// a resident row never derives: the rung is for unloaded rows, where the
+// engine has no present figure to state.
+func TestReadOllamaCapacity_DerivedDefaultOnlyForStatedLlamaCppRunner(t *testing.T) {
+	old := supervisedRunnerArgvs
+	t.Cleanup(func() { supervisedRunnerArgvs = old })
+	supervisedRunnerArgvs = func(_ *Executor, _ string) ([][]string, bool) {
+		return nil, false // rung 1 silent: the runner cache is the only fact in play
+	}
+
+	ex := llamaTestExecutor(t, "ollama")
+	markRunning(t, ex, "ollama", nil)
+
+	tags := `{"models":[` +
+		`{"name":"qwen2.5-coder:0.5b","model":"qwen2.5-coder:0.5b","details":{"context_length":32768}},` +
+		`{"name":"llama3.2:1b","model":"llama3.2:1b","details":{"context_length":4096}},` +
+		`{"name":"gemma:3b","model":"gemma:3b","details":{"context_length":8192}}` +
+		`]}`
+
+	// The earlier sweep: two of the three models are resident, each stating
+	// its runner kind.
+	ex.client = capacityTransport(t, map[string]capacityRoute{
+		"/api/tags": ok(tags),
+		"/api/ps": ok(`{"models":[` +
+			`{"name":"qwen2.5-coder:0.5b","model":"qwen2.5-coder:0.5b","context_length":8192,"runner":"llamacpp"},` +
+			`{"name":"llama3.2:1b","model":"llama3.2:1b","context_length":4096,"runner":"mlx"}` +
+			`]}`),
+	}, nil)
+	first, err := ex.readEngineCapacity(context.Background(), "ollama", 8123, false)
+	require.NoError(t, err)
+	loaded := first.Models["qwen2.5-coder:0.5b"]
+	require.True(t, loaded.Loaded, "the first sweep sees the model resident")
+	requireUnknown(t, "the resident llamacpp model states nothing itself (rung 1 silent; the derived rung is unloaded-only)", loaded.SlotsShare)
+	require.Empty(t, loaded.SlotsSource)
+
+	// The later sweep: nothing is resident anymore.
+	ex.client = capacityTransport(t, map[string]capacityRoute{
+		"/api/tags": ok(tags),
+		"/api/ps":   ok(`{"models":[]}`),
+	}, nil)
+	sample, err := ex.readEngineCapacity(context.Background(), "ollama", 8123, false)
+	require.NoError(t, err)
+
+	derived := sample.Models["qwen2.5-coder:0.5b"]
+	require.False(t, derived.Loaded, "the model is cold again")
+	requireReported(t, "Models[qwen2.5-coder:0.5b].SlotsShare (last stated llamacpp, derived default)", derived.SlotsShare, 1)
+	require.Equal(t, noderec.SlotsSourceDerivedDefault, derived.SlotsSource,
+		"the derived figure carries its falsifiable tag")
+
+	mlx := sample.Models["llama3.2:1b"]
+	require.False(t, mlx.Loaded)
+	requireUnknown(t, "Models[llama3.2:1b].SlotsShare (last stated mlx: never derived)", mlx.SlotsShare)
+	require.Empty(t, mlx.SlotsSource, "a never-derived row carries no source tag")
+
+	never := sample.Models["gemma:3b"]
+	require.False(t, never.Loaded)
+	requireUnknown(t, "Models[gemma:3b].SlotsShare (never appeared loaded: nothing stated, nothing derived)", never.SlotsShare)
+	require.Empty(t, never.SlotsSource, "a never-derived row carries no source tag")
+}
+
+// The runner cache is pruned to the current /api/tags listing every sweep:
+// the tags listing is the row list's only source, so a model the inventory no
+// longer lists has no row for its cached runner kind to state slots for. A
+// model absent from the listing loses its entry; a listed model keeps the
+// kind this sweep stated. The residency row itself survives — pruning the
+// memory never prunes the reader's answer.
+func TestReadOllamaCapacity_RunnerCachePrunedToListing(t *testing.T) {
+	old := supervisedRunnerArgvs
+	t.Cleanup(func() { supervisedRunnerArgvs = old })
+	supervisedRunnerArgvs = func(_ *Executor, _ string) ([][]string, bool) {
+		return nil, false
+	}
+
+	ex := llamaTestExecutor(t, "ollama")
+	markRunning(t, ex, "ollama", nil)
+	ex.client = capacityTransport(t, map[string]capacityRoute{
+		"/api/tags": ok(`{"models":[{"name":"llama3.2:1b","model":"llama3.2:1b","details":{"context_length":4096}}]}`),
+		"/api/ps": ok(`{"models":[` +
+			`{"name":"llama3.2:1b","model":"llama3.2:1b","context_length":4096,"runner":"llamacpp"},` +
+			`{"name":"ghost-model:latest","model":"ghost-model:latest","context_length":4096,"runner":"llamacpp"}` +
+			`]}`),
+	}, nil)
+
+	sample, err := ex.readEngineCapacity(context.Background(), "ollama", 8123, false)
+	require.NoError(t, err)
+	require.Contains(t, sample.Models, "ghost-model:latest",
+		"the residency row survives; only the cache is pruned")
+
+	require.Equal(t, "llamacpp", ex.lastStatedOllamaRunner("llama3.2:1b"),
+		"the listed model keeps the kind this sweep stated")
+	require.Empty(t, ex.lastStatedOllamaRunner("ghost-model:latest"),
+		"a model absent from the tags listing loses its cache entry")
+}
+
+func TestLaunchEnvIfOurs_NilProcIsFalse(t *testing.T) {
+	ex := llamaTestExecutor(t, "ollama")
+	markRunning(t, ex, "ollama", nil) // running, but no process handle: no launch record
+
+	value, ok := ex.launchEnvIfOurs("ollama", "OLLAMA_NUM_PARALLEL")
+	require.False(t, ok, "a running engine with no process record states no launch environment")
+	require.Empty(t, value)
+
+	// The state error is the same no: an engine the Executor does not know.
+	value, ok = ex.launchEnvIfOurs("no-such-engine", "OLLAMA_NUM_PARALLEL")
+	require.False(t, ok)
+	require.Empty(t, value)
+}
+
+// The positive round-trip, mirroring launchArgsIfOurs's contract: the value
+// comes back raw, exactly as recorded on PAIR's own launch. A duplicate key
+// resolves last-wins — the way os/exec delivers the environment to the child
+// — and a key the launch never set is no statement, never an empty one.
+func TestLaunchEnvIfOurs_ReturnsTheRememberedEnvValue(t *testing.T) {
+	ex := llamaTestExecutor(t, "ollama")
+	markRunningWithEnv(t, ex, "ollama", []string{"/opt/ollama", "serve"},
+		[]string{"PATH=/usr/bin", "OLLAMA_NUM_PARALLEL=3", "OLLAMA_HOST=127.0.0.1:11434", "OLLAMA_NUM_PARALLEL=5"})
+
+	value, ok := ex.launchEnvIfOurs("ollama", "OLLAMA_NUM_PARALLEL")
+	require.True(t, ok)
+	require.Equal(t, "5", value, "a duplicate key resolves last-wins, as os/exec delivers it")
+
+	value, ok = ex.launchEnvIfOurs("ollama", "OLLAMA_HOST")
+	require.True(t, ok)
+	require.Equal(t, "127.0.0.1:11434", value)
+
+	value, ok = ex.launchEnvIfOurs("ollama", "OLLAMA_MAX_LOADED_MODELS")
+	require.False(t, ok, "a key the launch never set states nothing")
+	require.Empty(t, value)
 }
 
 // TestReadEngineCapacity_ReadsTheFakeEngineServingItsRecordedRouterShape drives

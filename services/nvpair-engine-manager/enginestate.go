@@ -312,6 +312,34 @@ func (e *Executor) launchArgsIfOurs(engine string) ([]string, bool) {
 	return slices.Clone(st.proc.cmd.Args), true
 }
 
+// launchEnvIfOurs returns the value of one remembered launch-environment
+// entry of PAIR's own launch of this engine, if there is one. The guard is
+// launchArgsIfOurs's exactly: only while st.proc != nil is the environment a
+// record of a command PAIR itself wrote, which is exactly when an operator
+// declaration through the launch settings is honest evidence of what the
+// engine was launched with. The value comes back raw — parsing is the call
+// site's — and a duplicate key resolves last-wins, the way os/exec delivers
+// the environment to the child.
+func (e *Executor) launchEnvIfOurs(engine, key string) (string, bool) {
+	st, err := e.state(engine)
+	if err != nil {
+		return "", false
+	}
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if st.proc == nil {
+		return "", false
+	}
+	value, found := "", false
+	for _, entry := range st.proc.cmd.Env {
+		name, v, ok := strings.Cut(entry, "=")
+		if ok && name == key {
+			value, found = v, true
+		}
+	}
+	return value, found
+}
+
 func intPtr(v int) *int { return &v }
 
 // boolPtr states a reported boolean fact. A nil *bool is never a reported false,

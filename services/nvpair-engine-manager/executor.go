@@ -238,6 +238,19 @@ type Executor struct {
 	// capacityMu.
 	capacityRowsMu sync.Mutex
 	capacityRows   map[string]map[string]capacityRow
+	// ollamaRunners holds, per model, the runner kind the engine last stated
+	// for it on a readable /api/ps row ("llamacpp", "mlx", ...). The Ollama
+	// reader's derived-default rung may state slots only for a model this
+	// cache last stated as llamacpp and that is not resident now; a model
+	// that never appeared loaded — or whose last stated runner was anything
+	// else — derives nothing, and after a restart the cache is empty, so
+	// nothing is derived until a load states it again. Executor state under
+	// its own leaf mutex (never taken under an engine's mu or the opMu, like
+	// capacityMu): the capacity reader updates it from every readable ps
+	// sweep, pruned to that sweep's /api/tags listing. See
+	// enginestate_ollama.go.
+	ollamaRunnersMu sync.Mutex
+	ollamaRunners   map[string]string
 	// capacityPollInterval is the cadence of the capacity watch
 	// (loadedwatch.go). It is deliberately its own field rather than a second
 	// reading of loadedPollInterval: --loaded-poll-sec tunes the residency
