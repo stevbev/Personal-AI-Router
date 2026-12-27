@@ -69,7 +69,10 @@ type capacityDoc struct {
 }
 
 // capacityModel is one model as the fleet states it: the cluster rollup
-// across every owner, then each owner's own node row.
+// across every owner, then each owner's own node row. Name is the engine's
+// normalized identifier — Ollama rows spelling one model "llama3" and
+// "llama3:latest" share this entry — and it is the token the cursor pages
+// over and the model filter matches.
 type capacityModel struct {
 	Name    string            `json:"model"`
 	Cluster capacityCluster   `json:"cluster"`
@@ -141,8 +144,8 @@ func capacityProvenance(engine string, row noderec.ModelEntry, peak int) string 
 		}
 		return capacityProvenanceEngineStated
 	case engines.NameLMStudio:
-		// LM Studio's only slot source is the engine itself, so provenance
-		// needs no tag (ruling R64).
+		// LM Studio's only slot source is the engine itself (ruling R64's
+		// decode), so a stated figure needs no tag to be engine-stated.
 		return capacityProvenanceEngineStated
 	case engines.NameVLLM:
 		// vLLM slots come from the operator's launch flags, not from the
