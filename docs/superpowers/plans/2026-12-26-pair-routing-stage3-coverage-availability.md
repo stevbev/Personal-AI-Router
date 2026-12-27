@@ -304,3 +304,19 @@ the soak's later hours is compatible — same ports except the 11436 note;
 (d) fleet-side `vl` advertising: TXT proves `vl=8000`, mixed-fleet vLLM
 rows ride the same fixed seams and will show up in fleet snapshots.
 
+
+**Step 6 — signed off (2026-12-27 06:07 UTC).** The recorder delivered 5 of 5
+hourly ticks from the soak-in start (02:07, 03:07, 04:07, 05:07, 06:07 UTC —
+a four-hour span, no gaps; `state.json` cadence current). The closing tick
+carries the post-fix truths at every seam: llamacpp `4 / 0`, ollama `2 / 0`
+(launch-env rung), LM Studio `null / 1` ×2 (honest unknowns), vLLM `32 / 0`;
+snapshot volume on cadence. Disclosure: the window overlapped block 2A's
+planned connection-close spike at 05:00–05:12 UTC (long generations on three
+engines, plus a disclosed ~1700-probe pacing flood on the ollama facade) —
+the recorder took real load without missing a tick, which is soak evidence
+rather than contamination. Open item (b) resolves: the derived rung is
+already live (its falsifier was verified end-to-end in the fix round,
+`99d13e4b`), and the soak required no further change. Items (c)/(d) stand as
+written. **Block one — stages 1–2 plus the coverage verification pass — is
+verification-complete;** the branch's longer soak continues as the PR's
+acceptance gate.
