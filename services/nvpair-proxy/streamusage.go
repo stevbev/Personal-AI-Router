@@ -120,25 +120,6 @@ type usageObservation struct {
 	CachedTokens     *int
 }
 
-// noteRequestUsage is the seam Task 4 wires into the observation emitter
-// (spec §6.6: observations flow proxy → broker → scheduler). It is called at
-// most once per completed stream, from the response-copy goroutine, the
-// moment the terminal usage record is parsed.
-//
-// The attempt identity is the point of the signature (ruling R2A-1):
-// concurrent requests share an (engine, nodeID, model) triple, so the hook
-// must not fan in by the triple alone. The per-attempt usageObserver mints a
-// process-unique attempt id at the attempt site and carries it here; Task 4
-// binds it to the per-request accumulator. The peer-ingress path passes an
-// empty nodeID: that process does not know its own cluster node id (see
-// observePeerUsage in ingress.go), and Task 4 decides what an unattributed
-// observation is worth.
-//
-// Deliberately empty in Task 3: the injection, the strip-back, and the
-// parsing land here first; the emitter and its exclusions list are Task 4.
-func (p *Proxy) noteRequestUsage(attemptID uint64, engine, nodeID, model string, usage usageObservation) {
-}
-
 // usageObserver builds the per-attempt tail parser for one response stream.
 // The returned parser is single-use and belongs to exactly one attempt: a
 // failed-over attempt's parser simply never fires, and the committed

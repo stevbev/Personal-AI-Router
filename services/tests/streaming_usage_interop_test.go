@@ -33,6 +33,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"nvpair-shared/jsonrpc"
 )
 
 const streamingUsageModel = "stream-usage-m1"
@@ -118,8 +120,10 @@ func streamingUsageEngine(t *testing.T) (*httptest.Server, func() (string, int64
 
 // startUsageProxy starts the real proxy binary (with the given arguments) and
 // brings up an Ollama facade on a free port, with one manual node pointing at
-// the fake engine on enginePort. It returns the facade's port.
-func startUsageProxy(t *testing.T, enginePort int, args ...string) int {
+// the fake engine on enginePort. It returns the facade's port and the proxy's
+// notification stream — the stdio link a broker would be reading, which is
+// where a completed request's scheduler:observation shows up.
+func startUsageProxy(t *testing.T, enginePort int, args ...string) (int, <-chan jsonrpc.Message) {
 	t.Helper()
 	cmd := exec.Command(proxyBin, args...)
 	stdin, err := cmd.StdinPipe()
@@ -160,7 +164,7 @@ func startUsageProxy(t *testing.T, enginePort int, args ...string) int {
 		},
 	})
 	waitForResponse(t, msgs, 15*time.Second)
-	return port
+	return port, msgs
 }
 
 // postStreamingUsage sends one streaming chat-completion request to the
@@ -223,7 +227,7 @@ func TestStreamingUsage_InjectedUsageTailIsStrippedBackBeforeTheClient(t *testin
 		t.Skip("spawns the real proxy binary and binds a live facade port; skipped under -short")
 	}
 	engine, captured := streamingUsageEngine(t)
-	facadePort := startUsageProxy(t, portOfURL(t, engine.URL))
+	facadePort, _ := startUsageProxy(t, portOfURL(t, engine.URL))
 
 	clientBody := fmt.Sprintf(`{"model":%q,"messages":[{"role":"user","content":"hi"}],"stream":true}`, streamingUsageModel)
 	got := postStreamingUsage(t, facadePort, clientBody)
@@ -245,7 +249,7 @@ func TestStreamingUsage_NoInjectionFlag_ForwardsTheRequestUninjected(t *testing.
 		t.Skip("spawns the real proxy binary and binds a live facade port; skipped under -short")
 	}
 	engine, captured := streamingUsageEngine(t)
-	facadePort := startUsageProxy(t, portOfURL(t, engine.URL), "--no-usage-injection")
+	facadePort, _ := startUsageProxy(t, portOfURL(t, engine.URL), "--no-usage-injection")
 
 	clientBody := fmt.Sprintf(`{"model":%q,"messages":[{"role":"user","content":"hi"}],"stream":true}`, streamingUsageModel)
 	got := postStreamingUsage(t, facadePort, clientBody)
@@ -264,7 +268,7 @@ func TestStreamingUsage_ClientSetStreamOptions_IsForwardedVerbatimAndNotStripped
 		t.Skip("spawns the real proxy binary and binds a live facade port; skipped under -short")
 	}
 	engine, captured := streamingUsageEngine(t)
-	facadePort := startUsageProxy(t, portOfURL(t, engine.URL))
+	facadePort, _ := startUsageProxy(t, portOfURL(t, engine.URL))
 
 	// The client asked for usage itself: the proxy must not override that in
 	// either direction, and the usage chunk the engine grew in response
@@ -285,7 +289,7 @@ func TestStreamingUsage_StreamArrivesLiveWhileTheTailIsWithheld(t *testing.T) {
 	// must reach the client while the engine is still generating, or the
 	// filter has turned streaming into buffering.
 	engine, written, release := streamingUsageGatedEngine(t, true)
-	facadePort := startUsageProxy(t, portOfURL(t, engine.URL))
+	facadePort, _ := startUsageProxy(t, portOfURL(t, engine.URL))
 
 	client := &http.Client{Timeout: 15 * time.Second}
 	t.Cleanup(client.CloseIdleConnections)

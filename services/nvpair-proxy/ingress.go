@@ -179,7 +179,7 @@ func (f *facade) handleClusterIngress(w http.ResponseWriter, r *http.Request) {
 		proxy := f.newLocalReverseProxy(target)
 		copy := r.Clone(r.Context())
 		copy.URL.Host = target.Host
-		proxy.Transport = f.requestTransport(proxy.Transport, copy, model)
+		proxy.Transport = f.requestTransport(proxy.Transport, copy, model, nil)
 		f.observePeerUsage(proxy, f.profile.usageDialect(r.Method, r.URL.Path, bodyRequestsStream(body)), model)
 		proxy.ServeHTTP(w, r)
 		return
@@ -198,9 +198,14 @@ func (f *facade) handleClusterIngress(w http.ResponseWriter, r *http.Request) {
 // filter still needs to parse and take back, and a tail the engine grew on
 // its own belongs to the client either way.
 //
-// The node id passed to the observer is empty: this process does not know its
-// own cluster node id, and inventing one would misattribute the observation.
-// Task 4's emitter decides what an unattributed observation is worth.
+// Ruling R2A-7: the ingress path parses usage and never reports an observation.
+// This process did not dispatch the request, so the (engine, node, model)
+// concurrency this proxy's ledger tracks says nothing about it, and the node id
+// passed to the observer is empty because the process does not know its own
+// cluster node id — inventing one would misattribute the sample. It still parses
+// because the same filter code serves the streaming paths, and a parsed record
+// with no registered attempt is dropped at the seam (see
+// Proxy.noteRequestUsage).
 func (f *facade) observePeerUsage(proxy *httputil.ReverseProxy, dialect usageDialect, model string) {
 	if dialect == usageDialectNone {
 		return

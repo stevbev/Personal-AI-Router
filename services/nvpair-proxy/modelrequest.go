@@ -15,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
 // modelRequestGate admits concurrent requests for one model, with FIFO groups
@@ -264,21 +265,73 @@ func (p *Proxy) handleModelPrepared(msg *Message) bool {
 
 // prepareModelTransport holds admission until the entire response body is
 // consumed or closed, including streaming responses and failed forwards.
+// modelPreparationProbe records what one attempt's model-preparation span did,
+// so the estimator's cold-load exclusion (P-B6) can be answered from the span
+// that actually paid the load rather than guessed from timings around it. The
+// proxy has no engine-side load_duration to read — no shipped surface states it
+// on a stream — so this is what `load_duration` means here: how long this
+// request waited for the model to be resident before it was forwarded.
+type modelPreparationProbe struct {
+	// ran says the attempt went through a load-on-request preparation, which is
+	// the only case whose generation is worth comparing later. A request the
+	// facade never prepared — remote dispatch, or an engine with no load-on-
+	// request backend — has no evidence of a swap either way.
+	ran bool
+	// cold says the model was not already prepared when this attempt asked, so
+	// the attempt paid, or waited behind, a model load.
+	cold bool
+	// waited is how long that took: the model gate plus the preparation relay.
+	waited time.Duration
+	// generation is the facade's model-preparation generation at the moment the
+	// probe ran. A different generation when the request ends means the prepared
+	// model was invalidated during the request — P-B6's model swap.
+	generation uint64
+}
+
+// swapped reports whether the facade invalidated its prepared model after this
+// attempt's preparation. The generation moves on every invalidation — a
+// lifecycle-only inventory update, an engine restart, a backend change, a
+// transport failure the relay saw — and each of those means the request was
+// measured against a residency picture that no longer holds.
+func (probe *modelPreparationProbe) swapped(f *facade) bool {
+	return probe.ran && f.modelPreparationGeneration() != probe.generation
+}
+
+// prepareModelTransport holds admission until the entire response body is
+// consumed or closed, including streaming responses and failed forwards.
 type prepareModelTransport struct {
 	next            http.RoundTripper
 	facade          *facade
 	model           string
 	skipPreparation bool
+	// probe records what this attempt's preparation did, for the estimator.
+	// Nil on the peer-ingress path, which parses usage but never reports an
+	// observation of its own (ruling R2A-7).
+	probe *modelPreparationProbe
 }
 
 func (t prepareModelTransport) RoundTrip(request *http.Request) (*http.Response, error) {
 	ctx, cancel := context.WithTimeout(request.Context(), modelrequest.Budget)
 	defer cancel()
+	// The whole wait for the model is what the request's first token paid for,
+	// gate and load together, so it is what the probe measures.
+	admitted := time.Now()
 	release, err := t.facade.modelGate.acquire(ctx, t.model)
 	if err != nil {
 		return nil, err
 	}
 	if !t.skipPreparation {
+		if t.probe != nil {
+			// What the engine believed about residency, taken before this
+			// request could change it: a model that was not already prepared is
+			// one this attempt paid, or waited behind, a load for.
+			relay := &t.facade.modelRequests
+			relay.mu.Lock()
+			t.probe.ran = true
+			t.probe.cold = relay.preparedModel != t.model
+			t.probe.generation = relay.generation
+			relay.mu.Unlock()
+		}
 		if err := t.facade.prepareRequestedModel(ctx, t.model); err != nil {
 			release()
 			var failure modelPreparationFailure
@@ -295,6 +348,9 @@ func (t prepareModelTransport) RoundTrip(request *http.Request) (*http.Response,
 			}
 			return &http.Response{StatusCode: status, Header: http.Header{"Content-Type": []string{"application/json"}}, Body: io.NopCloser(strings.NewReader(string(body))), Request: request}, nil
 		}
+	}
+	if t.probe != nil {
+		t.probe.waited = time.Since(admitted)
 	}
 	response, err := t.next.RoundTrip(request)
 	if err != nil {
@@ -323,7 +379,7 @@ func (b *modelResponseBody) Read(p []byte) (int, error) {
 }
 func (b *modelResponseBody) Close() error { defer b.release(); return b.ReadCloser.Close() }
 
-func (f *facade) requestTransport(next http.RoundTripper, r *http.Request, model string) http.RoundTripper {
+func (f *facade) requestTransport(next http.RoundTripper, r *http.Request, model string, probe *modelPreparationProbe) http.RoundTripper {
 	if !f.profile.LoadOnRequest || model == "" || !isInferenceRequest(f.profile, r.Method, r.URL.Path) {
 		return next
 	}
@@ -339,15 +395,26 @@ func (f *facade) requestTransport(next http.RoundTripper, r *http.Request, model
 	// Native requests still hold the model until their responses finish, even
 	// when their origin or content type forbids automatic model preparation.
 	skipPreparation := len(r.Header.Values("Origin")) != 0 || err != nil || contentType != "application/json"
-	return prepareModelTransport{next: next, facade: f, model: model, skipPreparation: skipPreparation}
+	return prepareModelTransport{next: next, facade: f, model: model, skipPreparation: skipPreparation, probe: probe}
 }
 
-func (f *facade) requestTransportForCandidate(c candidate, r *http.Request, model string) http.RoundTripper {
+// modelPreparationGeneration reports the facade's model-preparation generation:
+// it moves whenever the prepared model is invalidated, which is the fact the
+// estimator's model-swap exclusion reads. An invalidated generation is not a
+// statement about which model is loaded — it says the loaded-model picture the
+// in-flight requests were admitted under no longer holds.
+func (f *facade) modelPreparationGeneration() uint64 {
+	f.modelRequests.mu.Lock()
+	defer f.modelRequests.mu.Unlock()
+	return f.modelRequests.generation
+}
+
+func (f *facade) requestTransportForCandidate(c candidate, r *http.Request, model string, probe *modelPreparationProbe) http.RoundTripper {
 	next := http.RoundTripper(f.host.candidateTransport(c))
 	copy := r.Clone(r.Context())
 	copy.URL.Scheme = c.url.Scheme
 	copy.URL.Host = c.url.Host
-	return f.requestTransport(next, copy, model)
+	return f.requestTransport(next, copy, model, probe)
 }
 
 type modelPreparationFailure struct {

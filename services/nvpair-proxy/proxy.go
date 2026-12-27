@@ -459,6 +459,16 @@ type Proxy struct {
 	// forever.
 	pairTouch map[dispatchPair]time.Time
 
+	// observing holds the in-flight requests whose completion may become an
+	// estimator observation, keyed by the attempt id their usage tail carries
+	// (see observation.go). A record exists only between an attempt's commit and
+	// its request's finalize, so its size is bounded by this proxy's in-flight
+	// requests, and reapLedgers sweeps any record whose request span never came
+	// back. It shares priorityMu with the pairInFlight ledger it samples, which
+	// is what lets a concurrency fold land in the same critical section as the
+	// count change it measures.
+	observing map[uint64]*requestObservation
+
 	// appliedPriorityAt is when appliedPriorityGeneration was applied, so a
 	// reader can tell a stale dump from a fresh one. Written and read under
 	// priorityMu.
@@ -1421,19 +1431,49 @@ func (f *facade) handleHTTP(w http.ResponseWriter, r *http.Request) {
 	if isInf && model != "" {
 		candidates, held = p.reserveCandidate(f, model, candidates)
 	}
+	// obs is this request's estimator record, opened at the commit point of the
+	// attempt that serves it and closed in the finalize defer below. It stays nil
+	// for everything the estimator cannot measure: not inference, no model named,
+	// or a route whose token usage this proxy cannot read (observation.go).
+	//
+	// movedAfterCommit records that this request's capacity claim relocated while
+	// its stream was live — P-B6's reservation move. coldRow records that the
+	// serving node's own capacity row said the model was not resident when this
+	// request resolved, which is a load the request paid. prep records the same
+	// fact for a local load-on-request engine, from the preparation span.
+	// spannedMoreThanOneDispatch says the attempt span covered a failover or a
+	// retry round, which is what makes wall and ttfb describe two nodes at once.
+	var (
+		obs                        *requestObservation
+		movedAfterCommit           bool
+		coldRow                    bool
+		prep                       modelPreparationProbe
+		spannedMoreThanOneDispatch bool
+	)
+
 	// Released exactly once, whichever way the request ends: normal unwind,
 	// client disconnect, or an early return below. Without this a node stays
 	// counted as loaded until the next scheduler snapshot, so a steady trickle
 	// of short requests makes it look busier than it is and drives dispatch
 	// away from it.
-	//
+
 	// Both accessors release resMu by defer. The release itself runs from a
 	// defer, so a resMu stranded by a panic in the move would deadlock this
 	// request against its own cleanup.
 	moveHeld := func(nodeID string) {
 		resMu.Lock()
 		defer resMu.Unlock()
+		claimBefore := held
 		held = p.moveReservation(held, nodeID)
+		// A claim that lands on a node other than the one serving the committed
+		// stream invalidates the concurrency window that stream is measuring:
+		// the ledger cell the sample was read from is no longer the cell the
+		// request lives in. An unheld reservation (no scheduler ceiling to claim)
+		// is not a move, and a move only relocates a claim that was actually
+		// held, so both tests are needed.
+		if obs != nil && claimBefore.held && held.nodeID != obs.nodeID {
+			movedAfterCommit = true
+		}
 	}
 	defer func() {
 		resMu.Lock()
@@ -1719,6 +1759,23 @@ func (f *facade) handleHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 
+		// The estimator sample (spec §6.6): one notification for a clean
+		// completion, and nothing at all for anything else. Reported before the
+		// abort is re-raised below, because a mid-copy abort IS a truncated
+		// response and this is the only place that gets to say so. Every input
+		// to an exclusion comes from the span that earned it: the dispatch
+		// loop's count, the reservation's moves, the model-preparation probe,
+		// and the outcome classified by the lines just above.
+		p.reportObservation(f, obs, observationOutcome{
+			failed: reportErr != "" || finalStatus >= http.StatusBadRequest ||
+				r.Context().Err() != nil || (committedSC != nil && committedSC.wroteErr != nil),
+			failover: spannedMoreThanOneDispatch,
+			moved:    movedAfterCommit,
+			cold:     prep.cold || coldRow,
+			load:     prep.waited,
+			swapped:  prep.swapped(f),
+		}, time.Now())
+
 		if aborted != nil {
 			// Preserve ReverseProxy's contract with http.Server, which recovers
 			// ErrAbortHandler silently and closes the connection. Swallowing it
@@ -1943,6 +2000,11 @@ func (f *facade) handleHTTP(w http.ResponseWriter, r *http.Request) {
 			break
 		}
 		dispatches++
+		// The finalize defer below reports this request's estimator sample, and it
+		// runs before `dispatches` is in scope, so the count it needs is carried
+		// here: more than one dispatch means the attempt span covered a failover
+		// or a retry round.
+		spannedMoreThanOneDispatch = dispatches > 1
 		// The node under inspection for this request's exhaustion answer:
 		// set at dispatch, so even a dial failure counts as having been
 		// read.
@@ -2045,12 +2107,20 @@ func (f *facade) handleHTTP(w http.ResponseWriter, r *http.Request) {
 		// The usage observer is per-attempt and carries a process-unique
 		// attempt id (ruling R2A-1): concurrent requests share an
 		// (engine, node, model) triple, so the observation seam must not fan
-		// in by the triple alone. Task 4 binds the id to its per-request
-		// accumulator; an attempt that never commits simply never fires.
+		// in by the triple alone. That id also keys the estimator record this
+		// attempt's commit opens, so the token counts the parser reads and the
+		// window they were counted over cannot come apart. An attempt that never
+		// commits opens no record, and its id is never seen again.
 		var usageParser *usageTailParser
+		var usageAttemptID uint64
 		if dialect != usageDialectNone {
-			usageParser = p.usageObserver(dialect, f.profile.Name, cand.id, model, p.nextUsageAttemptID.Add(1))
+			usageAttemptID = p.nextUsageAttemptID.Add(1)
+			usageParser = p.usageObserver(dialect, f.profile.Name, cand.id, model, usageAttemptID)
 		}
+		// One probe per attempt: it records what this attempt's model-preparation
+		// span did, which the finalize path reads to decide the cold-load
+		// exclusion. Only the attempt that commits is ever reported on.
+		prep = modelPreparationProbe{}
 		retry := false
 		sc := &statusCapture{ResponseWriter: w, status: http.StatusOK, idle: idleClientWriteTimeout}
 
@@ -2062,7 +2132,7 @@ func (f *facade) handleHTTP(w http.ResponseWriter, r *http.Request) {
 			},
 			// A remote cluster peer is dialed over mTLS (per-peer pinned config);
 			// self/manual candidates use the plain transport. See candidateTransport.
-			Transport: f.requestTransportForCandidate(cand, r, model),
+			Transport: f.requestTransportForCandidate(cand, r, model, &prep),
 			// ModifyResponse fires when the upstream's status line + headers
 			// have arrived but before the body streams. That's both the retry
 			// decision point and, on commit, the time-to-first-byte boundary.
@@ -2145,7 +2215,31 @@ func (f *facade) handleHTTP(w http.ResponseWriter, r *http.Request) {
 					resp.Body = &usageTail{rc: resp.Body, parser: usageParser, strip: usageInjected}
 				}
 				// Committing to this candidate — body stream is about to begin.
-				ttfbMs = time.Since(start).Milliseconds()
+				commitAt := time.Now()
+				ttfbMs = commitAt.Sub(start).Milliseconds()
+				// The estimator record opens at that same instant (spec §6.6), bound
+				// to this attempt's id, so the counts its stream reports and the
+				// window they were counted over cannot come apart (ruling R2A-1).
+				// Only inference with a named model is measured: that is the only
+				// request with a concurrency cell in the dispatch ledger and a key
+				// the scheduler can fold a sample under.
+				if usageParser != nil && isInf && model != "" {
+					// A previous attempt of this request opened a record that its
+					// stream will never report on. Retire it before opening this one:
+					// the request is excluded from reporting anyway (more than one
+					// dispatch), and a record nobody closes only waits for the sweep.
+					if obs != nil {
+						p.abandonObservation(obs.attemptID)
+					}
+					obs = p.startObservation(usageAttemptID, f.profile.Name, cand.id, model, start, commitAt)
+					// The node's own row states whether the model was resident when
+					// this request resolved. A cold row is a load this request paid,
+					// whether or not the local preparation span saw it — a remote
+					// node's load is visible only through its row.
+					if row, found := capacityModelRow(f.profile, cand.node, model); found && !row.Loaded {
+						coldRow = true
+					}
+				}
 				// The first-content sample that feeds the silence bound and the
 				// Retry-After computations: this commit is the only place a real
 				// TTFB exists. Inference and model-named only — the same gate the
@@ -3337,6 +3431,9 @@ func (p *Proxy) notePairDispatchLocked(engine, nodeID, model string) {
 	if p.pairInFlight[key] > p.observedPeakPair[key] {
 		p.observedPeakPair[key] = p.pairInFlight[key]
 	}
+	// The count just moved, so every live observation of this cell folds what it
+	// measured at the old count and re-stamps at the new one (observation.go).
+	p.shiftPairLocked(key, 1, time.Now())
 }
 
 // stampPairTouchLocked records that key's ledgers were written at now, which
@@ -3358,9 +3455,11 @@ func (p *Proxy) clearPairDispatchLocked(engine, nodeID, model string) {
 	if p.pairInFlight[key] <= 1 {
 		// Deleted rather than left at zero, matching priorityReservations.
 		delete(p.pairInFlight, key)
+		p.shiftPairLocked(key, -1, time.Now())
 		return
 	}
 	p.pairInFlight[key]--
+	p.shiftPairLocked(key, -1, time.Now())
 }
 
 // ledgerReapInterval is how often reapLedgers sweeps the idle dispatch
@@ -3412,6 +3511,7 @@ func (p *Proxy) reapLedgers(now time.Time) {
 			delete(p.ttfbEmas, key)
 		}
 	}
+	p.reapObservationsLocked(now)
 	for key := range p.pairTouch {
 		if _, live := p.pairInFlight[key]; live {
 			continue
@@ -3802,6 +3902,10 @@ func (p *Proxy) setPriorityLocked(priority schedulerwire.Priority) int {
 	// numbers. The observed peaks never reset here — only a proxy restart
 	// does that.
 	p.pairInFlight = make(map[dispatchPair]int)
+	// Live observations cannot keep counting counts this ledger no longer holds,
+	// and their concurrency label is only worth what in_flight_pair means to every
+	// other reader of it, so they fold what they measured and re-anchor here.
+	p.reseedObservationsLocked(time.Now())
 	p.appliedPriorityAt = time.Now()
 	return len(cleaned)
 }

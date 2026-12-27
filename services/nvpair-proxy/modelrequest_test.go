@@ -228,7 +228,7 @@ func TestRequestTransport_DrainsResponsesWithoutModelPreparation(t *testing.T) {
 			f, writer := modelRequestFacade(t, server.URL, "")
 			firstRequest := httptest.NewRequest(http.MethodPost, server.URL+"/v1/chat/completions", nil)
 			firstRequest.Header = headers.Clone()
-			first, err := f.requestTransport(http.DefaultTransport, firstRequest, "org/a").RoundTrip(firstRequest)
+			first, err := f.requestTransport(http.DefaultTransport, firstRequest, "org/a", nil).RoundTrip(firstRequest)
 			require.NoError(t, err)
 			defer first.Body.Close()
 			require.Empty(t, writer.requests, "this request must not prepare a model")
@@ -239,7 +239,7 @@ func TestRequestTransport_DrainsResponsesWithoutModelPreparation(t *testing.T) {
 			go func() {
 				request := httptest.NewRequest(http.MethodPost, server.URL+"/v1/chat/completions", nil).WithContext(ctx)
 				request.Header.Set("Content-Type", "application/json")
-				response, err := f.requestTransport(http.DefaultTransport, request, "org/b").RoundTrip(request)
+				response, err := f.requestTransport(http.DefaultTransport, request, "org/b", nil).RoundTrip(request)
 				if err == nil {
 					err = response.Body.Close()
 				}
