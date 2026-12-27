@@ -707,9 +707,9 @@ func TestMoveReservation_CountFollowsTheServingNodeAcrossASnapshot(t *testing.T)
 // abort no in-process call can reach, because ReverseProxy only panics when
 // the server context says it may. The count must be live while the request is
 // genuinely in flight, and the release the handler's defer owns must clear it
-// immediately on the unwind: no sweep, no next-snapshot reseed, no phantom.
-// The reap and the snapshot reseed stay as the backstops of last resort,
-// unchanged.
+// immediately on the unwind: no sweep, no phantom. The reap stays a backstop
+// of last resort. Snapshots no longer reseed anything — under R2A-15 the
+// release itself is the guarantee.
 func TestHandleHTTP_AbortedPinnedRequestLeavesNoLedgerEntry(t *testing.T) {
 	// A raw listener rather than httptest, so the abrupt close is exact: a
 	// chunked response that stops without its terminating zero-length chunk,
