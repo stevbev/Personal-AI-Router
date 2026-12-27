@@ -1122,3 +1122,198 @@ VOID, drive 2 VOID, drive 3 engaged-but-inaccurate, drive 4 engaged-and-clamped-
 but-wait-envelope-wrong), so per the debugging discipline: STOP. The requester's
 re-disposition is required before any further drive; the conversation target is
 now precise — the wait envelope, not the decode curve. Block two stays stopped.
+
+## Checkpoint 2 re-run record (drive 5)
+
+Dated 2026-12-27, build `5b02c132` (task 15/16: R2A-20 expected-joiner wait
+shape + mean-error oracle + non-positive-freeSlots guard). Full evidence, per-row
+traces, and the gate ledger are in the task-10 report §13; this record is the
+append-only summary the plan carries.
+
+### Setup (evidence in the report §13.2)
+
+Rebuilt at `5b02c132` (fingerprint `b178d86c…`, 13 binaries); `cli-bin` backed up
+to `cli-bin-pre-cp2drive5` and `broker-out7` to `broker-out7.pre-drive5` before the
+swap. Orderly shutdown of the old broker, one new broker (6510) + 10/10 workers,
+engines children of the new engine-manager, 4/4 facades 200, scheduler answers the
+FIFO. Passes: filler1 (engagement proof), then filler2 + graded back-to-back with
+the extended capacity sampler, aligned to the 23:07 UTC hourly tick. filler2's
+llama c8 took 8× 429 (filler pass only; excluded from surfaces; the 42/42 gates
+confirm).
+
+### The grader mirror (commit + arm count)
+
+`mirror5.mjs` is an exact port of `predictedSecondsLocked` +
+`expectedJoinerWaitFactor` @ `5b02c132`: expected-joiner factor
+`1 + mean(⌈p/F⌉−1)` for p=1..I+1, task-16 guard `F<1 → 1` INSIDE the factor, R2A-17
+clamp unchanged, staleness last. Validated against the estimator's own fixture
+arms at this commit — **645 arms PASS (exit 0)**: unit pins (re-pinned wave arms,
+boundary, unstated, no-double-count, F=0/F=−1→7.600, clamp arms, gate-off, spec,
+staleness), the drive-4 replay oracle (read-back slopes ±5e-4, recorded spreads
+<1e-3, combined gates, exec fidelity 1e-9, STOP pins, infeasibility windows), and a
+544-state envelope sweep (F∈{0,−1,1..32}×I∈1..16) + the F=1,I=2 equality pin. The
+Go suite is green at `5b02c132` (`go test ./...` nvpair-job-scheduler ok 0.268s).
+The driver's embedded old-linear `predicted` column is ignored and that ignore is
+disclosed.
+
+### The method upgrade: per-request ranking state (no rest capacity)
+
+Drive 4's named defect was rest-capacity pricing (F = the engine's free slots at
+rest). Drive 5 prices every graded row at ITS ranking state:
+
+- Surface = records with completion < the row's dispatch time (the live scheduler
+  can only have seen completions before dispatch).
+- **I = c−1** — the ladder's peers-in-flight convention, the estimator's own
+  documented basis (observations.go cites checkpoint2.mjs "expected_concurrency =
+  level − 1, the peers in flight") and the R2A-20 replay oracle's convention.
+- **F = the nearest-prior 500 ms capacity-sampler row's `slotsFree`** (facade view:
+  engine pool − engine inUse − this proxy's in-flight ledger, floored at 0). Task-16
+  guard mirrored: F < 1 reads as no statement (factor 1). No rest-capacity constant
+  enters the price. 0 rows priced F-unstated (the sampler spans both passes).
+- Sampler extension: llama busy via `/slots?model` (wake-safe `/models` gate
+  first), vllm running via `/metrics`, ollama null (no declaration surface, by
+  design). Disclosed mechanism gaps: the deployed `InFlightEngine` path differs
+  from I=c−1 (ollama states nothing → the live ranking path never waits on ollama);
+  the facade-vs-ranking freeSlots composition asymmetry; and the 500 ms sampler can
+  catch pre-admission (F=full), post-admission (F=0), or admission-lag states at
+  dispatch — the shape's trigger is hostage to this.
+
+### Before → after, across all five drives (per engine: mean AND p50 per level)
+
+Error = (predicted − actual)/actual. Drives 1–2 are VOID (no engagement surface;
+raw records deleted — per-level unrecoverable, only the combined p50 as recorded,
+in fractions). Drive 3 = old-linear @ frozen-midpoint. Drive 4 = R2A-16 wait @
+rest-capacity F. Drive 5 = R2A-20 expected-joiner @ per-request state. The
+comparison crosses the convention change (disclosed in the drive-4 record); the
+per-level table is the cleaner read.
+
+llama.cpp:
+
+| drive | c4 mean | c4 p50 | c8 mean | c8 p50 | combined mean | combined p50 |
+|---|---|---|---|---|---|---|
+| 1 (VOID) | n/a | n/a | n/a | n/a | n/a | −0.308 |
+| 2 (VOID) | n/a | n/a | n/a | n/a | n/a | −0.285 |
+| 3 | −7.19% | −6.50% | +1.43% | +36.10% | −2.88% | −6.50% |
+| 4 | −1.30% | −0.74% | +186.17% | +298.68% | +92.44% | +66.18% |
+| **5** | **+18.45%** | **+44.71%** | **+221.69%** | **+235.23%** | **+120.07%** | **+104.18%** |
+
+ollama:
+
+| drive | c4 mean | c4 p50 | c8 mean | c8 p50 | combined mean | combined p50 |
+|---|---|---|---|---|---|---|
+| 1 (VOID) | n/a | n/a | n/a | n/a | n/a | −0.528 |
+| 2 (VOID) | n/a | n/a | n/a | n/a | n/a | −0.522 |
+| 3 | −43.01% | −52.60% | −40.96% | −43.40% | −41.99% | −52.60% |
+| 4 | +23.44% | +3.18% | +218.89% | +205.92% | +121.16% | +90.72% |
+| **5** | **−8.91%** | **−16.80%** | **−40.66%** | **−43.03%** | **−24.79%** | **−43.03%** |
+
+vLLM:
+
+| drive | c4 mean | c4 p50 | c8 mean | c8 p50 | combined mean | combined p50 |
+|---|---|---|---|---|---|---|
+| 1 (VOID) | n/a | n/a | n/a | n/a | n/a | −0.361 |
+| 2 (VOID) | n/a | n/a | n/a | n/a | n/a | −0.365 |
+| 3 | −3.25% | −1.90% | +43.20% | +43.20% | +19.97% | +43.20% |
+| 4 | +0.78% | +0.86% | −0.38% | −0.38% | +0.20% | +0.58% |
+| **5** | **−3.37%** | **−2.90%** | **−6.33%** | **−6.33%** | **−4.85%** | **−3.93%** |
+
+### The graded metrics, with verdicts (R2A-20)
+
+**PRIMARY — per-engine combined c≥4 MEAN within ±25%, zero unknowns:**
+
+| engine | combined mean | combined p50 | unknowns | verdict |
+|---|---|---|---|---|
+| llama.cpp | +120.07% | +104.18% | 0 | **FAIL** |
+| ollama | −24.79% | −43.03% | 0 | **PASS** (0.21 pp margin — fragile) |
+| vLLM | −4.85% | −3.93% | 0 | **PASS** |
+
+**Per-level escalation check (stated either way):** TWO per-level means fall
+outside ±25% and are recorded for the requester — **llama c8 (+221.69%)** and
+**ollama c8 (−40.66%)**. llama c4 (+18.45%) and both vLLM levels (−3.37%, −6.33%)
+are within.
+
+**Gate-scope ratification status (disclosed):** R2A-20's letter says "per engine
+per level at c≥4"; the shipped oracle and the drive-5 instruction grade the
+per-engine COMBINED mean; per-level means are recorded and any per-level mean
+outside ±25% is an escalation. This is a disclosed deviation, PENDING requester
+ratification at this record.
+
+**Engagement (the required proofs):** the wait factor fires on 16/48 rows (llama
+c4 wave-1 ×1.5 at F=2, llama c8 ×4.5 at F=1, ollama c4 wave-1 ×1.5 at F=2); the
+task-16 guard suppresses it on 16 rows (llama c4 wave-2, ollama c4 wave-2, and all
+eight ollama c8 rows — F=0 at dispatch); vLLM never triggers (F=24–30 >> I) with
+the clamp active (multiplier 1.7349–1.83). **The task's expected ollama-c8 ~2.5×
+engagement did NOT fire**: at every c8 dispatch the reconstructed F=0 (facade
+ledger full) → guard → factor 1. Recorded honestly, not hidden. P-B2 is populated
+(contention slopes 0.1715/0.0723/0.2488, all usable); the 23:07 UTC tick captured
+the fresh drive-5 surfaces (multi-bucket, usable, all three engines).
+
+**SECONDARY (aggregate non-decreasing):** llama 256.3/424.9/582.1/631.3 (no c8 dip
+this run); ollama 287.3/483.0/470.3/492.5 (DIP at c4); vLLM 120.0/140.0/267.9/
+492.8 (pass).
+
+### Diagnosis: the freeSlots the shape needs is not the engine's queue depth
+
+The expected-joiner shape, priced at the corrected per-request state, STILL does
+not track the actual wait under batched release, because the facade freeSlots —
+the F the shape needs — is not the engine's queue depth. (1) Under the deepest
+load (ollama c8) the proxy's dispatch ledger collapses F to 0 → the guard reads
+F<1 as "no statement" → the wait is suppressed exactly when most needed → deep
+rows underpriced (−40.66%). (2) Where F reads a transient mid value (llama c8 F=1,
+admission lag: engine eif=0 but proxy ledger 3), the shape charges ×4.5 for a
+queue depth the engine never imposed (llama ran 8 on 4 slots in ~2 waves, max
++1.7 s) → overcharge (+221.69%). (3) ollama's combined "pass" (−24.79%, 0.21 pp)
+is fragile: c4 wave-1 overcharge cancels c8 undercharge. Root: no single
+wire-observable equals "the wait a joining request will actually experience" —
+facade F, engine eif, and actual queue depth are three different things, and the
+shape's accuracy is hostage to which one the 500 ms sampler catches at dispatch.
+Drive 4's diagnosis was real, but R2A-20's fix moves the error (underfires at
+F=0, overfires at transient F) rather than resolving it.
+
+### Honesty ledger
+
+1. Mirror validated BEFORE grading: 645 arms @ `5b02c132`, exit 0; Go suite green;
+   the driver's old-linear `predicted` column ignored and disclosed.
+2. Grader unit bug: the first run compared percent against the 0.25 fraction and
+   re-multiplied prints by 100 (an impossible +1845% aggregate against ±350% row
+   bounds); caught by sanity-check before any verdict, fixed; per-row errPct was
+   always correct.
+3. matchDrops latent bug (inherited from the drive-4 grader: `usedR.has(p.d)`,
+   always false) fixed before any drive-5 grading; drive-4 unaffected (its gates
+   verified exact counts; completions were spread).
+4. I = c−1 convention: the deployed engine-declaration path differs per engine
+   (ollama states nothing → the live model never waits on ollama); the grading
+   convention is the estimator's documented basis + the replay-oracle convention;
+   the mechanism gap is disclosed.
+5. F = facade-view slotsFree at dispatch (proxy ledger subtracted); the live
+   ranking path reads total−inUse WITHOUT the proxy subtraction; the 500 ms sampler
+   can catch pre-admission, post-admission, or admission-lag states. Disclosed.
+6. The task's expected ollama-c8 ~2.5× engagement did NOT fire (reconstructed F=0
+   → guard). Recorded honestly.
+7. 6 forced label resolutions (llama wave-1, filler+graded seq 30/31/32): unique,
+   minimal, contention-confirmed; the true claim timing for engine-queued requests
+   is not derived — mechanism gap, bounded by 42/42 gates.
+8. filler2's llama c8 took 8× 429 (filler pass only; excluded from surfaces; the
+   42/42 gates confirm).
+9. Drops: 43, all P-B6, matched one-to-one (0 unmatched); broker-log drop timing
+   straddles the driver's pass boundary (per-pass split approximate).
+10. LM Studio never force-loaded (preflight not-loaded; UNKNOWN rows).
+11. No prompt or response content in any record — counts, timings, ids only.
+12. Throwaway T9 tools (mirror5, fixture-check5, capacity-sampler5, grade5,
+    dropcount, capacity-analyze, drive5-chain) — not shipped.
+13. ollama's combined pass (−24.79%) is within 0.21 pp of the bar — fragile,
+    cancellation-driven; recorded with the per-level spread, not as a clean pass.
+
+### Disposition
+
+Checkpoint 2 is NOT passed. The expected-joiner wait shape (R2A-20), priced at the
+corrected per-request ranking state, passes vLLM (−4.85%) and ollama (−24.79%,
+0.21 pp — fragile, cancellation-driven) but FAILS llama.cpp (+120.07%), with a
+per-level escalation on ollama c8 (−40.66%). The method upgrade did its job: it
+exposed that the facade freeSlots the shape needs is not the engine's queue depth
+— it collapses to 0 under the deepest load (the guard suppresses the wait) and
+reads admission-lag transients elsewhere (×4.5 overcharge). This is the fifth data
+point (drive 1 VOID, drive 2 VOID, drive 3 engaged-but-inaccurate, drive 4
+wait-envelope-wrong, drive 5 expected-joiner-still-mispriced-under-batched-
+release), so per the debugging discipline: STOP. The requester's re-disposition is
+required before any further drive. Block two stays stopped.
