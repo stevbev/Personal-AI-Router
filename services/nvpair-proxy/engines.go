@@ -61,6 +61,14 @@ const (
 	// requested model and retries a 404 on another owner, but it emits no
 	// workload notifications.
 	roleModelLookupPOST
+
+	// roleCapacityGET is PAIR's own availability endpoint, GET /v1/capacity.
+	// It is answered locally from stored state and must never reach an
+	// engine: Routes is a classifier, not an allowlist, so classifying it is
+	// the only thing standing between this path and verbatim forwarding.
+	// handleHTTP answers it before any candidate resolution, so it works
+	// even with zero candidates known.
+	roleCapacityGET
 )
 
 // modelNaming is how an engine spells a model identifier. It governs the
@@ -144,12 +152,16 @@ var ollamaBaseRoutes = []route{
 	{Path: "/api/show", Role: roleModelLookupPOST},
 	{Path: "/api/tags", Role: roleModelListNativeGET},
 	{Path: "/v1/models", Role: roleModelListOpenAIGET},
+	// PAIR's own availability document, answered locally on every engine.
+	{Path: "/v1/capacity", Role: roleCapacityGET},
 }
 
 // lmStudioBaseRoutes is the engine-specific surface that LM Studio exposes
 // before the shared compatibility routes are added.
 var lmStudioBaseRoutes = []route{
 	{Path: "/v1/models", Role: roleModelListOpenAIGET},
+	// PAIR's own availability document, answered locally on every engine.
+	{Path: "/v1/capacity", Role: roleCapacityGET},
 }
 
 // llamaCPPBaseRoutes serves both model-list paths through the fleet inventory,
@@ -157,6 +169,8 @@ var lmStudioBaseRoutes = []route{
 var llamaCPPBaseRoutes = []route{
 	{Path: "/models", Role: roleModelListOpenAIGET},
 	{Path: "/v1/models", UpstreamPath: "/models", Role: roleModelListOpenAIGET},
+	// PAIR's own availability document, answered locally on every engine.
+	{Path: "/v1/capacity", Role: roleCapacityGET},
 }
 
 // vllmBaseRoutes is the engine-specific surface that vLLM exposes before the
@@ -164,6 +178,8 @@ var llamaCPPBaseRoutes = []route{
 // fleet inventory is what makes /v1/models useful across nodes.
 var vllmBaseRoutes = []route{
 	{Path: "/v1/models", Role: roleModelListOpenAIGET},
+	// PAIR's own availability document, answered locally on every engine.
+	{Path: "/v1/capacity", Role: roleCapacityGET},
 }
 
 // openAIInferenceRoutes is the OpenAI-compatible inference surface.
@@ -285,6 +301,13 @@ func (r routeRole) method() string {
 // isModelList reports whether a role serves the federated model list.
 func (r routeRole) isModelList() bool {
 	return r == roleModelListNativeGET || r == roleModelListOpenAIGET
+}
+
+// isCapacity reports whether a role answers PAIR's own availability endpoint
+// locally. A true here means the request never reaches candidate resolution
+// or an engine (see serveCapacity in capacityhttp.go).
+func (r routeRole) isCapacity() bool {
+	return r == roleCapacityGET
 }
 
 // normalizeModel applies the engine's naming convention to a model

@@ -1304,6 +1304,17 @@ func (f *facade) handleHTTP(w http.ResponseWriter, r *http.Request) {
 	p := f.host
 	start := time.Now()
 
+	// PAIR's own availability endpoint is answered locally, immediately —
+	// before the body buffer and before resolveCandidates below — because it
+	// reports what the proxy already holds and must answer even with zero
+	// candidates known: no engine needs to be reachable. handlePlain has
+	// already admitted only loopback, and the cluster mTLS personality never
+	// reaches this function at all (see capacityhttp.go).
+	if matchedRoute, ok := f.profile.routeFor(r.Method, r.URL.Path); ok && matchedRoute.Role.isCapacity() {
+		f.serveCapacity(w, r)
+		return
+	}
+
 	// Allocate the request ID up front so both code paths (rejection
 	// and forward) can stamp the same value into their notification.
 	// The rejection path never emits a Started event, so its ID won't
