@@ -58,6 +58,20 @@ var defaultServiceTimeByEngine = map[string]time.Duration{
 // defaultServiceTime is the service time for an engine the table does not name.
 const defaultServiceTime = 30 * time.Second
 
+// loadSeconds is the cold-load prior the C1 load term charges an owner whose
+// capacity row states the model is downloaded but not loaded: the model has
+// to be loaded into memory before it can serve, and block one measured that
+// first-generation cold load at ≈35 s on the hub (sm_75 — the stage-3
+// coverage/availability design cites the same measured rows). It is a prior,
+// not a measurement: Task 7 replaces it with the observed rate.load_seconds
+// once the Class-B wire fields carry the facts to gate it on.
+const loadSeconds = 35.0
+
+// defaultOutputEstimate is the P-B5 fallback output-token size the comparator
+// prices a representative request at when the model has no fresh token prior
+// to read — a guess of last resort, never a read as zero.
+const defaultOutputEstimate = 256
+
 // freeKey identifies one host's hysteresis state for one (engine, model) key.
 type freeKey struct {
 	host   string
@@ -147,7 +161,7 @@ func (m *Manager) modelDecisionLocked(engine, model string, now time.Time) (orde
 			// re-enters or the verdict turns saturated.
 			return nil, false, 0, freshOwners
 		}
-		return m.rankModelOwnersLocked(live, now), false, 0, freshOwners
+		return m.rankModelOwnersLocked(engine, model, live, now), false, 0, freshOwners
 	}
 
 	// Never-empty: every owner is known-saturated, so the frame lists all of
@@ -253,16 +267,76 @@ func (m *Manager) pendingByHostLocked() map[string]int {
 	return pending
 }
 
-// rankModelOwnersLocked orders the live list by ruling R42: today's node-wide
-// load term (pending + gpuPressure) primary, then free slots descending, then
-// gpuPressure, then stable host UUID. An unstated free-slot count never wins
-// a position — it ranks after every owner stating one, mirroring the
-// unknownGPUPressure doctrine of neutral rather than idle.
-func (m *Manager) rankModelOwnersLocked(live []modelOwner, now time.Time) []string {
+// coldLoadPenaltySeconds is the load term's C1 shape on the facts the
+// capacity row carries today: 0 when the model is loaded; the loadSeconds
+// prior when the row states it is downloaded and not loaded; 0 otherwise. A
+// row that states nothing about download (Downloaded nil) earns no penalty —
+// absent ≠ zero: for this term it reads like a loaded row, and an owner with
+// no estimate at all is already ranked in the unknown band below every
+// estimated owner, so its cost is carried there, not invented here.
+//
+// Task 7 seam: the strict ON-but-serving-elsewhere penalty (ServingModel set
+// and ≠ this model) and the Enabled/AwaitingModel gates arrive with the
+// Class-B wire fields; this function is where the C1 shape extends to the
+// full C4 order (ON-and-already-serving > cold-and-empty >
+// ON-but-serving-something-else).
+func coldLoadPenaltySeconds(o modelOwner) float64 {
+	if o.row.Loaded {
+		return 0
+	}
+	if o.row.Downloaded != nil && *o.row.Downloaded {
+		return loadSeconds
+	}
+	return 0
+}
+
+// rankModelOwnersLocked orders the live list by §6.5's predicted seconds. The
+// sort key is (knownBand, predictedSeconds + loadPenalty, freeSlots-desc,
+// pressure, host):
+//
+//   - knownBand: every owner with a usable prediction precedes every owner
+//     without one — unknown never wins a position, yet is never blackholed
+//     (Review Focus 3). Within the unknown band predicted seconds is
+//     undefined, so today's load term (pending + gpuPressure) leads and the
+//     deterministic prior ranking survives there.
+//   - predictedSeconds + loadPenalty: the estimated band's primary. The
+//     request is priced with the model's observed token priors (P-B5) and the
+//     C1 cold-load penalty; the staleness curve is inside predictedSeconds.
+//   - freeSlots-desc, pressure, host: the existing tie-break chain, kept for
+//     both bands. An unstated free-slot count never wins a position — it
+//     ranks after every owner stating one, mirroring the unknownGPUPressure
+//     doctrine of neutral rather than idle.
+//
+// The retired pending + gpuPressure PRIMARY comparator survives here only as
+// the unknown band's lead; its other home is the node-wide degenerate form
+// (rankAt), per spec §6.5. Caller holds m.mu.
+func (m *Manager) rankModelOwnersLocked(engine, model string, live []modelOwner, now time.Time) []string {
 	pending := m.pendingByHostLocked()
+
+	// P-B5's frame-time request size: the model's observed token EMAs price
+	// the representative request, believed only while a sample for this
+	// (engine, model) is fresh — the gate modelTokenPriors applies. Read
+	// straight from the store because this caller holds m.mu (the accessor
+	// would re-lock it); the EMAs are float64 and the formula's inputs are
+	// ints, so they round to the nearest whole token. With no fresh prior the
+	// request size is unknown: output falls back to the global prior and no
+	// prompt term is invented (cache_est stays 0 this block).
+	promptEst, outputEst := 0, defaultOutputEstimate
+	if priors, folded := m.obsTokenPriors[schedulerwire.ModelKey{Engine: engine, Model: model}]; folded {
+		for key, stored := range m.observations {
+			if key.engine == engine && key.model == model && now.Sub(stored.lastSeen) <= observationFreshness {
+				promptEst = int(math.Round(priors.prompt))
+				outputEst = int(math.Round(priors.output))
+				break
+			}
+		}
+	}
+
 	type scored struct {
 		host     string
-		load     int // pending + gpuPressure — today's node-wide load term
+		known    bool    // predictedSeconds produced an estimate for this owner
+		secs     float64 // predictedSeconds + loadPenalty (estimated band only)
+		load     int     // pending + gpuPressure — the unknown band's lead
 		pressure int
 		free     int // free slots; -1 when the owner states none
 	}
@@ -274,16 +348,40 @@ func (m *Manager) rankModelOwnersLocked(live []modelOwner, now time.Time) []stri
 		if o.record.SlotsTotal != nil && o.record.SlotsInUse != nil {
 			free = *o.record.SlotsTotal - *o.record.SlotsInUse
 		}
+		// §6.5's expected_concurrency: the owner's current in-flight count for
+		// the model. predictedSeconds prices the request joining that load (it
+		// adds the new request's own +1); the proxy layers its reservations on
+		// top at dispatch. Unstated reads as no known contention.
+		expectedConcurrency := 0
+		if o.row.InFlightEngine != nil {
+			expectedConcurrency = *o.row.InFlightEngine
+		}
+		secs, known := m.predictedSecondsLocked(engine, model, o.host, expectedConcurrency, promptEst, 0, outputEst, now)
+		if known {
+			secs += coldLoadPenaltySeconds(o)
+		}
 		scores = append(scores, scored{
 			host:     o.host,
+			known:    known,
+			secs:     secs,
 			load:     pending[o.host] + pressure,
 			pressure: pressure,
 			free:     free,
 		})
 	}
 	slices.SortFunc(scores, func(a, b scored) int {
+		if a.known != b.known {
+			if a.known {
+				return -1 // the estimated band precedes the unknown band
+			}
+			return 1
+		}
+		primary := cmp.Compare(a.load, b.load)
+		if a.known {
+			primary = cmp.Compare(a.secs, b.secs)
+		}
 		return cmp.Or(
-			cmp.Compare(a.load, b.load),
+			primary,
 			cmp.Compare(b.free, a.free),
 			cmp.Compare(a.pressure, b.pressure),
 			cmp.Compare(a.host, b.host),

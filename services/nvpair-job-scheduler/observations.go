@@ -360,8 +360,17 @@ func (m *Manager) predictedSeconds(engine, model string, host string, expectedCo
 // wall-clock sleeps, the applyObservationAt pattern.
 func (m *Manager) predictedSecondsAt(engine, model string, host string, expectedConcurrency int, promptEst, cacheEst, outputEst int, now time.Time) (secs float64, ok bool) {
 	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.predictedSecondsLocked(engine, model, host, expectedConcurrency, promptEst, cacheEst, outputEst, now)
+}
+
+// predictedSecondsLocked is predictedSecondsAt for a caller that already
+// holds m.mu — the §6.5 comparator's situation, since the store and the
+// ranking live behind the one mutex. The store's obsBuckets is a value
+// struct: the key's state is copied under the lock and the fit runs from
+// the copy, so a fold landing mid-read cannot be observed half-stored.
+func (m *Manager) predictedSecondsLocked(engine, model string, host string, expectedConcurrency int, promptEst, cacheEst, outputEst int, now time.Time) (secs float64, ok bool) {
 	stored, found := m.observations[obsKey{engine: engine, host: host, model: model}]
-	m.mu.Unlock()
 	if !found {
 		return 0, false
 	}

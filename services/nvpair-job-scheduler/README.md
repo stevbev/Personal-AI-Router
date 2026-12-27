@@ -121,6 +121,17 @@ A key's frame is emitted only when all of these hold:
 - **A changed frame** — the order, saturation verdict, or retry hint differs
   from the last emitted one (a forced tick re-emits regardless).
 
+On the free list, owners are ordered by predicted seconds: every owner with a
+fresh, usable observation fit is priced for a representative request — the
+model's observed token priors, else a 256-token output prior — plus a
+cold-load penalty when its row states the model downloaded but not loaded, and
+the cheapest first. Owners without a usable estimate rank after every
+estimated owner (never ahead, never absent), ordered by the node-wide load
+term (`pending + gpuPressure`) so a deterministic order always survives; ties
+break by free slots descending, then GPU pressure, then stable node ID. The
+node-wide ranking keeps that load term: with the model terms absent the
+predicted-seconds comparator degenerates to exactly it.
+
 The order is **never empty**: when every owner states it is full the frame still
 lists them, ordered by earliest expected release, and carries `saturated: true`
 with a `retryAfterSeconds` hint (both fields are omitted on an unsaturated

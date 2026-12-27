@@ -56,6 +56,25 @@ func observeAt(t *testing.T, m *Manager, at time.Time, snapshot string) {
 	}
 }
 
+// observeSoloSamples folds count clean bucket-1 samples for one host's
+// (engine, model) key through the real intake at seenAt — a ranking
+// fixture's estimates must come from the store the comparator reads, never
+// a conjured modelEstimate. The sample shape is uniform across fixtures:
+// 400 output tokens over (wallMs − 1000) decoded ms with 100 prompt tokens
+// inside 1000 ms of time-to-first-token, so every host priced with it
+// predicts at exactly wallMs/1000 seconds — 1 s of prompt at the shared
+// 100 t/s prefill plus the decode at its measured solo rate — and hosts
+// differ only in the wall time they measured.
+func observeSoloSamples(t *testing.T, m *Manager, host, engine, model string, count int, seenAt time.Time, wallMs int64) {
+	t.Helper()
+	for range count {
+		require.Truef(t, m.applyObservationAt(schedulerwire.Observation{
+			Engine: engine, Model: model, HostUUID: host, Bucket: 1,
+			WallMs: wallMs, TTFBMs: 1_000, PromptTokens: 100, OutputTokens: 400,
+		}, seenAt), "store the %s sample for %s", engine, host)
+	}
+}
+
 // pendingModelWork seeds one pending catalog workload for a (engine, model)
 // key — the demand the emission scope reads.
 func pendingModelWork(m *Manager, id, engine, model, scheduledOn string) {
@@ -140,7 +159,9 @@ func TestModelOrderAt_UnknownCeilingBlocksSaturatedVerdict(t *testing.T) {
 // TestModelOrderAt_HysteresisHoldsReentryOneWindow: a host observed busy must
 // stay out of the free list for one full freeRecheckWindow after the busy
 // observation, even once its samples say free. busy→free flips at t; the host
-// is absent at t+5 s and present at t+11 s.
+// is absent at t+5 s and present at t+11 s. The re-entry ranking is the §6.5
+// one: both hosts carry measured estimates, so the re-entered host leads on
+// predicted seconds despite holding fewer free slots.
 func TestModelOrderAt_HysteresisHoldsReentryOneWindow(t *testing.T) {
 	base := time.Unix(1_700_000_000, 0)
 	m := NewManager(NewCodec(nopRW{}), time.Second)
@@ -162,6 +183,10 @@ func TestModelOrderAt_HysteresisHoldsReentryOneWindow(t *testing.T) {
 			"engine":"llamacpp","slotsTotal":4,"slotsInUse":1,
 			"models":[{"name":"big.gguf","loaded":true}]}}}
 	]`
+	// Measured estimates through the real intake: uuid-a generated 400 tokens
+	// in 2 s (3 s predicted), uuid-b needed 8 s (9 s predicted).
+	observeSoloSamples(t, m, "uuid-a", "llamacpp", "big.gguf", 3, base, 3_000)
+	observeSoloSamples(t, m, "uuid-b", "llamacpp", "big.gguf", 3, base, 9_000)
 
 	observeAt(t, m, base, flappingBusy)
 	order, _, _ := m.modelOrderAt("llamacpp", "big.gguf", base)
@@ -174,11 +199,128 @@ func TestModelOrderAt_HysteresisHoldsReentryOneWindow(t *testing.T) {
 	assert.NotContains(t, order, "uuid-a", "re-entry is held for one window after the busy observation")
 	assert.Equal(t, []string{"uuid-b"}, order)
 
-	// At base+11 s the window has passed: uuid-a re-enters, ranked by free
-	// slots (1 free) after uuid-b (3 free).
+	// At base+11 s the window has passed: uuid-a re-enters, and leads on
+	// predicted seconds (3 s against 9 s) despite holding fewer free slots
+	// (1 against 3) — the retired free-slot-primary ordering would have put
+	// uuid-b first.
 	observeAt(t, m, base.Add(11*time.Second), flappingFree)
 	order, _, _ = m.modelOrderAt("llamacpp", "big.gguf", base.Add(11*time.Second))
-	assert.Equal(t, []string{"uuid-b", "uuid-a"}, order, "after one window the host re-enters the free list")
+	assert.Equal(t, []string{"uuid-a", "uuid-b"}, order, "after one window the host re-enters the free list, ranked by predicted seconds")
+}
+
+// TestModelOrderAt_UnknownRanksAfterEstimatedAtComparableLoad: ruling P-B4's
+// band rule in both directions — an owner with no estimate ranks after every
+// estimated owner at comparable load (never before), and it stays on the
+// order (never blackholed), including once its samples have aged out of the
+// freshness window.
+func TestModelOrderAt_UnknownRanksAfterEstimatedAtComparableLoad(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+
+	t.Run("a host never observed ranks after an estimated host", func(t *testing.T) {
+		m := NewManager(NewCodec(nopRW{}), time.Second)
+		observeAt(t, m, now, `[
+			{"id":"node-a","hostUuid":"uuid-b-estimated","capacityByEngine":{"llamacpp":{
+				"engine":"llamacpp","slotsTotal":4,"slotsInUse":2,
+				"models":[{"name":"big.gguf","loaded":true}]}}},
+			{"id":"node-b","hostUuid":"uuid-a-unknown","capacityByEngine":{"llamacpp":{
+				"engine":"llamacpp","slotsTotal":4,"slotsInUse":2,
+				"models":[{"name":"big.gguf","loaded":true}]}}}
+		]`)
+		observeSoloSamples(t, m, "uuid-b-estimated", "llamacpp", "big.gguf", 3, now, 3_000)
+
+		order, _, _ := m.modelOrderAt("llamacpp", "big.gguf", now)
+
+		// Comparable load: no pending work, no telemetry (unknown pressure
+		// on both), equal free slots. The retired pending+gpuPressure
+		// comparator would have tied them and ordered by host UUID — putting
+		// uuid-a-unknown first; the band rule puts the estimated owner first.
+		assert.Equal(t, []string{"uuid-b-estimated", "uuid-a-unknown"}, order,
+			"the never-observed owner ranks after the estimated owner at comparable load")
+	})
+
+	t.Run("an owner whose samples aged out stays present, after the estimated owners", func(t *testing.T) {
+		m := NewManager(NewCodec(nopRW{}), time.Second)
+		observeAt(t, m, now, `[
+			{"id":"node-a","hostUuid":"uuid-c-estimated","capacityByEngine":{"llamacpp":{
+				"engine":"llamacpp","slotsTotal":4,"slotsInUse":2,
+				"models":[{"name":"big.gguf","loaded":true}]}}},
+			{"id":"node-b","hostUuid":"uuid-a-unknown","capacityByEngine":{"llamacpp":{
+				"engine":"llamacpp","slotsTotal":4,"slotsInUse":2,
+				"models":[{"name":"big.gguf","loaded":true}]}}},
+			{"id":"node-c","hostUuid":"uuid-d-stale","capacityByEngine":{"llamacpp":{
+				"engine":"llamacpp","slotsTotal":4,"slotsInUse":2,
+				"models":[{"name":"big.gguf","loaded":true}]}}}
+		]`)
+		observeSoloSamples(t, m, "uuid-c-estimated", "llamacpp", "big.gguf", 3, now, 3_000)
+		observeSoloSamples(t, m, "uuid-d-stale", "llamacpp", "big.gguf", 3, now.Add(-observationFreshness-time.Minute), 3_000)
+
+		order, _, _ := m.modelOrderAt("llamacpp", "big.gguf", now)
+
+		// The stale owner is still present — unknown never blackholes — and
+		// within the unknown band the deterministic prior ranking survives:
+		// tied load, free slots, and pressure order by host UUID.
+		assert.Equal(t, []string{"uuid-c-estimated", "uuid-a-unknown", "uuid-d-stale"}, order,
+			"the estimated owner leads; the two unknowns follow in UUID order")
+	})
+}
+
+// TestModelOrderAt_FastIdleBeatsBusySlow: the soak-failure case the block
+// exists to fix. Equal free slots, no pending work, no telemetry on either
+// owner — under the retired pending+gpuPressure comparator the fixture ties
+// on every key and orders by host UUID, which puts the slow owner first.
+// The measurements say otherwise: uuid-z-fast generated 400 tokens in 2 s
+// (idle when measured, 3 s predicted), uuid-a-slow needed 8 s (busy when
+// measured, 9 s predicted), so the fast owner leads on predicted seconds.
+func TestModelOrderAt_FastIdleBeatsBusySlow(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	m := NewManager(NewCodec(nopRW{}), time.Second)
+	observeAt(t, m, now, `[
+		{"id":"node-a","hostUuid":"uuid-z-fast","capacityByEngine":{"llamacpp":{
+			"engine":"llamacpp","slotsTotal":4,"slotsInUse":2,
+			"models":[{"name":"big.gguf","loaded":true}]}}},
+		{"id":"node-b","hostUuid":"uuid-a-slow","capacityByEngine":{"llamacpp":{
+			"engine":"llamacpp","slotsTotal":4,"slotsInUse":2,
+			"models":[{"name":"big.gguf","loaded":true}]}}}
+	]`)
+	observeSoloSamples(t, m, "uuid-z-fast", "llamacpp", "big.gguf", 3, now, 3_000)
+	observeSoloSamples(t, m, "uuid-a-slow", "llamacpp", "big.gguf", 3, now, 9_000)
+
+	order, _, _ := m.modelOrderAt("llamacpp", "big.gguf", now)
+
+	assert.Equal(t, []string{"uuid-z-fast", "uuid-a-slow"}, order,
+		"the measured fast owner leads; the old comparator's UUID tie-break would have flipped this")
+}
+
+// TestModelOrderAt_ColdLoadPenaltyOrdering: the load term's C1 shape on the
+// facts the capacity rows carry today. All three owners state equal free
+// slots with no pending work and no telemetry; the estimates alone would
+// order uuid-resident (3 s) and uuid-cold (3 s) level, but uuid-cold states
+// the model downloaded and not loaded, so the loadSeconds prior puts it
+// behind uuid-nofacts (5 s, unpenalized) — and uuid-nofacts states nothing
+// about download, so absent ≠ zero earns it no penalty either. The retired
+// comparator would have tied all three and ordered by UUID, cold first.
+func TestModelOrderAt_ColdLoadPenaltyOrdering(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	m := NewManager(NewCodec(nopRW{}), time.Second)
+	observeAt(t, m, now, `[
+		{"id":"node-a","hostUuid":"uuid-resident","capacityByEngine":{"llamacpp":{
+			"engine":"llamacpp","slotsTotal":4,"slotsInUse":2,
+			"models":[{"name":"big.gguf","loaded":true}]}}},
+		{"id":"node-b","hostUuid":"uuid-nofacts","capacityByEngine":{"llamacpp":{
+			"engine":"llamacpp","slotsTotal":4,"slotsInUse":2,
+			"models":[{"name":"big.gguf","loaded":false}]}}},
+		{"id":"node-c","hostUuid":"uuid-cold","capacityByEngine":{"llamacpp":{
+			"engine":"llamacpp","slotsTotal":4,"slotsInUse":2,
+			"models":[{"name":"big.gguf","loaded":false,"downloaded":true}]}}}
+	]`)
+	observeSoloSamples(t, m, "uuid-resident", "llamacpp", "big.gguf", 3, now, 3_000) // 3 s, penalty 0
+	observeSoloSamples(t, m, "uuid-nofacts", "llamacpp", "big.gguf", 3, now, 5_000)  // 5 s, penalty 0
+	observeSoloSamples(t, m, "uuid-cold", "llamacpp", "big.gguf", 3, now, 3_000)     // 3 s + 35 s prior
+
+	order, _, _ := m.modelOrderAt("llamacpp", "big.gguf", now)
+
+	assert.Equal(t, []string{"uuid-resident", "uuid-nofacts", "uuid-cold"}, order,
+		"resident < cold-and-empty; a download-silent owner earns no penalty")
 }
 
 // TestModelOrderAt_CollapsedTwinCountsOneOwner: a manual entry and the
@@ -271,7 +413,8 @@ func TestModelOrderAt_SaturatedOrdersByEarliestRelease(t *testing.T) {
 
 // TestEmitModelPriorities_EmitsFrameOnceAndOnForce: demand plus two owners
 // emits one constrained frame; an unchanged frame does not re-emit; a forced
-// tick re-emits.
+// tick re-emits. The fixture's owners carry measured estimates, so the frame
+// order is the §6.5 one — predicted seconds leads.
 func TestEmitModelPriorities_EmitsFrameOnceAndOnForce(t *testing.T) {
 	now := time.Unix(1_700_000_000, 0)
 	rec := &capRW{}
@@ -284,6 +427,9 @@ func TestEmitModelPriorities_EmitsFrameOnceAndOnForce(t *testing.T) {
 			"engine":"llamacpp","slotsTotal":4,"slotsInUse":1,
 			"models":[{"name":"big.gguf","loaded":true}]}}}
 	]`)
+	// uuid-b measured fast (3 s predicted), uuid-a slow (9 s).
+	observeSoloSamples(t, m, "uuid-b", "llamacpp", "big.gguf", 3, now, 3_000)
+	observeSoloSamples(t, m, "uuid-a", "llamacpp", "big.gguf", 3, now, 9_000)
 	pendingModelWork(m, "w1", "llamacpp", "big.gguf", "uuid-a")
 
 	m.emitModelPriorities(now, false)
@@ -293,7 +439,7 @@ func TestEmitModelPriorities_EmitsFrameOnceAndOnForce(t *testing.T) {
 		Engine: "llamacpp",
 		Model:  "big.gguf",
 		Nodes:  []string{"uuid-b", "uuid-a"},
-	}, frames[0], "uuid-b leads on load and free slots; the scheduler emits Generation 0")
+	}, frames[0], "uuid-b leads on predicted seconds; the scheduler emits Generation 0")
 
 	m.emitModelPriorities(now, false)
 	assert.Len(t, rec.modelFrames(t, "llamacpp", "big.gguf"), 1, "an unchanged frame must not re-emit")

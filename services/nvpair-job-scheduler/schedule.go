@@ -83,9 +83,10 @@ func (m *Manager) recomputeAll(force bool) {
 	for _, e := range schedulerEngines {
 		m.emitIfChanged(e, order, ranks, force)
 	}
-	// The node-wide ranking is untouched (ruling R42); the per-(engine, model)
-	// constrained orders are emitted after it, for keys with demand and enough
-	// fresh owners.
+	// The node-wide ranking keeps §6.5's degenerate form (rulings R42, R2A-3 —
+	// estimates never feed it); the per-(engine, model) constrained orders,
+	// which do rank on predictions, are emitted after it, for keys with demand
+	// and enough fresh owners.
 	m.emitModelPriorities(time.Now(), force)
 }
 
@@ -97,6 +98,15 @@ func (m *Manager) rank() ([]string, []NodeRank) {
 // rankAt exists so freshness behavior can be tested without wall-clock sleeps.
 // Pending includes queued+running workloads from every engine scheduledOn a
 // discovered node. Nodes sort by pending+pressure, then pressure, then stable id.
+//
+// This sort key is spec §6.5's comparator at its degenerate form: the spec
+// keeps node-wide ranking as "the same function with the model terms absent",
+// and with no model key there is no predicted-seconds value to price — the
+// comparator collapses to exactly this load term (pending + gpuPressure) and
+// tie-break chain, which is why the key stays as it is. Ruling R2A-3 holds
+// estimates out of node-wide ranking this block entirely; the NodeRank payload
+// fields stay for the proxies' unchanged consumption. The model-key scope
+// that ranks on predicted seconds is rankModelOwnersLocked.
 func (m *Manager) rankAt(now time.Time) ([]string, []NodeRank) {
 	m.mu.Lock()
 	pending := m.pendingByHostLocked()

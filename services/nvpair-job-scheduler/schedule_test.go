@@ -16,6 +16,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"nvpair-shared/noderec"
+	"nvpair-shared/schedulerwire"
 )
 
 // nopRW discards writes and reads EOF — enough for rank-only tests.
@@ -173,6 +174,12 @@ func TestRank_SortsNodesByPendingWorkloadCount(t *testing.T) {
 	assert.Equal(t, 2, ranks[2].Pending, "unexpected pending counts (%v)", ranks)
 }
 
+// TestRank_CombinesPendingAndGPUPressure pins the node-wide comparator's
+// degenerate §6.5 form: with the model terms absent there is no
+// predicted-seconds value to price, and the ranking is exactly
+// pending + gpuPressure. Scope: node-wide — estimates and capacity never
+// feed it (ruling R2A-3), so this fixture carries neither; the model-key
+// scope's predicted-seconds ranking is pinned in models_test.go.
 func TestRank_CombinesPendingAndGPUPressure(t *testing.T) {
 	now := time.Unix(1_700_000_000, 0)
 	m := mgrWith(nopRW{}, []string{"a", "b", "c", "d"},
@@ -220,12 +227,16 @@ func TestRank_UnknownAndStaleTelemetryUseNeutralPressure(t *testing.T) {
 	assert.Equal(t, unknownGPUPressure, pressureOf(ranks, "c"), "unexpected neutral-pressure ranking (%v)", ranks)
 }
 
-// TestRank_OrderIsUnchangedByCapacityFactsAlone is this stage's load-bearing
-// pin: the same node/telemetry/workload fixture with capacity stored on one
-// manager and without it on the other must produce identical rank snapshots —
-// byte-identical emitted NodeRank structs. Capacity is an input the scheduler
-// holds this stage and never ranks on.
-func TestRank_OrderIsUnchangedByCapacityFactsAlone(t *testing.T) {
+// TestRank_CapacityAndEstimatesLeaveNodeWideOrderUnchanged is this stage's
+// load-bearing pin: the same node/telemetry/workload fixture with capacity
+// AND observations stored on one manager and without them on the other must
+// produce identical rank snapshots — byte-identical emitted NodeRank structs.
+// Node-wide ranking reads neither: spec §6.5 keeps it as the comparator with
+// the model terms absent, which degenerates to exactly the pending+gpuPressure
+// load term, and ruling R2A-3 holds estimates out of node-wide ranking this
+// block. The model-key scope that ranks on estimates is pinned in
+// models_test.go.
+func TestRank_CapacityAndEstimatesLeaveNodeWideOrderUnchanged(t *testing.T) {
 	now := time.Unix(1_700_000_000, 0)
 	without := mgrWith(nopRW{}, []string{"a", "b", "c"},
 		wl("1", "ollama", "running", "x", "b"),
@@ -239,8 +250,9 @@ func TestRank_OrderIsUnchangedByCapacityFactsAlone(t *testing.T) {
 		with.applyTelemetryAt(telemetry, now)
 	}
 
-	// The only difference between the two managers: one is fed the discovery
-	// feed exactly as it arrives with capacity — including a cold R41 row.
+	// The only differences between the two managers: one is fed the discovery
+	// feed exactly as it arrives with capacity — including a cold R41 row —
+	// and the usable observation store a model-key ranking would price with.
 	with.applyNodesChanged(json.RawMessage(`[
 		{"hostUuid":"a","capacityByEngine":{"llamacpp":{
 			"engine":"llamacpp","slotsTotal":4,"slotsInUse":4,"queueLength":7,
@@ -249,7 +261,16 @@ func TestRank_OrderIsUnchangedByCapacityFactsAlone(t *testing.T) {
 		{"hostUuid":"b","capacityByEngine":{"ollama":{"engine":"ollama","slotsTotal":1,"models":null}}},
 		{"hostUuid":"c","capacityByEngine":{"vllm":{"engine":"vllm","slotsTotal":8,"models":[]}}}
 	]`))
+	for range 3 {
+		require.True(t, with.applyObservationAt(schedulerwire.Observation{
+			Engine: "llamacpp", Model: "big.gguf", HostUUID: "a", Bucket: 1,
+			WallMs: 3_000, TTFBMs: 1_000, PromptTokens: 100, OutputTokens: 400,
+		}, now), "store the observation fixture")
+	}
 	require.NotNil(t, with.engineCapacityForAt("a", now.Add(time.Hour)), "the fixture must actually hold stored capacity")
+	estimate, ok := with.observationEstimates("llamacpp", "big.gguf", now)["a"]
+	require.True(t, ok, "the fixture must actually hold stored observations")
+	require.True(t, estimate.usable, "the fixture's observations must be a usable fit, not thin data")
 
 	wantOrder, wantRanks := without.rankAt(now)
 	gotOrder, gotRanks := with.rankAt(now)
@@ -260,7 +281,7 @@ func TestRank_OrderIsUnchangedByCapacityFactsAlone(t *testing.T) {
 	require.NoError(t, err, "marshal ranks without capacity")
 	gotJSON, err := json.Marshal(gotRanks)
 	require.NoError(t, err, "marshal ranks with capacity")
-	assert.Equal(t, string(wantJSON), string(gotJSON), "emitted NodeRank structs must be byte-identical with and without capacity")
+	assert.Equal(t, string(wantJSON), string(gotJSON), "emitted NodeRank structs must be byte-identical with and without capacity and observations")
 }
 
 // TestStatus_SurfacesStoredCapacityAndOmitsHostsWithoutAFreshSample:

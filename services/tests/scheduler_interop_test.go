@@ -274,9 +274,13 @@ func rankSyntheticDepths(depths map[string]int) []string {
 // carrying capacityByEngine — a llama.cpp record with a ruling R41 cold row
 // (loaded:false, downloaded:false, no slot facts), a vLLM-style record with
 // counters but no rows, an engine that read as serving nothing, and a second
-// peer carrying no capacity map at all. A forced recompute must emit rank
-// snapshots byte-identical to the emission made with the same universe, and
-// scheduler:get-status must return the raw records for stage-1 measurement.
+// peer carrying no capacity map at all. Observation samples then fill the
+// estimate store the way the proxy's traffic would. A forced recompute must
+// emit rank snapshots byte-identical to the emission made with the same
+// universe — node-wide ranking reads neither capacity nor estimates (ruling
+// R2A-3: with the model terms absent, §6.5's comparator degenerates to the
+// pending+gpuPressure load term) — and scheduler:get-status must return the
+// raw records for stage-1 measurement plus the landed estimate fit.
 func TestScheduler_StoresCapacityFromTheDiscoveryFeedWithoutRankingOnIt(t *testing.T) {
 	stdin, msgs, cleanup := startSchedulerProc(t, "--interval", "1h")
 	t.Cleanup(cleanup)
@@ -296,8 +300,15 @@ func TestScheduler_StoresCapacityFromTheDiscoveryFeedWithoutRankingOnIt(t *testi
 		assertScheduleOrder(t, engine, initial[engine].Nodes, []string{"cap-a", "cap-b"})
 	}
 
-	// A forced recompute is what a ranking on capacity would have had to
-	// move on: the emitted ranks must come back byte-identical.
+	// Three bucket-1 samples make cap-a's warm.gguf key a usable estimate —
+	// the store a model-key ranking would price with, and one node-wide
+	// ranking must never read.
+	for range 3 {
+		writeRawFrame(t, stdin, `{"jsonrpc":"2.0","method":"scheduler:observation","params":{"engine":"llamacpp","model":"warm.gguf","hostUuid":"cap-a","bucket":1,"wallMs":3000,"ttfbMs":1000,"promptTokens":100,"outputTokens":400}}`)
+	}
+
+	// A forced recompute is what a ranking on capacity or estimates would
+	// have had to move on: the emitted ranks must come back byte-identical.
 	writeRawFrame(t, stdin, `{"jsonrpc":"2.0","id":91,"method":"scheduler:tick"}`)
 	require.Nil(t, waitForResponseID(t, msgs, 91, 5*time.Second).Error, "scheduler:tick")
 	forced := waitForPriorityPair(t, msgs, 5*time.Second)
@@ -313,9 +324,16 @@ func TestScheduler_StoresCapacityFromTheDiscoveryFeedWithoutRankingOnIt(t *testi
 	status := waitForResponseID(t, msgs, 92, 5*time.Second)
 	require.Nil(t, status.Error, "scheduler:get-status")
 	var result struct {
-		Capacity map[string]map[string]noderec.EngineCapacity `json:"capacity"`
+		Capacity  map[string]map[string]noderec.EngineCapacity `json:"capacity"`
+		Estimates map[string]map[string]map[string]struct {
+			Usable bool `json:"usable"`
+		} `json:"estimates"`
 	}
 	require.NoError(t, json.Unmarshal(status.Result, &result), "decode scheduler:get-status result")
+
+	fit, ok := result.Estimates["llamacpp"]["warm.gguf"]["cap-a"]
+	require.True(t, ok, "the observation samples must land in the estimate store")
+	assert.True(t, fit.Usable, "three bucket-1 samples are a usable fit — the byte-identical ranks above are not vacuous")
 
 	intPtr := func(v int) *int { return &v }
 	boolPtr := func(v bool) *bool { return &v }
