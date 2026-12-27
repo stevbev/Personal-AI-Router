@@ -313,6 +313,11 @@ func retryAfterFor(engine string, owners []modelOwner) int {
 // outside the state lock so a slow write never stalls ingestion, mirroring
 // emitIfChanged.
 func (m *Manager) emitModelPriorities(now time.Time, force bool) {
+	// The observation store's idle sweep (ruling P-B8) rides this pass
+	// alongside the liveDemandKeysAt prune below: bounded by time, not by
+	// demand, and needing no pass of its own.
+	m.sweepObservationsAt(now)
+
 	for _, key := range m.liveDemandKeysAt(now) {
 		m.mu.Lock()
 		order, saturated, retryAfterSeconds, freshOwners := m.modelDecisionLocked(key.Engine, key.Model, now)

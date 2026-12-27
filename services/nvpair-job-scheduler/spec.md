@@ -164,8 +164,9 @@ capacity, model locality, latency, and affinity can grow later behind the same
 ## 6. Inputs and Outputs
 
 **Inputs** (Broker → scheduler over `stdin`/`--ipc`): JSON-RPC requests (§7.0) and
-three fanned notification streams — `workloads:*` (workload picture),
-`scheduler:telemetry` (GPU utilization), and `discovery:nodes-changed` (node
+four fanned notification streams — `workloads:*` (workload picture),
+`scheduler:telemetry` (GPU utilization), `scheduler:observation` (completed
+inference, relayed from the proxy), and `discovery:nodes-changed` (node
 universe), self-accumulated into in-memory views.
 
 It reads only `id`, `engine`, `runId`, `state`, `originatedFrom`, `scheduledOn`
@@ -233,6 +234,7 @@ Notifications:
 | `errors:report` / `errors:clear` | scheduler → Broker | `ServiceError` / `{ id }` | Errors pipeline (§13). |
 | `workloads:upsert` / `workloads:remove` | Broker → scheduler | (WM shapes) | Workload stream (§6). |
 | `scheduler:telemetry` | Broker → scheduler | `{ hostUuid, gpuUtilizationPercent, telemetryValid, msSince }` | Compact maximum-GPU telemetry stream (§6). |
+| `scheduler:observation` | Broker → scheduler (relayed verbatim from the proxy) | `{ engine, model, hostUuid, bucket, wallMs, ttfbMs, promptTokens, outputTokens, cachedTokens?, coldLoad }` | One clean completed request per notification; concurrency-bucketed timing and token integers only, no prompt/content/request ID. Folds into the in-memory estimate store (fresh 10 min, idle-dropped 1 h); intake only until the rate fit consumes it. |
 | `discovery:nodes-changed` | Broker → scheduler | `[AvailableNode]` | Node-universe stream (§6). |
 
 ### 7.1 The `node/set-priority` proxy contract (delivered by the Broker)

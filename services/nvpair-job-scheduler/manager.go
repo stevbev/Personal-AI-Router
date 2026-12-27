@@ -49,8 +49,9 @@ type Manager struct {
 	// mu guards all in-memory state below: the recompute cadence, the node
 	// universe (set of discovered ids), the workload catalog, GPU telemetry,
 	// per-host engine capacity with its receipt stamps, the per-key
-	// constrained-order hysteresis and emission state, and the last-emitted
-	// order per engine.
+	// constrained-order hysteresis and emission state, the last-emitted
+	// order per engine, and the proxy observation store with its per-model
+	// token priors.
 	mu         sync.Mutex
 	interval   time.Duration
 	nodes      map[string]bool
@@ -68,6 +69,13 @@ type Manager struct {
 	// emittedModels is the last constrained order emitted per (engine, model)
 	// key with its emission time, for dedupe and the demand window.
 	emittedModels map[schedulerwire.ModelKey]modelFrame
+	// observations accumulates proxy request-completion samples into
+	// per-concurrency buckets per (engine, host, model), for the rate
+	// estimator's reads. obsTokenPriors summarizes the token counts those
+	// samples carried per (engine, model). Both are swept idle past
+	// observationIdleTTL.
+	observations   map[obsKey]obsBuckets
+	obsTokenPriors map[schedulerwire.ModelKey]obsTokenPriors
 
 	// recomputeMu serializes event, timer, and forced recomputes through their
 	// notifications. An older timer result therefore cannot be emitted after a
@@ -86,17 +94,19 @@ func NewManager(codec *Codec, interval time.Duration) *Manager {
 		interval = intervalFloor
 	}
 	return &Manager{
-		codec:         codec,
-		interval:      interval,
-		nodes:         make(map[string]bool),
-		catalog:       make(map[wlKey]workload),
-		telemetry:     make(map[string]gpuTelemetryState),
-		capacity:      make(map[string]map[string]noderec.EngineCapacity),
-		capacityAt:    make(map[string]time.Time),
-		emitted:       make(map[string]engineState),
-		freeSince:     make(map[freeKey]time.Time),
-		emittedModels: make(map[schedulerwire.ModelKey]modelFrame),
-		tickCh:        make(chan struct{}, 1),
+		codec:          codec,
+		interval:       interval,
+		nodes:          make(map[string]bool),
+		catalog:        make(map[wlKey]workload),
+		telemetry:      make(map[string]gpuTelemetryState),
+		capacity:       make(map[string]map[string]noderec.EngineCapacity),
+		capacityAt:     make(map[string]time.Time),
+		emitted:        make(map[string]engineState),
+		freeSince:      make(map[freeKey]time.Time),
+		emittedModels:  make(map[schedulerwire.ModelKey]modelFrame),
+		observations:   make(map[obsKey]obsBuckets),
+		obsTokenPriors: make(map[schedulerwire.ModelKey]obsTokenPriors),
+		tickCh:         make(chan struct{}, 1),
 	}
 }
 
@@ -194,6 +204,8 @@ func (m *Manager) handleMessage(msg *Message) {
 				changed = m.applyRemove(msg.Params)
 			case schedulerwire.MethodTelemetry:
 				changed = m.applyTelemetry(msg.Params)
+			case schedulerwire.MethodObservation:
+				changed = m.applyObservation(msg.Params)
 			default:
 				slog.Debug("ignoring notification", "method", msg.Method)
 			}

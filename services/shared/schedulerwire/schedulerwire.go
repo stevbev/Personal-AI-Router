@@ -9,6 +9,7 @@ import "slices"
 
 const (
 	MethodTelemetry     = "scheduler:telemetry"
+	MethodObservation   = "scheduler:observation"
 	MethodModelPriority = "schedule:model-priority"
 	MaxGPUPressure      = 3
 )
@@ -132,4 +133,31 @@ func (p ModelPriority) SameFrame(o ModelPriority) bool {
 		slices.Equal(p.Nodes, o.Nodes) &&
 		p.Saturated == o.Saturated &&
 		p.RetryAfterSeconds == o.RetryAfterSeconds
+}
+
+// Observation is the payload of the scheduler:observation notification: one
+// clean completed request, as the serving proxy measured it. It is the
+// scheduler's only window into what inference actually costs, so the shape
+// carries the keying tuple and integers only — no prompt, no response
+// content, no request ID, and no identifier beyond hostUuid/engine/model.
+//
+// Bucket is the mean concurrency the proxy observed over the request's
+// lifetime, clipped to 5 by the producer (5 is the "5+" bucket). WallMs is
+// the whole request; TTFBMs the time to first token, so wall minus ttfb is
+// the decode window the rate is measured over. CachedTokens is a pointer so
+// "the engine stated no cached-token figure" stays distinguishable from a
+// stated zero. ColdLoad marks a request that paid a model load: the proxy's
+// exclusions already dropped requests whose load was too big to measure
+// through, so a surviving labeled sample folds like any other at intake.
+type Observation struct {
+	Engine       string `json:"engine"`
+	Model        string `json:"model"` // capacity-row (native) name
+	HostUUID     string `json:"hostUuid"`
+	Bucket       int    `json:"bucket"`
+	WallMs       int64  `json:"wallMs"`
+	TTFBMs       int64  `json:"ttfbMs"`
+	PromptTokens int    `json:"promptTokens"`
+	OutputTokens int    `json:"outputTokens"`
+	CachedTokens *int   `json:"cachedTokens,omitempty"`
+	ColdLoad     bool   `json:"coldLoad"`
 }

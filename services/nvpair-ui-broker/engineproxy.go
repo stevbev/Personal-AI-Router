@@ -27,6 +27,7 @@ import (
 	"nvpair-shared/engines"
 	"nvpair-shared/errors"
 	"nvpair-shared/noderec"
+	"nvpair-shared/schedulerwire"
 )
 
 // engineOwnership describes the broker's authority to request engine relocation.
@@ -568,11 +569,12 @@ func (b *Broker) forwardDefaultEngineProxyNotification(profile engineProxyProfil
 // the proxy process rather than to one of its facades, and reports whether it
 // took the method.
 //
-// Both routes here read the engine out of the payload — a workload record
-// carries its own Engine, and a node-activity report is about a peer — so
-// neither needs to know which facade emitted it. That is exactly why they must
-// be handled once per process: dispatching them through each engine's handler
-// in turn would file every workload twice.
+// Every route here reads the engine out of the payload — a workload record
+// carries its own Engine, a node-activity report is about a peer, and a
+// request observation carries the engine that served it — so none needs to
+// know which facade emitted it. That is exactly why they must be handled once
+// per process: dispatching them through each engine's handler in turn would
+// file every workload and fold every sample twice.
 func (b *Broker) routeProcessScopedProxyNotification(method string, params json.RawMessage) bool {
 	if b.relayModelPreparation(method, params) {
 		return true
@@ -584,8 +586,38 @@ func (b *Broker) routeProcessScopedProxyNotification(method string, params json.
 	case method == noderec.NotifyNodeActivity:
 		b.routeNodeActivity(params)
 		return true
+	case method == schedulerwire.MethodObservation:
+		b.relayObservationToScheduler(params)
+		return true
 	}
 	return false
+}
+
+// relayObservationToScheduler forwards one proxy request-completion
+// observation to the scheduler verbatim, fire-and-forget: the scheduler's own
+// intake validates the sample.
+//
+// Deliberately unlike fanTelemetryToScheduler, there is no replay baseline and
+// no schedulerFeedMu. The scheduler starts empty and lives on unknowns until
+// observations arrive — shipped doctrine — so the broker caches nothing to
+// replay it; and the telemetry fan holds the feed lock only because a replayed
+// sample could overwrite a newer live one, while observations accumulate
+// per key, so interleaving with a respawned scheduler's baseline is harmless
+// and one sample racing the respawn into a closed pipe costs one lost count.
+func (b *Broker) relayObservationToScheduler(params json.RawMessage) {
+	scheduler := b.getScheduler()
+	if scheduler == nil {
+		return
+	}
+	if err := scheduler.Notify(schedulerwire.MethodObservation, params); err != nil {
+		var observed schedulerwire.Observation
+		if json.Unmarshal(params, &observed) != nil {
+			slog.Warn("relay observation to scheduler failed", "err", err)
+			return
+		}
+		slog.Warn("relay observation to scheduler failed",
+			"engine", observed.Engine, "model", observed.Model, "host_uuid", observed.HostUUID, "err", err)
+	}
 }
 
 // engineProxySubscribed reports whether a client has subscribed to this
