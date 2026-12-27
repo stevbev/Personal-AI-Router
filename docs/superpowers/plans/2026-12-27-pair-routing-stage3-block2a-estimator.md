@@ -1,0 +1,191 @@
+# Routing Stage 3 Block 2A — Estimator Subsystem and Checkpoint 2 Implementation Plan
+
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+
+**Goal:** Replace the scheduler's `pending + gpuPressure` comparator with §6.5 predicted-seconds ranking driven by observed rate estimates (proxy→broker→scheduler observation flow, streaming usage injection, EMA buckets + contention fit, C1–C4 load terms, §6.7 external-load detection), gated by a live Checkpoint 2 against the four-engine cluster.
+
+**Architecture:** The proxy measures and reports; the scheduler fits and decides. A new `scheduler:observation` notification rides the existing broker stdio link (resolution 4.3 — no new channel). The proxy stays byte-transparent except for one injected, one stripped usage tail. The scheduler gains a per-`(engine,node,model,concurrency-bucket)` estimate store with freshness expiry, and both ranking scopes become one predicted-seconds function at two scopes. `observedPeak` stays proxy-local (resolution 4.1).
+
+**Tech stack:** Go (services: nvpair-proxy, nvpair-job-scheduler, nvpair-ui-broker, nvpair-engine-manager, shared/schedulerwire, shared/noderec); cross-process tests in services/tests; live validation on the arcturus hub (four engines live as of the coverage pass).
+
+**Spec:** `docs/superpowers/specs/2026-12-25-pair-routing-stage3-coverage-and-availability-design.md` (Part 3, Part 5's Checkpoint 2) — which adopts as written `docs/superpowers/specs/2026-12-13-pair-routing-capability-and-capacity-design.md` §§6.5–6.7 and the load-term rules §6.5.2 C1–C4, amended by `docs/superpowers/specs/2026-12-19-pair-routing-stages-234-addendum.md` (resolutions 4.1, 4.3; R-D; Checkpoint 2 definition). Block one's landed state is the base: `docs/superpowers/plans/2026-12-26-pair-routing-stage3-coverage-availability.md` + its run record.
+
+## Global Constraints
+
+- Absent ≠ zero, everywhere: unknown never constrains, never counts toward saturation or a free-slot total, and never excludes a candidate from a gate (design lines 82–84).
+- Resolution 4.1: `observedPeak` is advisory, proxy-local, never a scheduler input, never a ceiling for the 429 gate.
+- Resolution 4.3: no new channel — the observation notification reuses the broker stdio link.
+- No capacity inference without a falsifier (R41-class).
+- Reads must never wake or perturb engines.
+- No PAIR-managed queue, reservations, or admission control (non-goal).
+- One canonical path; no legacy fallbacks: the `pending + gpuPressure` comparator is **deleted**, not kept alongside (spec §6.5).
+- R66 contract rule: any task that changes RPC/payload surface updates Go service, broker relay, consumers, desktop bridge (where a consumer exists), tests, and docs in the same change, then `npm run service-contracts:check` from `desktop/`.
+- No logging of prompts, messages, response bodies, stream chunks, or full responses; observations carry integers and keying tuples only.
+- TypeScript: no casts/`any`; absolute `@/...` imports; engine not backend in copy. Go: `any` allowed; gofmt every touched file; SPDX headers on every file.
+- Commits signed (`git commit -s`); `services/versions.json`/`CHANGELOG.md`/`desktop/docs/services-api.md` are automation-owned — never edit.
+- Every Go test change: `gofmt -l .` clean; module suite green before commit; `make check` + `dead-code:check` at the end of the block.
+- Work continues on branch `feat/routing-capacity-truth`; the PR stays held for soak.
+
+## Plan-Decided Constants (the specs' [OPEN] values — these ARE the rulings)
+
+- **P-B1 Observation keying/buckets:** concurrency buckets 1,2,3,4,5+ (bucket = observed mean concurrency clipped to 5). EMA `alpha = 0.35` (matches GPU telemetry). An estimate for `(engine,node,model,bucket)` is *usable* at ≥3 samples; `(engine,node,model)` solo rate (bucket 1) is the required anchor — no solo rate ⇒ no estimate ⇒ unknown.
+- **P-B2 Contention fit:** one parameter `c_fit ≥ 0`, least-squares of `decode_solo/observed_rate − 1` over `(concurrency − 1)` for bucketed samples with ≥8 samples spread across ≥2 buckets with ≥3 each; below that, rate tables report solo rate only and `predicted_seconds` uses bucket-1 rate for every concurrency (conservative: never predicts better-than-solo from thin data). `samples` is published with every estimate.
+- **P-B3 Estimate freshness:** 10 min (`estimateFreshness`), read as unknown past it (mirrors `capacityFreshness = 10s` discipline, scaled for the estimate's own cadence). Idle eviction TTL 1 h, swept on the existing `recomputeAll` pass (P-B8).
+- **P-B4 Exploration/staleness (R43 valve):** known-but-stale estimates degrade linearly toward the unknown band between 5 and 10 min of no samples: `predicted *= 1 + 0.25 × (age − 5min)/(5min)`, capped at 25%; at 10 min the owner is unknown. Unknown owners rank **after every estimated owner at comparable load** (comparable = the node-wide load term, i.e. pending, equal), then by prior seconds from `defaultServiceTimeByEngine` (the reachability valve: still ordered, never blackholed). Single-owner models never enter frames (unchanged `minModelOrderOwners = 2`); the never-empty saturated ordering keeps today's queue-release rule (no estimates exist at saturation by construction).
+- **P-B5 Token estimate (`prompt_est`):** `estimateTokens(b []byte) = (len(b)+3)/4` over the serialized messages text the proxy already has in hand (the buffered body). Never a tokenizer dependency (design line 328). At frame-emission the scheduler cannot see any single request (frames are per `(engine, model)`), so its `prompt_est`/`output_est` are the **per-model EMAs of the observed token counts** the store already receives in P-B9 (`promptTokens`/`outputTokens`), falling back to `output_est = 256` when no observation exists yet; a body-derived `max_tokens` refinement belongs to the proxy's own dispatch-time ranking, not to the frame. `cache_est = 0` for all of block 2A — affinity keys arrive in plan 2B (the spec's `max(prompt_est − cache_est, 0)` floor makes zero safe).
+- **P-B6 Observation exclusions (proxy applies BEFORE emit — sample dropped, not discounted, verbatim spec §6.6):** `load_duration` above threshold or a model swap during the request; the attempt spanned a failover, reservation move, or retry; output shorter than 8 tokens or the request errored/truncated; `in_flight_engine` disagreed with `in_flight_pair` by more than one; the node's telemetry was invalid or stale at receipt.
+- **P-B7 Injection switch:** `--no-usage-injection` flag on the proxy (default: injection ON); one function, one call site per streaming path.
+- **P-B8 F2 eviction:** scheduler `freeSince` and the new estimate store: idle TTL 1 h swept in `emitModelPriorities` (same pattern as `liveDemandKeysAt` pruning `emittedModels`). Broker `modelFrames`: drop a cached frame after 1 h with no emission for its key AND no delivery within that hour; the snapshot repush (`repushPriority`) still replays everything else — a proxy missing one frame is a data-plane no-op (it keeps routing stage-1-style until the next emit).
+- **P-B9 Observation notification shape (`scheduler:observation`):** `{engine, model, hostUuid, bucket int, wallMs, ttfbMs, promptTokens, outputTokens, cachedTokens? , coldLoad bool}` — integers + keying tuple only; no prompt, no content, no request ID, no identifiers beyond hostUuid/engine/model.
+
+## Review Focus
+
+1. **Strip-back fidelity:** a streaming client that never asked for usage must receive byte-identical SSE/NDJSON as before injection — a surviving or reordered usage chunk breaks real clients; pinned by the cross-process streaming interop test (Task 3).
+2. **Concurrency mislabeling:** a sample recorded with the wrong mean concurrency poisons a bucket and mispredicts at every higher concurrency; pinned by the overlap-ledger test (Task 4).
+3. **Unknown-band ordering:** an unmeasured owner must never outrank a measured one at comparable load, yet must stay reachable (never blackholed); pinned in Task 6.
+4. **Injection dialect honesty:** never inject into Ollama-native or Anthropic streams, never override client `stream_options`, never corrupt `Content-Length`; pinned in Task 3.
+5. **Capacity-only changes must not churn frames:** the estimator must not mint generations on estimate refreshes alone (spec's anti-oscillation rule); pinned in Task 5/6.
+
+---
+
+### Task 1: Connection-close spike (spec-mandated, live, throwaway)
+
+**Files:**
+- Create: `scripts/spike-connection-close.mjs` (throwaway; labeled header, SPDX)
+- Modify: `docs/superpowers/plans/2026-12-27-pair-routing-stage3-block2a-estimator.md` (append a "Spike record" section — this file)
+
+**Interfaces:**
+- Consumes: the live hub (facades 8080/1234/11436/8000; re-check `facade enabled` lines in the hub log before firing).
+- Produces: a recorded per-engine verdict (stops-on-close / keeps-generating / indeterminate) used by no code — the spike informs stage-4 cancellation work and the record's honesty is the deliverable.
+
+- [ ] **Step 1: Write the spike script.** For each engine facade: fire one non-streaming long generation (count-to-2000 prompt, `max_tokens: 1024`), abort the client connection at 40% elapsed (`curl --max-time` or `AbortController`), then poll the engine's own metrics surface (`/metrics` for vLLM/llama.cpp; ollama `/api/ps` + GPU utilization from `nvidia-smi`/`powermetrics` as available) for 120 s recording whether generation continued (output-token count kept growing / GPU busy) or stopped.
+- [ ] **Step 2: Run it once per engine on arcturus** (models: `kjarni-ai/Qwen2.5-0.5B-Instruct`, `qwen2.5-coder:0.5b`, `mradermacher/Qwen2.5-0.5B-GGUF:Q4_K_M`, LM Studio row). Record raw series in the append.
+- [ ] **Step 3: Append the "Spike record" section** with one line per engine: verdict, evidence, and `UNKNOWN` where indeterminate. Commit `docs,scripts: connection-close spike record (stage-4 cancellation input)` with sign-off.
+
+### Task 2: Observation wire type and scheduler store (intake only, no ranking change)
+
+**Files:**
+- Modify: `services/shared/schedulerwire/schedulerwire.go` (add `MethodObservation = "scheduler:observation"`, `type Observation struct` per P-B9 with json tags)
+- Create: `services/nvpair-job-scheduler/observations.go` + `observations_test.go`
+- Modify: `services/nvpair-job-scheduler/manager.go` (struct field + intake case), `services/nvpair-ui-broker/` (relay case — see steps)
+
+**Interfaces:**
+- Consumes: broker relay precedent `fanTelemetryToScheduler` (`nvpair-ui-broker/telemetry.go:163-180`) and route table `routeProcessScopedProxyNotification` (`engineproxy.go:567-589`); scheduler intake switch (`manager.go:185-204`).
+- Produces: `Manager.applyObservation(params json.RawMessage) bool` + `Manager.observationEstimates(engine, model string, now time.Time) map[string]modelEstimate` (per host: `{rateTps, soloRate, contention float64, samples int, bucketCounts [5]int, lastSeen time.Time, usable bool}`) — Task 5 fills the fit, Task 6 consumes the read. The store also accumulates the per-`(engine, model)` EMAs of `promptTokens`/`outputTokens` (P-B5's frame-time priors; folded in Task 5).
+
+- [ ] **Step 1: Write failing tests in `observations_test.go`:** `TestApplyObservation_StoresBucketSamplesForTheKey` (fold 3 observations, assert stored counts); `TestApplyObservation_IgnoresOutOfRangeBucket` (bucket 0 or 7 ⇒ `changed=false`, nothing stored); `TestObservationEstimates_StaleAfterTenMinutesReadsAbsent` (P-B3); `TestObservationIdleTTLDropsUnseenKeys` (P-B8 sweep via `emitModelPriorities`); and an intake-routing test mirroring `TestHandleMessage_AppliesTelemetryNotification` (`telemetry_test.go:142`): a `scheduler:observation` notification stores and triggers `recomputeAll(false)` (assert the recompute happens without letting an emit churn: reuse the delivery-recording harness in `delivery_test.go`).
+- [ ] **Step 2:** Run `go test -count=1 -run 'TestApplyObservation|TestObservation|TestObservationIdle' ./...` in the scheduler module — expect FAIL (types missing).
+- [ ] **Step 3:** Implement: `Observation` in schedulerwire (exact P-B9 fields; `CachedTokens *int` omitempty); `observations.go` following `telemetry.go`'s `applyX/applyXAt(now)` shape, store `map[obsKey]obsBuckets` on Manager under `m.mu` (`obsKey{engine,host,model}` → per-bucket count/sum/ema + `lastSeen`); freshness read helper (P-B3); sweep called from `emitModelPriorities` alongside the `liveDemandKeysAt` prune; intake case added to the switch at `manager.go:188`.
+- [ ] **Step 4: Broker relay:** add `case schedulerwire.MethodObservation:` to `routeProcessScopedProxyNotification` (engine from payload) forwarding to `b.scheduler.Call`-equivalent used by `fanTelemetryToScheduler`; a replay-to-respawned-scheduler baseline is **not** added (fresh start = unknowns is the shipped doctrine; note it in the relay comment). Add a broker unit test mirroring the telemetry-relay tests: an observation from a proxy reaches the scheduler transport once per emission.
+- [ ] **Step 5:** `go test -count=1 ./...` in scheduler, broker, and `services/shared`; `npm run service-contracts:check` from `desktop/` (new method — regenerate if the doc covers it); commit `feat(services): carry proxy observations to the scheduler`.
+
+### Task 3: Streaming usage injection, strip-back, and the missing streaming interop test
+
+**Files:**
+- Modify: `services/nvpair-proxy/engines.go` (per-profile flag: `profile.usageInjectable bool` + which route kinds), `services/nvpair-proxy/proxy.go` (`bufferBodyAndModel` post-probe re-encode; a `usageTailReader` wrapper attached at `ModifyResponse` ~2067), `services/nvpair-proxy/main.go` (`--no-usage-injection`), `services/nvpair-proxy/streamusage.go` (new: injection + tail-parse + strip helpers)
+- Test: `services/nvpair-proxy/streamusage_test.go`; `services/tests/streaming_usage_interop_test.go` (new)
+
+**Interfaces:**
+- Produces: `injectUsageOptions(body []byte) (out []byte, injected bool)` (sets `stream_options.include_usage=true` only when body parses as JSON, `stream:true`, no client `stream_options`, and the profile is usage-injectable); `func (p *Proxy) usageObserver(engine, nodeID, model string) func(chunk []byte)` — a stateful tail parser fed every response byte at the copy site, calling `p.noteRequestUsage(engine,node,model,usage)` exactly once with `{promptTokens, completionTokens, cachedTokens *int}` (first two required); `type usageTail struct{…}` strip-filter used by BOTH copy paths: local facade (`statusCapture.Write`, `proxy.go:308`) and peer path (`ingress.go:183/193` — attach the same wrapper in `newLocalReverseProxy`'s `ModifyResponse`).
+- Consumes: nothing from Tasks 1–2; Task 4 consumes `noteRequestUsage`.
+
+- [ ] **Step 1 (test-first, unit):** `streamusage_test.go` — `TestInjectUsageOptions_AddsOnlyWhenAbsentAndStreamTrue` (three subtests: adds; never overrides; non-stream untouched); `TestInjectUsageOptions_KeepsJSONSemanticsAndFixesContentLength` (re-encode round-trip; assert the caller-side `Content-Length` contract — document that `attemptReq.ContentLength` is recomputed at the attempt loop `proxy.go:1986`); `TestUsageTailParser_TakesNumbersAndStripsTheUsageChunkByteExactly` (OpenAI SSE: final `data: {...,"choices":[],"usage":{...}}` removed from forwarded bytes, preceding bytes forwarded unchanged, observer called once); `TestUsageTailParser_OllamaNativeNeverStripsOnlyObserves` (NDJSON `done:true` record passes through untouched, numbers parsed from `prompt_eval_count`/`eval_count`); `TestUsageTailParser_AntropicNeverParses` (dialect marked non-observable; observer never called — Anthropic carries usage in `message_delta` but is out of scope this task, recorded).
+- [ ] **Step 2:** Run — expect FAIL. Implement `streamusage.go`; wire: re-encode between `proxy.go:1333` and the attempt loop (update `attemptReq.Body` AND `attemptReq.ContentLength`); attach the tail reader at the local `ModifyResponse` (`resp.Body = peeked` site, wrapping INSIDE `modelResponseBody` if present — comment the wrapper order) and at the peer-path `ModifyResponse` (`ingress.go:241-254`); per-engine profile flag: injectable = OpenAI-compat routes on llamacpp/vLLM/ollama; observe-only = ollama-native; none = lmstudio (its support unvalidated — record as unknown in the profile comment) and Anthropic routes; switch P-B7.
+- [ ] **Step 3 (test-first, cross-process):** `services/tests/streaming_usage_interop_test.go` — extend the fake engine (`testdata/fakeproxy`-style or the existing streaming-stub harness) to emit a multi-chunk SSE response ending in a usage chunk; drive the real proxy binary (harness pattern: `capacity_endpoint_test.go:26-58`); assert (a) client received exactly the chunks minus the usage chunk, byte-for-byte; (b) with `--no-usage-injection` the forwarded bytes are identical to today's behavior and the request carried no `stream_options`; (c) a client-set `stream_options` is forwarded verbatim and no strip occurs. This closes the flagged zero-coverage gap for multi-chunk streaming through the facade.
+- [ ] **Step 4:** Full `go test -count=1 ./...` in nvpair-proxy and services/tests; commit `feat(proxy): grow a usage tail on OpenAI streams and take it back before the client sees it`.
+
+### Task 4: Proxy emits observations (exclusions verbatim)
+
+**Files:**
+- Modify: `services/nvpair-proxy/proxy.go` (per-request observation accumulator: start at dispatch commit, mean-concurrency ledger over request life, emit on completion), `services/nvpair-proxy/observation.go` (new: accumulator + `noteRequestUsage`), test `observation_test.go`
+
+**Interfaces:**
+- Consumes: `noteRequestUsage` (Task 3); commit point `proxy.go:2078-2080` (`notePairTtfb` site); per-node `pairInFlight` (`notePairDispatchLocked`); ledger `in_flight_engine` via capacity rows; telemetry validity via the proxy's node records.
+- Produces: one `codec.Notify(schedulerwire.MethodObservation, obs)` per clean completed request, on the proxy's broker link; `obs` per P-B9.
+
+- [ ] **Step 1 (test-first):** `observation_test.go` — `TestObservationAccumulator_ReportsMeanConcurrencyOverRequestLife` (dispatches overlap the request at 1 then 3; the emitted bucket is from mean ≈2.0 ⇒ bucket 2 — this is the Review-Focus-2 pin); `TestObservationExclusions_DropWithoutDiscounting` (one subtest per P-B6 exclusion, each asserting zero notifications: failover-flagged, errored, short-output floor `completionTokens < 8`, `in_flight_engine` disagreement > 1, stale telemetry); `TestObservationCarriesNoContent` (reflect over the marshalled payload keys: exactly the P-B9 set — the privacy pin).
+- [ ] **Step 2:** Run — expect FAIL. Implement: accumulator keyed by the existing attempt span (the same span that knows failover/retry); overlap ledger = a per-node counter incremented/decremented at `notePairDispatchLocked`/`clearPairDispatchLocked` with sample-weighted accumulation at each change (`Σ concurrent × Δt / wall`); cold-load flag from the preparation span the proxy already tracks (`modelrequest.go` path); emit only when all exclusions pass; `estimateTokens(r.Body)` for `prompt_est` is NOT sent (observation carries counts, not estimates).
+- [ ] **Step 3:** `go test -count=1 ./...` in nvpair-proxy; cross-process: extend `scheduler_interop_test.go` (or a new `observation_flow_interop_test.go`) with a real-proxy→real-scheduler test: one completed fake request ⇒ scheduler status shows one stored sample. Commit `feat(proxy): report clean completion observations upstream`.
+
+### Task 5: The scheduler fits rates (EMA buckets + contention + published samples)
+
+**Files:**
+- Modify: `services/nvpair-job-scheduler/observations.go` (fit functions), `observations_test.go`; scheduler status surface (wherever the existing status handler is — extend with an `estimates` section)
+
+**Interfaces:**
+- Produces: `modelEstimate` filled (P-B1/P-B2): `soloRate`, `contention`, `usable` per gates; `modelTokenPriors(engine, model string) (promptEMA, outputEMA float64, ok bool)` (P-B5's frame-time request-size priors, folded from P-B9 token counts); `predictedSeconds(engine, model string, host string, expectedConcurrency int, promptEst, cacheEst, outputEst int) (secs float64, ok bool)` implementing §6.5's decode math with the fit (P-B4 staleness handled here: returns degraded-but-ordered values, never negative).
+- Consumes: Task 2's store.
+
+- [ ] **Step 1 (test-first):** `TestEstimateSoloRate_NeedsThreeBucketOneSamples`; `TestEstimateContention_FitAppliesOnlyAfterEightSamplesTwoBuckets` (synthetic series at c=1,2,4: fit ≈ known coefficient; pre-threshold ⇒ `contention=0`, solo-only); `TestPredictedSeconds_MatchesTheSpecFormula` (hand-computed fixture: solo 100 t/s, contention 0.3, c=3 ⇒ decode 100/(1+0.3×2); prompt (1000−400)/prefill(200) + output terms; exact expected seconds to 3 decimals); `TestPredictedSeconds_StaleEstimateDegradesTowardUnknown` (P-B4 curve endpoints 5 min / 7.5 min / 10 min); `TestPredictedSeconds_ThinDataNeverPredictsBetterThanSolo`.
+- [ ] **Step 2:** Run — expect FAIL. Implement fits with plain float64 math (no external libs); the EMA fold on ingest; status section shows per-key `{samples-per-bucket, soloRate, contention, usable, lastSeen}` (the Checkpoint 2 measurement surface).
+- [ ] **Step 3:** Full scheduler suite; commit `feat(scheduler): fit per-concurrency rate estimates from observations`.
+
+### Task 6: Predicted-seconds comparator replaces `pending + gpuPressure` (both scopes)
+
+**Files:**
+- Modify: `services/nvpair-job-scheduler/models.go` (`rankModelOwnersLocked` becomes the §6.5 comparator), `services/nvpair-job-scheduler/schedule.go` (node-wide: model terms absent, P-B4 unknown band applies with the prior), the blocked pins listed in Step 1.
+
+**Interfaces:**
+- Consumes: Task 5's `predictedSeconds`; existing `pendingByHostLocked` (stays — it feeds the comparison-load band and node-wide `NodeRank.Pending`), `freeRecheckWindow` hysteresis (untouched), `orderSaturatedOwnersLocked` (untouched — never-empty path unchanged), `retryAfterFor` (untouched this task; §6.7 is T8).
+- Produces: frames whose `Nodes` order is §6.5-ranked; the frame wire itself is unchanged.
+
+- [ ] **Step 1 (rewrite the pins first, expected-red):** In `models_test.go`: rename/replace `TestModelOrderAt_HysteresisHoldsReentryOneWindow`'s ranking expectations with a predicted-seconds fixture; replace `models_test.go:295-296` ("uuid-b leads on load and free slots") with "…on predicted seconds"; ADD `TestModelOrderAt_UnknownRanksAfterEstimatedAtComparableLoad` (Review-Focus 3, both directions: never-before AND still-present); ADD `TestModelOrderAt_FastIdleBeatsBusySlow` — the soak-failure case: equal slots, owner A measured fast/idle, owner B measured slow/busy ⇒ A first, and the same fixture under `pending+gpuPressure` would have tied or flipped (the pin that proves the point of the block); ADD `TestModelOrderAt_ColdLoadPenaltyOrdering` (C1 shape: resident owner before cold-and-empty before ON-but-serving-elsewhere — full C4 in Task 7). In `schedule_test.go`: REPLACE `TestRank_OrderIsUnchangedByCapacityFactsAlone` (`:223`) with `TestRank_CapacityWithoutEstimatesLeavesOrderUnchanged` (capacity rows alone still must not reorder — estimates, not capacity presence, drive order) and UPDATE the `TestRank_CombinesPendingAndGPUPressure` fixture to carry estimates; REPLACE the interop pin `TestScheduler_StoresCapacityFromTheDiscoveryFeedWithoutRankingOnIt` (`services/tests/scheduler_interop_test.go:280`) with a byte-identical-without-estimates version (unknown band ⇒ deterministic prior ordering: same input, same order) — the replacement's argument: unknowns rank by the same deterministic rule, so the old determinism assertion survives in its honest form.
+- [ ] **Step 2:** Run the named tests — expect FAIL (new comparator absent).
+- [ ] **Step 3:** Implement in `rankModelOwnersLocked`: sort key `(knownBand, predictedSeconds, freeSlots-desc, pressure, host)`, the `predictedSeconds` call receiving `modelTokenPriors` for the key's model (P-B5: per-model observed EMAs, fallback `output_est = 256`; `cache_est = 0` this block); node-wide (`schedule.go`): `predictedSeconds` with model terms absent degenerates to the load term + pressure exactly as today (state that equivalence in the comment; keep `NodeRank` payload fields — the proxy consumes them unchanged). DELETE the old comparator (global constraint). Keep determinism: stable host-UUID final tie-break everywhere.
+- [ ] **Step 4:** Scheduler + interop suites green (`go test ./...` in scheduler and services/tests — the hand-derived `rankSyntheticDepths` in `scheduler_interop_test.go:257` must be re-derived against the new comparator with estimate-bearing fixtures). Run `dead-code:check`-adjacent Go hygiene (gofmt, vet except the known pre-existing `lostcancel` on develop). Commit `feat(scheduler): rank by predicted seconds, retire pending+gpuPressure`.
+
+### Task 7: Class-B facts on the wire and C1–C4 load terms
+
+**Files:**
+- Modify: `services/shared/noderec/capacity.go` (ModelEntry/EngineCapacity additions below), `services/nvpair-engine-manager/enginestate.go` + the four `enginestate_*.go` readers (state the facts where the engine states them; absent elsewhere), `services/nvpair-node-scanner/` (fold passthrough), `services/nvpair-job-scheduler/observations.go` + `models.go` (`load_penalty`), desktop bridge/docs if `service-contracts` surfaces the fields.
+
+**Interfaces:**
+- Produces: `EngineCapacity.Enabled *bool`, `EngineCapacity.AwaitingModel *bool`, `ModelEntry.ServingModel *string` (or engine-level — pick the row the engine's own surface states it on; document per engine), `ModelEntry.KVCachePct *int` (vLLM's `gpu_cache_usage` × 100 where stated; absent elsewhere — the KV carriage requirement, resolution 4.3). `load_penalty(engine, model, host)` per C1–C4: `0` when loaded; `rate.load_seconds` when `Downloaded && !Loaded && Enabled && !AwaitingModel && ServingModel ∈ {nil, model}`; **strict penalty** `penaltyServingElsewhere` (constant: 5 × the key's slowest estimated decode time — must exceed any in-model term, comment the intent) when Enabled + ServingModel set and ≠ model; `+Starting/AwaitingModel treated as unpenalized-unknown` (C3: never discount, and the eligibility gate C2 `nodeAdvertisesModel` — untouched — is the hard boundary).
+- Consumes: scanner→scheduler directory channel (unchanged transport).
+
+- [ ] **Step 1 (test-first, per surface):** noderec: round-trip test with the new fields (nil ⇒ key absent, never false/zero). engine-manager: vLLM reader sets `Enabled` from its managed/adopted state and `KVCachePct` from `/metrics` `gpu_cache_usage` (fixture: the live-captured metrics shape); ollama reader states NONE of the new fields (its engines report no such facts — absent, pinned); scheduler: `TestLoadPenalty_ResidentBeatsColdBeatsServingElsewhere` (C4 order + strictness: the elsewhere-penalized owner cannot be beaten by halving a load term), `TestLoadPenalty_StartingIsUnknownNotCheap` (C3), `TestLoadPenalty_NoPenaltyWithoutFacts` (absent fields ⇒ zero ⇒ today's behavior — absent ≠ zero through the gate).
+- [ ] **Step 2:** Run — expect FAIL. Implement readers → wire → scanner fold → scheduler consumption. R66 sweep in the same commit: `npm run service-contracts:check`, `service-contracts:write` if the capacity rows appear in the doc; mixed-version interop pin: old peers ignore added optional fields (`crossversion_interop_test.go` pattern — add `TestInterop_OldConsumersTolerateClassBFields`).
+- [ ] **Step 3:** Scheduler + engine-manager + services/tests suites green. Commit `feat(services): carry engine-state facts and penalize cold loads honestly`.
+
+### Task 8: §6.7 external-load detection (aggregate only)
+
+**Files:**
+- Modify: `services/nvpair-proxy/proxy.go` (per-`(engine,node)` counters: sum of `in_flight_engine − pairInFlight(own)` samples over a window; rolling PAIR-request TTFB per `(node,model)` already exists as `ttfbEmas`), `services/nvpair-proxy/routing/diagnostics` payload (add `externalLoad` section), new small file `externalload.go` + test
+
+**Interfaces:**
+- Produces: diagnostics `externalLoad: {"<engine>/<node>": {divergenceTtfbPct, inFlightGapMean, verdict: "likely-external" | "clean" | "unknown"}}` — verdict `likely-external` requires BOTH signals agreeing (gap mean ≥ 1 sustained ≥ 60 s AND PAIR-TTFB on that node rising ≥ 50% over its 1 h EMA while own count is low); `unknown` when either input absent. Advisory only: this number feeds NO dispatch decision in this block (recorded: the design's "lower the effective ceiling" consequence is deferred with a comment — a falsifier for ceiling lowering is not in scope).
+- Consumes: capacity rows' `in_flight_engine`, `pairInFlight`, `ttfbEmas`.
+
+- [ ] **Step 1 (test-first):** `TestExternalLoad_BothSignalsAgreeFlagLikely` / `TestExternalLoad_SingleSignalStaysUnknown` (each signal alone ⇒ never flags) / `TestExternalLoad_AbsentEngineCounterStaysUnknown` (absent ≠ zero through the detector) / `TestExternalLoad_AggregatesNeverCarryRequestIdentity` (payload-shape privacy pin).
+- [ ] **Step 2:** Run — expect FAIL. Implement the windowed detector (sweep on the existing ledger reap tick, `proxy.go:3352`).
+- [ ] **Step 3:** Full proxy suite; commit `feat(proxy): measure traffic that bypasses PAIR, in aggregate`.
+
+### Task 9: F2 eviction pass (bounded per-key state)
+
+**Files:**
+- Modify: `services/nvpair-job-scheduler/models.go` (`freeSince` sweep), `services/nvpair-job-scheduler/observations.go` (already swept from T2 — verify, don't duplicate), `services/nvpair-ui-broker/broker.go` (`modelFrames` eviction per P-B8) + tests in both modules
+
+**Interfaces:** Consumes existing state. Produces: bounded growth; no behavioral change to frames within the TTL.
+
+- [ ] **Step 1 (test-first):** scheduler `TestFreeSinceSweep_DropsHoldsForVanishedModelRows` (row gone from capacity for > TTL ⇒ entry gone); broker `TestModelFramesEviction_IdleKeyDroppedFreshKeyKept` (a fresh key's replay on proxy respawn still works; an idle key's absence is invisible to the proxy).
+- [ ] **Step 2:** Run — expect FAIL. Implement sweeps (broker: piggyback the existing model-priority maintenance, not a new goroutine).
+- [ ] **Step 3:** Both suites; commit `fix(services): bound per-key scheduler and broker state with idle TTLs`.
+
+### Task 10: Checkpoint 2 — live gate on the four-engine cluster
+
+**Files:**
+- Modify: this plan file ("Checkpoint 2 record" section appended)
+- Create: `scripts/checkpoint2.mjs` (benchmark driver, SPDX)
+
+**Interfaces:** Consumes: live hub (branch build — the hub at this HEAD; re-verify single-broker hygiene per the block-one run record before firing), scheduler status estimates section (T5), `routing/diagnostics`, `/v1/capacity`.
+
+- [ ] **Step 1:** Extend the block-one recorder contract by ONE kind or a documented sibling: capture, hourly during the benchmark, the scheduler status `estimates` section (new `estimates-YYYY-MM-DD.ndjson`) so estimate drift is part of the long store.
+- [ ] **Step 2:** Run per engine with ≥ 2 owners where the fleet provides them (arcturus + one peer with the build at rollout; single-owner engines record their metrics as **explicit unknowns** per R-D, never guessed): drive concurrency ladders (1,2,4,8) per model; capture per-node aggregate tokens/s vs solo rate, per-decision predicted-vs-actual error distribution (from the benchmark's own timing + the estimates store), and the fraction of decisions with unknown estimates.
+- [ ] **Step 3:** Append the "Checkpoint 2 record" with the three addendum metrics per engine, the pass/fail verdict against the invariant (per-node aggregate throughput closer to solo rate on busy nodes than per-request TPS; fast-idle beats busy-slow in every observed pair), and `UNKNOWN` where not measurable. **Failure at Checkpoint 2 stops block two** (no further tasks; report to the requester). Commit `docs(plan): checkpoint 2 run record`.
+- [ ] **Step 4:** Whole-block gates: `make check`, `dead-code:check`, `make test` (all Go modules), `service-contracts:check`; append the block-two ledger lines to the running progress ledger.
+
+---
+
+## Deferred to plan 2B (interfaces exist only after this block lands)
+
+Availability bearer token (Part 4 — proxy token store + add/rotate/revoke RPCs + Settings → Service card); Ollama parallel editable control (`launch_fields.go` schema extension; note `settings.go:37-44` already range-checks 1–4096); §6.10 context gate soft→hard on P-B5's `estimateTokens`; VRAM cold-load gate (needs the hardware-record VRAM carry the proxy doesn't read yet); federated `/v1/models` enrichment (dedupe preserved); §6.8 session affinity (plumbing affinity keys through `resolveCandidates`/`reserveCandidate`; ranks inside the new comparator). Strata-layered soak (routing over strata) remains scheduled after these land.
