@@ -331,3 +331,199 @@ every 2 s sample, full rows including timing metadata in the tracked NDJSONs):
   +86s:43ms/1, +88s:47ms/1, +90s:33ms/1, +92s:37ms/1, +94s:33ms/1, +96s:38ms/1, +98s:42ms/1,
   +100s:41ms/1, +102s:41ms/1, +104s:35ms/1, +106s:29ms/1, +108s:23ms/1
   ```
+
+---
+
+## Checkpoint 2 record
+
+Task 10 ran live on the arcturus hub 2026-12-27 08:18–08:22 UTC. The hub was
+swapped onto the HEAD build first (the live `desktop/cli-bin` predated every
+block-2A commit), then `scripts/checkpoint2.mjs` (commit `fcaa1ddf`) drove
+per-engine concurrency ladders over the facades. Full evidence — swap pids,
+raw ladder NDJSON, drop logs, per-request tables:
+`.superpowers/sdd/2026-12-27-pair-routing-stage3-block2a-estimator/task-10-report.md`;
+raw driver feed (counts/timings/ids only): `…/cp2-raw.ndjson`.
+
+**Verdict: FAIL — block two stops here per the plan's rule; requester
+disposition needed.** The aggregate-vs-solo invariant fails as literally
+measured on every engine at c≥4 (including a genuinely saturated llama.cpp
+level); the ranking invariant is UNKNOWN (single-owner engines, zero
+observed pairs, zero decisions — R-D). The run also surfaced two real
+defects in live behavior (findings A and B below): the observation
+pipeline's concurrency labeling is structurally blind on the facade
+selected-node path, and the mislabeled deep samples drag the solo anchor
+downward. No metric was green-washed into a pass.
+
+### Step 1 — hub swap (evidence in the report)
+
+Old broker 86685 (binaries 2026-12-26 17:56 MST, pre-block-2A) stopped via
+SIGTERM; all ten workers and all three supervised engines exited cleanly
+(`shutdown complete` 01:18:35 MST, no survivors, no SIGKILL needed). Binaries
+rebuilt from the clean tree at HEAD `fcaa1ddf` (13 binaries + manifest,
+01:18 MST). New broker 67963 (wrapper 67959) up 01:18:59 MST on the
+established FIFO wiring, generation files `broker-out5`/`broker-err5`.
+Verified: exactly ONE broker; 4 `facade enabled` lines (ollama 11436,
+lmstudio 1234, llamacpp 8080, vllm 8000); `/v1/models` ×4;
+`scheduler:get-status` over the FIFO (estimates `{}` — honest fresh
+scheduler); `/v1/capacity` ×4 (ollama slotsTotal 2 operator-declared, vllm
+32/32 operator-declared); llama-server 67972 / ollama 67975 / vllm 68046 all
+children of the NEW engine-manager 67967 — managed, not adopted. The LM
+Studio runtime was stopped with the old stack and re-launched fresh by the
+new engine-manager (llmster 67985); its models remained not-loaded and were
+never force-loaded. Recorder extension (commit `dd3a1006`): hourly
+`estimates-YYYY-MM-DD.ndjson` capture via `--status-in`/`--status-out`,
+11/11 tests green; launchd plist updated and reloaded (lint OK); scratch
+verification wrote `{"capturedAt":"2026-12-27T08:19:57Z","estimates":{}}`
+against the live hub without touching the production soak state.
+
+### Step 2 — the ladders
+
+Method pinned in the driver header: stream:true + client-set
+`stream_options.include_usage` (the proxy neither injects nor strips; exact
+token counts to the driver, observations to the estimator — non-streaming
+would feed nothing, R2A-6), fixed seeded-greedy prompt, max_tokens 256,
+temperature 0, warmup (2/engine) excluded, held concurrency via semaphore.
+84 ladder + 6 warmup requests, all HTTP 200, zero failures, zero 429s, zero
+timeouts. Run window 83.7 s (08:20:23–08:21:47 UTC).
+
+llama.cpp `mradermacher/Qwen2.5-0.5B-GGUF:Q4_K_M` (facade 8080; solo pooled
+296.3 t/s; capacity-end: **slotsFree 0/4, queue 4, engine-stated — the c≥4
+levels ran at the engine's stated ceiling**):
+
+| c | ok | 429 | wall | tokens | agg t/s | mean t/s | held | TTFB p50 |
+|---|----|-----|------|--------|---------|----------|------|----------|
+| 1 | 6/6 | 0 | 5.2 s | 1536 | 293.2 | 296.4 | 1.00 | 9 ms |
+| 2 | 6/6 | 0 | 3.5 s | 1536 | 442.5 | 250.5 | 1.86 | 13 ms |
+| 4 | 8/8 | 0 | 3.1 s | 2048 | 657.9 | 184.3 | 4.00 | 254 ms |
+| 8 | 8/8 | 0 | 3.4 s | 2048 | 600.1 | 179.9 | 5.26 | 1534 ms |
+
+ollama `qwen2.5-coder:0.5b` (facade 11436; solo 317.0 t/s; 2-slot ceiling;
+capacity-end 2/2 free, engine-stated after the warmup load):
+
+| c | ok | 429 | wall | tokens | agg t/s | mean t/s | held | TTFB p50 |
+|---|----|-----|------|--------|---------|----------|------|----------|
+| 1 | 6/6 | 0 | 4.9 s | 1536 | 313.8 | 317.0 | 1.00 | 8 ms |
+| 2 | 6/6 | 0 | 3.0 s | 1536 | 505.9 | 257.5 | 2.00 | 9 ms |
+| 4 | 8/8 | 0 | 4.2 s | 2048 | 485.4 | 248.2 | 3.54 | 992 ms |
+| 8 | 8/8 | 0 | 3.9 s | 2048 | 521.8 | 263.8 | 4.99 | 1965 ms |
+
+vLLM `kjarni-ai/Qwen2.5-0.5B-Instruct` (facade 8000; solo 121.4 t/s;
+capacity-end 24/32 free, operator-declared, queue 0):
+
+| c | ok | 429 | wall | tokens | agg t/s | mean t/s | held | TTFB p50 |
+|---|----|-----|------|--------|---------|----------|------|----------|
+| 1 | 6/6 | 0 | 12.8 s | 1536 | 119.9 | 121.4 | 1.00 | 27 ms |
+| 2 | 6/6 | 0 | 10.8 s | 1536 | 142.9 | 72.4 | 2.00 | 50 ms |
+| 4 | 8/8 | 0 | 7.4 s | 2048 | 275.5 | 70.1 | 4.00 | 62 ms |
+| 8 | 8/8 | 0 | 3.9 s | 2048 | 522.4 | 66.3 | 8.00 | 62 ms |
+
+LM Studio: preflighted (both models `state="not-loaded"` through the native
+`/api/v0/models`), never fired — hub rule, fire at loaded rows only. Every
+LM Studio Checkpoint 2 row is **UNKNOWN**.
+
+### The three addendum metrics
+
+1. **Per-node aggregate vs solo** — tables above. Aggregate RISES with
+   concurrency on all three engines (llama.cpp 293→658, ollama 314→522, vLLM
+   120→522 t/s): no engine is bandwidth-saturated at c=1 for a 0.5B model,
+   so parallelism raises total throughput instead of merely splitting it.
+2. **Predicted-vs-actual seconds** — 16 priced requests per engine (levels
+   4+8, out-of-sample for the midpoint fit), zero unknown predictions.
+   Error ratio (predicted−actual)/actual, all negative (predictions
+   optimistic): llama.cpp p50 −0.31 (min −0.70, max −0.31); ollama p50 −0.53
+   (min −0.76, max −0.05); vLLM p50 −0.36 (min −0.39, max −0.34). Root
+   cause: every fit priced at contention 0 — the contention fit never ran
+   (finding A). The prefill rate was reconstructed driver-side the
+   scheduler's own way (bucket-1 prompt tokens over bucket-1 TTFB, cold
+   loads excluded) because the status surface does not publish it;
+   promptEst=(len+3)/4, outputEst=256, cacheEst=0, expectedConcurrency=c−1.
+3. **Fraction of decisions with unknown estimates** — **UNKNOWN: zero
+   decisions were made to sample.** The broker log carries 0 `emitted model
+   priority` lines for the whole window (demand-gated emission; raw facade
+   bursts run frameless — block-one's finding, re-confirmed). The driver
+   reports the full estimates surface and the emission count either way.
+
+### Invariant verdicts
+
+- **Per-node aggregate closer to solo than per-request TPS at c≥4: FAIL on
+  all three engines, both levels.** |agg/solo−1| vs |mean/solo−1|:
+  llama.cpp c4 1.22 vs 0.38, c8 1.03 vs 0.39; ollama c4 0.53 vs 0.22, c8
+  0.65 vs 0.17; vLLM c4 1.27 vs 0.42, c8 3.30 vs 0.45. (c=2: vLLM holds,
+  0.18 vs 0.40; llama.cpp and ollama fail.) The narrow reading — "no
+  saturated node existed to test" — does NOT rescue the verdict: llama.cpp's
+  c≥4 levels ran at its engine-stated ceiling (capacity-end slotsFree 0/4,
+  queue 4) and still fail, because a node whose parallelism raises total
+  throughput has a saturated aggregate ABOVE its solo rate (llama.cpp ≈
+  2.2×). The invariant's premise — a busy node's aggregate stays near its
+  solo rate — physically holds only on a node already bandwidth-saturated
+  at c=1, which this cluster does not have for 0.5B models. Whether the
+  invariant needs restating for such clusters is a requester call; the
+  measurement itself is unambiguous.
+- **Fast-idle beats busy-slow in every observed pair: UNKNOWN (R-D).** Every
+  engine is single-owner (fleet peers run old builds by soak design); zero
+  multi-owner pairs existed, and zero scheduler decisions were made during
+  the run, so there is no ranking to grade. Recorded as an explicit unknown,
+  never guessed.
+
+### Findings (real, live-surfaced; requester disposition)
+
+- **A — the facade path is structurally blind to concurrency labeling.**
+  `reserveCandidate` returns early without touching the dispatch ledger when
+  the facade has a selected node (`proxy.go:3021`, the single-node hub case)
+  or no priority frame is applied (`proxy.go:3041`) — block-one recorded the
+  empty ledger on raw bursts as by-design. Consequence for the estimator:
+  every observation from facade-driven traffic seeds `sampleCount` at 0, the
+  bucket floors to 1, and buckets 2+ never fill. Measured: `samplesPerBucket`
+  `[26,0,0,0,0]` (llama.cpp), `[30,0,0,0,0]` (ollama), `[10,0,0,0,0]` (vLLM)
+  at run end; contention 0 on every engine; the contention fit (P-B2: ≥8
+  samples across ≥2 buckets) can never engage on facade-driven traffic. On
+  this hub — single-owner engines, facade-attached clients — the estimator's
+  normalization is never exercised, and predicted seconds always price at
+  the solo rate (metric 2's optimism is that fact, measured).
+- **B — mislabeled deep samples drag the solo anchor down (wrong beliefs).**
+  Engines stating an engine-side in-flight counter get the P-B6 gap check:
+  24 samples dropped as "engine and PAIR disagree about in-flight requests"
+  (20 vLLM, 4 llama.cpp — proxy debug log), honest refusals. ollama states
+  no counter, the check is skipped, and its c≥2 samples are STORED labeled
+  bucket 1 — 22 mislabeled samples folding into the solo bucket. The anchor
+  drifts downward with ladder depth, and lands below the measured truth:
+  llama.cpp fit solo 270.5 (midpoint) → 222.7 (end) vs 296.3 measured
+  (−25% vs truth, −18% midpoint-to-end); ollama 287.5 → 268.6 vs 317.0
+  (−15%); vLLM 107.0 vs 121.4 (−12%). The scheduler now believes solo rates
+  lower than truth, and the belief worsens as facade traffic grows. This is
+  the estimate-drift the hourly recorder will now keep capturing.
+- **C — backpressure arrives as waits, not 429s.** Zero 429s fired on any
+  engine at any level. ollama's 2-slot ceiling plus the proxy's bounded slot
+  wait absorbed the c=4/c=8 bursts entirely; the cost surfaces as TTFB
+  inflation (8→992→1965 ms p50) and a held-concurrency plateau (3.54/4.99 of
+  8 fired). Per-request decode TPS stays deceptively near solo (ollama
+  0.78–0.83×) because the decode window (wall−TTFB) excludes the wait. The
+  task expected 429+Retry-After backpressure data; the observed mechanism is
+  the wait path. Recorded as data, not failure — and not as validation of
+  the 429 marker either (resolution 4.4's saturated verdict never fired:
+  single-owner engines never report themselves saturated).
+
+### Honesty ledger
+
+(1) ollama's `qwen2.5-coder:0.5b` was NOT resident at run time (`/api/ps`
+empty before the run — the task premise was stale); warmup request 1 loaded
+it (cold TTFB 593 ms, well under the 60 s driver exclusion); warmup excluded
+from all metrics, the load disclosed. (2) llama.cpp/vLLM warmup-1 TTFB
+(1140/192 ms) reflect the just-restarted hub; also excluded as warmup.
+(3) The vLLM c=8 level finished faster in wall (3.9 s) than c=4 (7.4 s) —
+continuous batching at 8-deep with 32 slots beats two 4-deep waves; the raw
+per-request rows are in the NDJSON, unedited. (4) The driver's predicted
+seconds mirror `predictedSecondsLocked` exactly (freshness cut, usable gate,
+prefill requirement, decode concurrency, P-B4 staleness — staleness inactive:
+all fits <8 s old at pricing) and were priced from the MIDPOINT status, so
+levels 4+8 are out-of-sample for the fit by construction. (5) The 24 gap-check
+drops are the proxy's own debug log, quoted verbatim above. (6) No prompt or
+response content appears in any record; counts, timings, and ids only.
+
+### Stop rule
+
+Per the plan: failure at Checkpoint 2 stops block two — no further tasks,
+report to the requester. This record is that report's evidence base. The
+gates (Step 4) ran on the recorder/driver commits and are reported in
+`task-10-report.md`; they say nothing about the live-behavior findings
+above, which are the substance of the failure.
