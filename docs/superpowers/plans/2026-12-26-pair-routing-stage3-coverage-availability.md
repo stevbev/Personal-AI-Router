@@ -223,4 +223,84 @@ Not TDD; a runbook whose recorded evidence is the deliverable, following the Che
 
 ## Coverage verification pass — run record
 
-(to be appended by Task 9)
+### Run 1 — 2026-12-26/27, arcturus (headless branch-build hub)
+
+**Topology.** Headless `nvpair-ui-broker` (branch build @ `15628fbb`+`3163f5c6`)
+over stdio FIFOs with `--log-level debug`, all ten workers, all four engines
+live: llama.cpp :8081 (facade 8080), Ollama :11435 (facade rebound to **11436**
+via settings `proxyPort`), LM Studio facade 1234, vLLM :8001 (facade 8000).
+Ollama re-adopted then cleanly re-launched PAIR-managed through the ladder's
+settings cycle. Fleet: six nodes discovered (arcturus, amd64-worker-1, canopus,
+sirius, bellatrix, sagittarius).
+
+**Step 0 — reconciliation.** Single-instance discipline recorded; ports, PIDs,
+supervision lineage (broker→engine-manager→{ollama serve, llama-server, vllm})
+pinned. Ops lessons banked: after any restart verify sole broker via
+`pgrep -fl nvpair-ui-broker` (relative-path cmdlines defeat path greps — two
+hub stacks raced briefly, killed); the proxy ignores SIGTERM — respawn needs
+SIGKILL and the supervisor re-spawns.
+
+**Step 1 — rows per engine.** All four engines carry live capacity rows at
+every seam (engine-manager `/v1/engine-state`, relay record, proxy table via
+`routing/diagnostics`, `/v1/capacity`), including vLLM
+`slotsTotal 32 / operator-declared` from `--max-num-seqs 32`.
+
+**Finding #1 (fixed, `15628fbb`).** vLLM — the only `LoadOnRequest` engine —
+is the only facade receiving `node/set-local-models`; its broker-owned local
+projection (`ID = nodeID = HostUUID`) shadowed the capacity-bearing relay twin
+at the proxy, so the proxy read "no opinion" for its own vLLM node. The
+projection now inherits the shadowed twin's capacity at the read seams
+(`Discovery.Get`/`Nodes`). Live-verified: `slotsTotal 32`, endpoint row
+`freeSlotsAtLeast 32`.
+
+**Finding #2 (fixed, `3163f5c6`).** The endpoint's free-slot gate required
+engine-level pool counters, which Ollama's reader deliberately never states —
+its ladder figures live on model rows. The projection now falls through to the
+model row's `SlotsShare` (pool total = share, free = share − own in-flight,
+floored 0; engine-level math unchanged where stated). Live-verified through
+the whole ladder: cold+declared `launch-env 2` → loaded `runner-argv 2`
+(precedence flip) → endpoint `slotsFree 2 / freeSlotsAtLeast 2`.
+
+**Step 2 — endpoint vs live truth.** Four-state matrix: llamacpp hub
+`unknown/null` vs worker `engine-stated/4`; ollama `engine-stated/2` (post
+fix); lmstudio `engine-stated` free-absent (loaded:false); vllm full.
+Pagination cursor null on single-page docs; short-form cursor and limit
+pinning stay unit-covered.
+
+**Step 3 — Ollama ladder.** As Step 1's ladder record; derived-default rung
+and its falsifier were not staged live (needs the declaration removed plus
+restart windows; unit-pinned, and the recorder will keep observing). Ollama
+`-np` default expectation confirmed (`runner-argv 1` when loaded with no
+declaration, observed before the declaration was set).
+
+**Step 4 — ceiling bursts.** vLLM at ceiling: 40×1024–2048-token completions;
+at the `free=0, queue=8` sample a probe answered **429 with
+`Retry-After: 489`** — engine-stated running(32)/waiting(8) through a fresh
+record into the single-owner known-full verdict, queue depth feeding the
+hint (≈8 × 61 s service) exactly as designed. Ollama/LM Studio single-owner
+models correctly keep stage-1 dispatch (emission gate
+`minModelOrderOwners = 2`: a single machine never reports itself saturated),
+and the engine's own queue absorbs the over-parallel burst.
+
+**Design-consistent observations (no fix).** Scheduler model frames are
+demand-gated (catalog workloads), so raw loopback bursts run frameless and
+the dispatch ledger stays empty by design; `/v1/capacity` therefore subtracts
+workload-path reservations, not raw-traffic in-flight — the single-owner case
+is moot (no other destination), the multi-owner case always carries frames.
+Snapshot generations reset per proxy process, so recorder windows must be
+grouped by capture time, not by generation alone.
+
+**Step 5 — recorder.** `scripts/capacity-soak.mjs` installed hourly at :07
+via `~/Library/LaunchAgents/com.nvidia.pair.capacity-soak.plist`; first run
+wrote 4 capacity docs + 80 snapshots, baseline correctly empty (no
+model-tagged dispatch rows yet). Weekly-report jq verified against day files
+(model × samples × maxFree × unknownEver distribution; ollama reads
+`2 / 0` post-fix). Soak-in clock starts 2026-12-27 02:07 UTC; ≥4 h before
+Step 6 sign-off.
+
+**Step 6 — open items.** (a) ≥4 h of recorder rows; (b) derived-rung live
+staging decision stays with the soak; (c) swap to the GUI dev instance for
+the soak's later hours is compatible — same ports except the 11436 note;
+(d) fleet-side `vl` advertising: TXT proves `vl=8000`, mixed-fleet vLLM
+rows ride the same fixed seams and will show up in fleet snapshots.
+
