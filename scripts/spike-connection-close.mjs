@@ -114,12 +114,15 @@ async function fireGeneration(url, body, planAbort, timeoutMs = 300_000) {
       // error row instead of hanging the spike.
       signal: AbortSignal.any([ac.signal, AbortSignal.timeout(timeoutMs)]),
     });
-    const text = await res.text(); // non-streaming: the whole body
+    const text = await res.text(); // non-streaming: consume the whole body
+    // Only counts derived from the body are reported; the body itself is
+    // never emitted (no response content in the evidence, by construction).
+    const m = /"eval_count"\s*:\s*(\d+)/.exec(text);
     return {
       outcome: res.status,
       wallMs: wall(),
-      responseText: text.slice(0, 400),
-      responseTail: text.slice(-300),
+      responseBytes: text.length,
+      responseEvalCount: m ? Number(m[1]) : null,
       abortedAtMs,
     };
   } catch (err) {
@@ -178,7 +181,7 @@ async function runCounterEngine(name) {
   }
 
   if (attempt.outcome !== "aborted") {
-    return { engine: name, model, verdict: "UNKNOWN", reasons: [`generation ${attempt.outcome}, not aborted (${attempt.error ?? attempt.responseText ?? ""})`], series };
+    return { engine: name, model, verdict: "UNKNOWN", reasons: [`generation ${attempt.outcome}, not aborted (error: ${attempt.error ?? "none"}; response ${attempt.responseBytes ?? "?"} bytes)`], series };
   }
 
   // Post-abort observation on the engine's own counters.
@@ -250,7 +253,7 @@ async function counterAttempt(name, base, model, scrape, fixedAbortMs) {
       setTimeout(() => clearInterval(poll), 120_000).unref?.();
     },
   );
-  log({ engine: name, kind: "attempt", outcome: attempt.outcome, wallMs: attempt.wallMs, abortedAtMs: attempt.abortedAtMs, decision: decided, error: attempt.error, responseText: attempt.responseText });
+  log({ engine: name, kind: "attempt", outcome: attempt.outcome, wallMs: attempt.wallMs, abortedAtMs: attempt.abortedAtMs, decision: decided, error: attempt.error, responseBytes: attempt.responseBytes });
   attempt.genBaseline = before.gen;
   return attempt;
 }
@@ -298,7 +301,7 @@ async function runOllama() {
   const evalRate = calib.json?.eval_count && calib.json?.eval_duration ? calib.json.eval_count / (calib.json.eval_duration / 1e9) : null;
   log({ engine: name, kind: "calibration", status: calib.status, wallMs: calib.ms, evalCount, rateTps: evalRate === null ? null : Number(evalRate.toFixed(1)) });
   if (!calib.json || evalRate === null) {
-    return { engine: name, verdict: "UNKNOWN", reasons: [`calibration failed (status ${calib.status}: ${calib.text})`], series: [] };
+    return { engine: name, verdict: "UNKNOWN", reasons: [`calibration failed (status ${calib.status} after ${calib.ms} ms; body not recorded)`], series: [] };
   }
 
   const baseProbe1 = await ollamaProbe(base, model);
@@ -371,14 +374,7 @@ async function ollamaAttempt(name, base, model, estAbortMs, fixedAbortMs) {
     { model, messages: [{ role: "user", content: COUNT_PROMPT }], stream: false, options: { num_predict: MAX_TOKENS, temperature: 0 } },
     (ac) => setTimeout(() => ac.abort(), abortMs).unref?.(),
   );
-  let responseEvalCount = null;
-  if (attempt.outcome === 200) {
-    // The body is only kept truncated for the record; scrape eval_count from the tail.
-    const m = /"eval_count"\s*:\s*(\d+)/.exec(attempt.responseTail ?? "");
-    responseEvalCount = m ? Number(m[1]) : null;
-  }
-  log({ engine: name, kind: "attempt", outcome: attempt.outcome, wallMs: attempt.wallMs, abortedAtMs: attempt.abortedAtMs, abortTargetMs: abortMs, responseEvalCount, error: attempt.error });
-  attempt.responseEvalCount = responseEvalCount;
+  log({ engine: name, kind: "attempt", outcome: attempt.outcome, wallMs: attempt.wallMs, abortedAtMs: attempt.abortedAtMs, abortTargetMs: abortMs, responseEvalCount: attempt.responseEvalCount, responseBytes: attempt.responseBytes, error: attempt.error });
   return attempt;
 }
 

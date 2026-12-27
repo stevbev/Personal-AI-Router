@@ -207,15 +207,19 @@ client connection aborted at ~40% of decode (token-counter-gated where the
 engine exposes counters, wall-timed at 40% of a calibrated duration otherwise),
 then 120 s watching the engine's own progress surface. Measured client-side
 through each engine's PAIR facade, so verdicts describe the deployed
-facade+engine stack — the surface stage-4 cancellation work faces. Raw NDJSON
-series, method detail, and the ollama control test:
-`.superpowers/sdd/2026-12-27-pair-routing-stage3-block2a-estimator/task-1-report.md`.
+facade+engine stack — the surface stage-4 cancellation work faces. Tracked
+evidence lives in `docs/superpowers/plans/2026-12-27-spike-evidence/`:
+`task-1-evidence-run1.ndjson` + `task-1-evidence-run2.ndjson` (raw NDJSON
+series, mechanically sanitized of response bodies — ledger (6)) and
+`ollama-control-test.md` (control-test transcript). The verdict-bearing
+counter rows are also condensed at the end of this record; a fuller working
+report exists only in the run's scratch tree (`.superpowers/`, untracked).
 
 | Engine | Verdict | Evidence | Timestamp (UTC) |
 |---|---|---|---|
 | vLLM `kjarni-ai/Qwen2.5-0.5B-Instruct` (127.0.0.1:8000) | stops-on-close | Closed at exactly 410/1024 decoded tokens; `vllm:generation_tokens_total` grew 0 tokens for 120 s after close (67407→67407) and `vllm:num_requests_running` went 1→0 within ~0.6 s. Run 1 agrees (+0 tokens). | 2026-12-27T05:07:23Z |
 | llama.cpp `mradermacher/Qwen2.5-0.5B-GGUF:Q4_K_M` (127.0.0.1:8080) | keeps-generating | Closed mid-generation at 1548 ms (`llamacpp:requests_processing`=1 at close); after close the engine finished the request to the **full 1024-token cap** — `llamacpp:tokens_predicted_total` +1024 (2236→3260) — freeing the slot ≈0.5–2 s post-close. Run 1 (04:58:01Z) identical (+1024 recorded post-close, still processing at +2 s). Counter batches at completion, so the growth shape is coarse but the completed-to-cap request post-close is unambiguous. | 2026-12-27T05:05:18Z |
-| ollama `qwen2.5-coder:0.5b` (127.0.0.1:11436) | UNKNOWN | Closed at 1581 ms of an ≈3.9 s calibrated generation (~312 t/s), in flight. No token counter through the facade; the 1-token probe method was disqualified by control test — a probe returned in 13 ms while a 1024-token generation was verifiably still running, so this hub's ollama serves concurrently and probe timing is blind to in-flight work. Fast probes post-close (16–45 ms vs 8.5 ms baseline) therefore distinguish nothing; no GPU telemetry authorized (powermetrics needs sudo; no nvidia-smi on macOS). | 2026-12-27T05:11:27Z |
+| ollama `qwen2.5-coder:0.5b` (127.0.0.1:11436) | UNKNOWN | Closed at 1581 ms of an ≈3.9 s calibrated generation (~312 t/s), in flight. No token counter through the facade; the 1-token probe method was disqualified by control test — a probe returned in 13 ms while a 1024-token generation was verifiably still running, so this hub's ollama serves concurrently and probe timing is blind to in-flight work. Fast probes post-close (9–39 ms in-window vs 8.5 ms baseline; see condensed series below) therefore distinguish nothing; no GPU telemetry authorized (powermetrics needs sudo; no nvidia-smi on macOS). | 2026-12-27T05:11:27Z |
 | LM Studio `qwen2.5-coder-0.5b-instruct-mlx` (127.0.0.1:1234) | UNKNOWN | Not fired: preflight native `/api/v0/models` reports `state="not-loaded"`; hub rule — fire at loaded rows only, never provoke a cold load. Independently no `/metrics`/progress surface through the facade, so even loaded the observation would be probe-timing-only (see ollama control test). | 2026-12-27T05:00:02Z |
 
 Method notes and honesty ledger: (1) hub log `facade enabled` lines confirmed
@@ -228,10 +232,102 @@ the row honestly read `loaded` when the spike fired, which is what the
 loaded-rows rule gates on. (3) First prompt shape let small models stop early
 (answer with code and quit); the seeded (`1..80`), greedy variant was used from
 run 2 (vLLM pilot: finish_reason `length` at exactly 1024). (4) The run-2 ollama
-observation loop paced 2 s apart for 108 s, then a pacing bug fired ~700 unpaced
+observation loop paced 2 s apart for 108 s, then a pacing bug fired ~1700 unpaced
 1-token probes in the final 12 s (all values after the verdict window; small
-load, disclosed); the committed script ends the window cleanly. (5) The spike
-cannot separate facade from engine for llama.cpp: whether the proxy held the
-upstream open or llama-server ignored the close, the GPU kept burning — either
-way stage 4 needs explicit upstream cancellation for engines that never observe
-the hang-up.
+load, disclosed; the tracked run-2 NDJSON carries these rows unaltered —
+1757 ollama observation rows); the committed script ends the window cleanly.
+(5) The spike cannot separate facade from engine for llama.cpp: whether the
+proxy held the upstream open or llama-server ignored the close, the GPU kept
+burning — either way stage 4 needs explicit upstream cancellation for engines
+that never observe the hang-up. (6) The tracked evidence NDJSONs were produced
+with `jq -c 'del(.responseText, .responseTail)'` from the run files, because
+the pre-fix script emitted truncated chat response bodies in `responseText`
+(run-1 attempt rows); the committed script now emits only `responseBytes` /
+`responseEvalCount` counts, never body text. (7) ollama also entered VRAM as a
+measurement side-effect: run-1 preflight `/api/ps` through the facade answered
+`{"models":[]}` and run-1's calibration request took 7907 ms (model load
+included) against 878 ms warm for the same request in run 2 — the spike's own
+calibration woke `qwen2.5-coder:0.5b`; disclosed alongside (2). (8) The ollama
+post-close probe range in the verdict window (t ≤ 17.4 s) was 9–39 ms against
+the 8.5 ms baseline; values above 40 ms appear only in post-window rows.
+
+Verdict-bearing condensed series (t from connection close; counter engines as
+`+Ns:token-counter/running-gauge`, ollama as `+Ns:probe-ms/resident-models`;
+every 2 s sample, full rows including timing metadata in the tracked NDJSONs):
+
+- vLLM run 2 (primary; closed at 4222 ms request time when the counter crossed
+  410/1024 decoded; gen@close 67407, running 1 at close, 0 by close+0.6 s):
+
+  ```text
+  +2s:67407/0, +4s:67407/0, +6s:67407/0, +8s:67407/0, +10s:67407/0, +12s:67407/0,
+  +14s:67407/0, +16s:67407/0, +18s:67407/0, +20s:67407/0, +22s:67407/0, +24s:67407/0,
+  +26s:67407/0, +28s:67407/0, +30s:67407/0, +32s:67407/0, +34s:67407/0, +36s:67407/0,
+  +38s:67407/0, +40s:67407/0, +42s:67407/0, +44s:67407/0, +46s:67407/0, +48s:67407/0,
+  +50s:67407/0, +52s:67407/0, +54s:67407/0, +56s:67407/0, +58s:67407/0, +60s:67407/0,
+  +62s:67407/0, +65s:67407/0, +67s:67407/0, +69s:67407/0, +71s:67407/0, +73s:67407/0,
+  +75s:67407/0, +77s:67407/0, +79s:67407/0, +81s:67407/0, +83s:67407/0, +85s:67407/0,
+  +87s:67407/0, +89s:67407/0, +91s:67407/0, +93s:67407/0, +95s:67407/0, +97s:67407/0,
+  +99s:67407/0, +101s:67407/0, +103s:67407/0, +105s:67407/0, +107s:67407/0, +109s:67407/0,
+  +111s:67407/0, +113s:67407/0, +115s:67407/0, +117s:67407/0, +119s:67407/0, +121s:67407/0
+  ```
+
+- vLLM run 1 (short-answer generation, closed at 137 ms; gen@close 65973):
+
+  ```text
+  +2s:65973/0, +4s:65973/0, +6s:65973/0, +8s:65973/0, +10s:65973/0, +12s:65973/0,
+  +14s:65973/0, +16s:65973/0, +18s:65973/0, +20s:65973/0, +22s:65973/0, +24s:65973/0,
+  +26s:65973/0, +28s:65973/0, +30s:65973/0, +32s:65973/0, +34s:65973/0, +36s:65973/0,
+  +38s:65973/0, +40s:65973/0, +42s:65973/0, +44s:65973/0, +46s:65973/0, +48s:65973/0,
+  +50s:65973/0, +52s:65973/0, +54s:65973/0, +56s:65973/0, +58s:65973/0, +60s:65973/0,
+  +62s:65973/0, +64s:65973/0, +66s:65973/0, +69s:65973/0, +71s:65973/0, +73s:65973/0,
+  +75s:65973/0, +77s:65973/0, +79s:65973/0, +81s:65973/0, +83s:65973/0, +85s:65973/0,
+  +87s:65973/0, +89s:65973/0, +91s:65973/0, +93s:65973/0, +95s:65973/0, +97s:65973/0,
+  +99s:65973/0, +101s:65973/0, +103s:65973/0, +105s:65973/0, +107s:65973/0, +109s:65973/0,
+  +111s:65973/0, +113s:65973/0, +115s:65973/0, +117s:65973/0, +119s:65973/0, +121s:65973/0
+  ```
+
+- llama.cpp run 2 (closed at 1548 ms; gen@close 2236, running 1 at close and
+  at close+0.6 s — the rest of the request generated after the hang-up):
+
+  ```text
+  +2s:3260/0, +4s:3260/0, +6s:3260/0, +8s:3260/0, +10s:3260/0, +12s:3260/0, +14s:3260/0,
+  +16s:3260/0, +18s:3260/0, +20s:3260/0, +22s:3260/0, +24s:3260/0, +26s:3260/0, +28s:3260/0,
+  +30s:3260/0, +32s:3260/0, +34s:3260/0, +36s:3260/0, +38s:3260/0, +40s:3260/0, +42s:3260/0,
+  +44s:3260/0, +46s:3260/0, +48s:3260/0, +50s:3260/0, +52s:3260/0, +54s:3260/0, +56s:3260/0,
+  +58s:3260/0, +60s:3260/0, +62s:3260/0, +64s:3260/0, +66s:3260/0, +68s:3260/0, +70s:3260/0,
+  +72s:3260/0, +74s:3260/0, +76s:3260/0, +78s:3260/0, +80s:3260/0, +82s:3260/0, +84s:3260/0,
+  +86s:3260/0, +88s:3260/0, +90s:3260/0, +92s:3260/0, +94s:3260/0, +96s:3260/0, +98s:3260/0,
+  +100s:3260/0, +102s:3260/0, +104s:3260/0, +106s:3260/0, +108s:3260/0, +110s:3260/0,
+  +112s:3260/0, +114s:3260/0, +116s:3260/0, +118s:3260/0, +120s:3260/0
+  ```
+
+- llama.cpp run 1 (closed at 289 ms; gen@close 188; still `running=1` at +2 s,
+  +1024 recorded by +4 s):
+
+  ```text
+  +2s:188/1, +4s:1212/0, +6s:1212/0, +8s:1212/0, +10s:1212/0, +12s:1212/0, +14s:1212/0,
+  +16s:1212/0, +18s:1212/0, +20s:1212/0, +22s:1212/0, +24s:1212/0, +26s:1212/0, +28s:1212/0,
+  +30s:1212/0, +32s:1212/0, +34s:1212/0, +36s:1212/0, +38s:1212/0, +40s:1212/0, +42s:1212/0,
+  +44s:1212/0, +46s:1212/0, +48s:1212/0, +50s:1212/0, +52s:1212/0, +54s:1212/0, +56s:1212/0,
+  +58s:1212/0, +60s:1212/0, +62s:1212/0, +64s:1212/0, +66s:1212/0, +68s:1212/0, +70s:1212/0,
+  +72s:1212/0, +74s:1212/0, +76s:1212/0, +78s:1212/0, +80s:1212/0, +82s:1212/0, +84s:1212/0,
+  +86s:1212/0, +88s:1212/0, +90s:1212/0, +92s:1212/0, +94s:1212/0, +96s:1212/0, +98s:1212/0,
+  +100s:1212/0, +102s:1212/0, +104s:1212/0, +106s:1212/0, +108s:1212/0, +110s:1212/0,
+  +112s:1212/0, +114s:1212/0, +116s:1212/0, +118s:1212/0, +120s:1212/0
+  ```
+
+- ollama run 2 (closed at 1581 ms of an ≈3952 ms calibrated generation; probe
+  baseline 8.5 ms; model resident throughout — every row's second field is 1;
+  ~1700 unpaced post-window rows per ledger (4) are omitted here, present in
+  the NDJSON):
+
+  ```text
+  +0s:9ms/1, +2s:28ms/1, +4s:38ms/1, +6s:39ms/1, +8s:23ms/1, +10s:35ms/1, +12s:16ms/1,
+  +14s:39ms/1, +16s:37ms/1, +18s:24ms/1, +20s:16ms/1, +22s:22ms/1, +24s:33ms/1, +26s:41ms/1,
+  +29s:39ms/1, +31s:31ms/1, +33s:35ms/1, +35s:45ms/1, +37s:43ms/1, +39s:38ms/1, +41s:40ms/1,
+  +43s:36ms/1, +45s:31ms/1, +47s:35ms/1, +49s:34ms/1, +51s:26ms/1, +53s:28ms/1, +55s:42ms/1,
+  +57s:35ms/1, +59s:29ms/1, +61s:26ms/1, +63s:29ms/1, +65s:42ms/1, +67s:22ms/1, +69s:41ms/1,
+  +71s:42ms/1, +73s:35ms/1, +75s:36ms/1, +78s:41ms/1, +80s:25ms/1, +82s:21ms/1, +84s:34ms/1,
+  +86s:43ms/1, +88s:47ms/1, +90s:33ms/1, +92s:37ms/1, +94s:33ms/1, +96s:38ms/1, +98s:42ms/1,
+  +100s:41ms/1, +102s:41ms/1, +104s:35ms/1, +106s:29ms/1, +108s:23ms/1
+  ```
