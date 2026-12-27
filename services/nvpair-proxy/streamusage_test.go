@@ -227,13 +227,44 @@ func TestUsageTailParser_OllamaNativeNeverStripsOnlyObserves(t *testing.T) {
 	assert.Nil(t, calls[0].CachedTokens, "the native record's cached count is out of this task's scope")
 }
 
+func TestUsageTailParser_NativeNonStreamingProducesNoObservation(t *testing.T) {
+	// Ruling R2A-6: a non-streaming native response states nothing about
+	// first-content timing (its ttfb ≈ wall), and the scheduler derives the
+	// decode span from wallMs − ttfbMs — such a sample would claim thousands
+	// of tok/s and poison the estimator. So native observation is gated on
+	// the request declaring "stream":true; without it the route classifies
+	// none and the single done:true record of a buffered response can never
+	// reach the estimator.
+	ollama, ok := profileFor("ollama")
+	require.True(t, ok)
+	require.Equal(t, usageDialectObserveNative, ollama.usageDialect(http.MethodPost, "/api/chat", true),
+		"a streaming native request still observes")
+	assert.Equal(t, usageDialectNone, ollama.usageDialect(http.MethodPost, "/api/chat", false),
+		"a non-streaming native request grows no tail")
+	assert.Equal(t, usageDialectNone, ollama.usageDialect(http.MethodPost, "/api/generate", false),
+		"a non-streaming native request grows no tail")
+
+	// The gated classifier's answer is what the copy path attaches, so show
+	// the whole chain: the none parser the gate produces passes the done
+	// record through and never fires an observation.
+	stream := nativeDoneRecord + "\n"
+	var calls int
+	parser := newUsageTailParser(usageDialectNone, func(u usageObservation) { calls++ })
+	tail := &usageTail{rc: &dribbleReader{data: []byte(stream)}, parser: parser, strip: false}
+
+	got, err := io.ReadAll(tail)
+	require.NoError(t, err)
+	assert.Equal(t, stream, string(got), "bytes pass through untouched")
+	assert.Zero(t, calls, "a non-streaming native response produces no observation")
+}
+
 func TestUsageTailParser_AntropicNeverParses(t *testing.T) {
 	// Anthropic-dialect routes carry usage in message_delta events, which are
 	// out of scope this task. The classifier marks them non-observable on
 	// every profile, and a non-observable parser never calls the observer
 	// even when usage-shaped bytes flow through it.
 	for _, profile := range profiles {
-		assert.Equal(t, usageDialectNone, profile.usageDialect(http.MethodPost, "/v1/messages"),
+		assert.Equal(t, usageDialectNone, profile.usageDialect(http.MethodPost, "/v1/messages", true),
 			"Anthropic route on the %s profile", profile.Name)
 	}
 
@@ -253,30 +284,37 @@ func TestUsageTailParser_AntropicNeverParses(t *testing.T) {
 }
 
 func TestUsageDialect_PerProfileRouteTable(t *testing.T) {
-	// The dialect table (P-B7): injection on OpenAI-compat routes of
-	// llamacpp/vLLM/ollama, observe-only on Ollama's native generation
-	// routes, nothing on LM Studio (its usage support is unvalidated) or on
-	// Anthropic routes.
+	// The dialect table (P-B7): injection on the two readable OpenAI chat
+	// routes of llamacpp/vLLM/ollama, observe-only on Ollama's native
+	// generation routes (streaming requests only, ruling R2A-6), and nothing
+	// on /v1/responses (ruling R2A-5), LM Studio (its usage support is
+	// unvalidated), or Anthropic routes.
+	const streaming = true
 	injectable := []string{"ollama", "llamacpp", "vllm"}
 	for _, name := range injectable {
 		profile, ok := profileFor(name)
 		require.True(t, ok, "%s profile missing", name)
 		assert.True(t, profile.UsageInjectable, "%s is usage-injectable", name)
-		assert.Equal(t, usageDialectInjectOpenAI, profile.usageDialect(http.MethodPost, "/v1/chat/completions"), name)
-		assert.Equal(t, usageDialectInjectOpenAI, profile.usageDialect(http.MethodPost, "/v1/completions"), name)
+		assert.Equal(t, usageDialectInjectOpenAI, profile.usageDialect(http.MethodPost, "/v1/chat/completions", streaming), name)
+		assert.Equal(t, usageDialectInjectOpenAI, profile.usageDialect(http.MethodPost, "/v1/completions", streaming), name)
+		// Ruling R2A-5: /v1/responses answers in the responses dialect, whose
+		// usage rides an event shape the parser cannot read — injecting there
+		// is pure risk with no observation to show for it, so the route is
+		// classified none: no injection, no parse.
+		assert.Equal(t, usageDialectNone, profile.usageDialect(http.MethodPost, "/v1/responses", streaming), name)
 	}
 
 	ollama, ok := profileFor("ollama")
 	require.True(t, ok)
-	assert.Equal(t, usageDialectObserveNative, ollama.usageDialect(http.MethodPost, "/api/chat"), "ollama native /api/chat observes")
-	assert.Equal(t, usageDialectObserveNative, ollama.usageDialect(http.MethodPost, "/api/generate"), "ollama native /api/generate observes")
-	assert.Equal(t, usageDialectNone, ollama.usageDialect(http.MethodGet, "/v1/chat/completions"), "non-POST is never observable")
-	assert.Equal(t, usageDialectNone, ollama.usageDialect(http.MethodPost, "/api/pull"), "unclassified paths are never observable")
+	assert.Equal(t, usageDialectObserveNative, ollama.usageDialect(http.MethodPost, "/api/chat", streaming), "ollama native /api/chat observes")
+	assert.Equal(t, usageDialectObserveNative, ollama.usageDialect(http.MethodPost, "/api/generate", streaming), "ollama native /api/generate observes")
+	assert.Equal(t, usageDialectNone, ollama.usageDialect(http.MethodGet, "/v1/chat/completions", streaming), "non-POST is never observable")
+	assert.Equal(t, usageDialectNone, ollama.usageDialect(http.MethodPost, "/api/pull", streaming), "unclassified paths are never observable")
 
 	lmstudio, ok := profileFor("lmstudio")
 	require.True(t, ok)
 	assert.False(t, lmstudio.UsageInjectable, "LM Studio's usage support is unvalidated — recorded as unknown")
-	assert.Equal(t, usageDialectNone, lmstudio.usageDialect(http.MethodPost, "/v1/chat/completions"), "LM Studio never injects")
+	assert.Equal(t, usageDialectNone, lmstudio.usageDialect(http.MethodPost, "/v1/chat/completions", streaming), "LM Studio never injects")
 }
 
 // newUsageStreamEngine returns a fake OpenAI-dialect engine: it captures each
@@ -441,6 +479,30 @@ func TestHandlePlain_OllamaNativeStream_PassesThroughUntouched(t *testing.T) {
 	defer mu.Unlock()
 	assert.Equal(t, clientBody, sentBody, "native request never injected")
 	assert.Equal(t, nativeStream, rec.Body.String(), "native response passes through untouched")
+}
+
+func TestHandlePlain_ResponsesStream_IsForwardedByteIdentical(t *testing.T) {
+	// Ruling R2A-5: the tail parser cannot read the responses dialect's usage
+	// (a different event shape), so /v1/responses is never injected — not
+	// even when the request streams and the profile is injectable. The
+	// client's body must reach the engine exactly as sent, with no
+	// stream_options added.
+	profile, ok := profileFor("ollama")
+	require.True(t, ok)
+	engine, captured := newUsageStreamEngine(t)
+
+	disc := NewDiscovery()
+	disc.AddManual(nodeForModel(t, "engine", engine.URL, "qwen3:latest"))
+	p := testProxy(profile, disc, profile.FacadePort)
+
+	clientBody := `{"model":"qwen3:latest","input":"hi","stream":true}`
+	rec := streamThroughFacade(t, p, "/v1/responses", clientBody)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+
+	sentBody, sentLength := captured()
+	assert.Equal(t, clientBody, sentBody, "the responses route must not receive an injected stream_options")
+	assert.Equal(t, int64(len(sentBody)), sentLength)
+	assert.Equal(t, engineStream(false), rec.Body.String(), "the client sees the engine's stream verbatim")
 }
 
 func TestObservePeerUsage_NeverStripsTheTail(t *testing.T) {

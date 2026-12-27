@@ -180,7 +180,7 @@ func (f *facade) handleClusterIngress(w http.ResponseWriter, r *http.Request) {
 		copy := r.Clone(r.Context())
 		copy.URL.Host = target.Host
 		proxy.Transport = f.requestTransport(proxy.Transport, copy, model)
-		f.observePeerUsage(proxy, f.profile.usageDialect(r.Method, r.URL.Path), model)
+		f.observePeerUsage(proxy, f.profile.usageDialect(r.Method, r.URL.Path, bodyRequestsStream(body)), model)
 		proxy.ServeHTTP(w, r)
 		return
 	}

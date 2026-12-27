@@ -25,7 +25,12 @@ package main
 //
 // The dialect of a request (which record shape carries usage, whether the
 // request may be injected, whether the tail may be stripped) is classified by
-// engineProfile.usageDialect in engines.go.
+// engineProfile.usageDialect in engines.go. No non-streaming response is ever
+// observed: OpenAI-dialect usage only arrives as SSE events a buffered
+// response never grows, and Ollama-native observation is gated on the request
+// declaring stream:true (ruling R2A-6) — a buffered native response would
+// state nothing about first-content timing, so its done:true record must not
+// reach the estimator.
 
 import (
 	"bytes"
@@ -67,12 +72,7 @@ func injectUsageOptions(body []byte) ([]byte, bool) {
 		// missing key is not an invitation to add one.
 		return body, false
 	}
-	streamRaw, ok := fields["stream"]
-	if !ok {
-		return body, false
-	}
-	var stream bool
-	if err := json.Unmarshal(streamRaw, &stream); err != nil || !stream {
+	if !streamFieldIsTrue(fields) {
 		return body, false
 	}
 	fields["stream_options"] = json.RawMessage(`{"include_usage":true}`)
@@ -81,6 +81,32 @@ func injectUsageOptions(body []byte) ([]byte, bool) {
 		return body, false
 	}
 	return out, true
+}
+
+// bodyRequestsStream reports whether a buffered request body declares
+// "stream":true — the fact that separates a stream whose first byte carries
+// timing meaning from a buffered response whose arrival time says nothing
+// about generation speed. Absent, non-boolean, false, or an unparseable body
+// are all "no": absent ≠ zero, and a body that cannot be read is not a body
+// whose stream flag can be trusted.
+func bodyRequestsStream(body []byte) bool {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(body, &fields); err != nil {
+		return false
+	}
+	return streamFieldIsTrue(fields)
+}
+
+// streamFieldIsTrue reports whether an already-parsed body's "stream" field
+// is the JSON boolean true. Shared with injectUsageOptions so "a streaming
+// request" means exactly one thing across injection and observation.
+func streamFieldIsTrue(fields map[string]json.RawMessage) bool {
+	streamRaw, ok := fields["stream"]
+	if !ok {
+		return false
+	}
+	var stream bool
+	return json.Unmarshal(streamRaw, &stream) == nil && stream
 }
 
 // usageObservation is one completed request's token counts, as observed from
@@ -154,7 +180,10 @@ func newUsageTailParser(dialect usageDialect, onUsage func(usageObservation)) *u
 //     usage in its final content chunk) is observed but never stripped —
 //     removing it would drop content.
 //   - Ollama-native: the done:true record's prompt_eval_count/eval_count are
-//     observed; nothing native is ever strippable.
+//     observed; nothing native is ever strippable. The classifier hands this
+//     dialect only to streaming requests (ruling R2A-6), so a done:true
+//     record reaching the parser here is one from a stream whose timing the
+//     estimator can trust.
 //   - Everything else (Anthropic routes, LM Studio, unclassified paths):
 //     never parsed, never fired.
 func (t *usageTailParser) record(line []byte) bool {

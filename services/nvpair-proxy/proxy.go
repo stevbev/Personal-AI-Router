@@ -1373,9 +1373,13 @@ func (f *facade) handleHTTP(w http.ResponseWriter, r *http.Request) {
 	// forwarded byte-identical, and a body that cannot be safely rewritten is
 	// never mutated "best effort" (absent ≠ zero).
 	//
-	// The dialect classifier already gates on the inference role, so this
-	// reaches exactly the classified OpenAI-compat inference routes of
-	// injectable profiles. A body whose read errored is never rewritten —
+	// The dialect classifier already gates on the inference role and names
+	// exactly the OpenAI chat routes the parser can read back — never
+	// /v1/responses, whose dialect's usage shape it cannot observe, so
+	// injection there would be pure risk with no benefit (ruling R2A-5) —
+	// and gates Ollama-native observation on the request declaring
+	// stream:true, so a buffered native response never reaches the estimator
+	// (ruling R2A-6). A body whose read errored is never rewritten —
 	// whatever bytes arrived before the failure are forwarded as they are,
 	// not mutated on a best-effort parse. The re-encoded body is what every
 	// attempt replays; the attempt loop recomputes attemptReq.ContentLength
@@ -1384,9 +1388,9 @@ func (f *facade) handleHTTP(w http.ResponseWriter, r *http.Request) {
 	// injected streams — with --no-usage-injection, or when the client set
 	// stream_options itself, observation still runs but not one byte is held
 	// back).
-	usageDialect := f.profile.usageDialect(r.Method, r.URL.Path)
+	dialect := f.profile.usageDialect(r.Method, r.URL.Path, bodyRequestsStream(bodyBytes))
 	usageInjected := false
-	if usageDialect == usageDialectInjectOpenAI && bodyErr == nil && !p.noUsageInjection && bodyBytes != nil {
+	if dialect == usageDialectInjectOpenAI && bodyErr == nil && !p.noUsageInjection && bodyBytes != nil {
 		if injected, ok := injectUsageOptions(bodyBytes); ok {
 			bodyBytes = injected
 			usageInjected = true
@@ -2044,8 +2048,8 @@ func (f *facade) handleHTTP(w http.ResponseWriter, r *http.Request) {
 		// in by the triple alone. Task 4 binds the id to its per-request
 		// accumulator; an attempt that never commits simply never fires.
 		var usageParser *usageTailParser
-		if usageDialect != usageDialectNone {
-			usageParser = p.usageObserver(usageDialect, f.profile.Name, cand.id, model, p.nextUsageAttemptID.Add(1))
+		if dialect != usageDialectNone {
+			usageParser = p.usageObserver(dialect, f.profile.Name, cand.id, model, p.nextUsageAttemptID.Add(1))
 		}
 		retry := false
 		sc := &statusCapture{ResponseWriter: w, status: http.StatusOK, idle: idleClientWriteTimeout}

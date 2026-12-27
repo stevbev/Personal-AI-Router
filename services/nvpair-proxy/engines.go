@@ -140,7 +140,8 @@ type engineProfile struct {
 	SupportsHostAlias bool
 
 	// UsageInjectable reports whether PAIR may add stream_options.include_usage
-	// to this engine's OpenAI-dialect streaming requests (spec §6.6, P-B7).
+	// to this engine's OpenAI-dialect streaming requests (spec §6.6, P-B7) —
+	// on the routes openAIUsagePaths names, which the parser can read back.
 	// llama.cpp and vLLM honor the option and grow a usage tail only when it
 	// is set; Ollama's OpenAI-compat layer populates usage in its final chunk
 	// either way, so injection there is harmless and observation uniform.
@@ -218,20 +219,29 @@ type usageDialect int
 const (
 	// usageDialectNone is never parsed, never injected, never stripped. It
 	// covers the Anthropic routes (usage rides message_delta events — out of
-	// scope, recorded), LM Studio (its usage support is unvalidated — see
-	// engineProfile.UsageInjectable), and every non-inference or unclassified
-	// route.
+	// scope, recorded), the /v1/responses route (its usage rides the
+	// responses dialect's own event shape, which this parser cannot read —
+	// ruling R2A-5), non-streaming Ollama-native requests (see
+	// usageDialectObserveNative), LM Studio (its usage support is
+	// unvalidated — see engineProfile.UsageInjectable), and every
+	// non-inference or unclassified route.
 	usageDialectNone usageDialect = iota
 
-	// usageDialectObserveNative is Ollama's native generation surface: its
-	// terminal record already carries prompt_eval_count/eval_count, so the
-	// filter only observes. Never injected (the engine needs no request) and
-	// never stripped (the record is part of the client's stream).
+	// usageDialectObserveNative is Ollama's native generation surface for a
+	// request that declares "stream":true: its terminal record already
+	// carries prompt_eval_count/eval_count, so the filter only observes.
+	// Never injected (the engine needs no request) and never stripped (the
+	// record is part of the client's stream). A NON-streaming native request
+	// classifies none instead: its single done:true body states nothing
+	// about first-content timing (ttfb ≈ wall), and the scheduler derives
+	// the decode span from wallMs − ttfbMs, so admitting such a sample would
+	// claim thousands of tok/s and poison the estimator (ruling R2A-6).
 	usageDialectObserveNative
 
-	// usageDialectInjectOpenAI is the OpenAI-compatible surface on an engine
-	// whose UsageInjectable is set: PAIR may add stream_options.include_usage
-	// to the request, and must take the grown usage chunk back before the
+	// usageDialectInjectOpenAI is the OpenAI-compatible chat surface
+	// (/v1/chat/completions, /v1/completions) on an engine whose
+	// UsageInjectable is set: PAIR may add stream_options.include_usage to
+	// the request, and must take the grown usage chunk back before the
 	// client sees it (the strip-back rule, Review-Focus-1).
 	usageDialectInjectOpenAI
 )
@@ -245,15 +255,31 @@ var ollamaNativeUsagePaths = map[string]bool{
 	"/api/generate": true,
 }
 
+// openAIUsagePaths are the OpenAI-compatible inference routes whose
+// streaming chunk shape this filter reads. Ruling R2A-5 narrows injection
+// and observation to these two chat routes: /v1/responses answers in the
+// responses dialect — its usage rides an event shape the parser cannot
+// read, so injecting there would grow a tail nobody observes (pure risk,
+// zero benefit) — and /v1/embeddings is not generation.
+var openAIUsagePaths = map[string]bool{
+	"/v1/chat/completions": true,
+	"/v1/completions":      true,
+}
+
 // anthropicMessagesPath is the Anthropic-dialect inference route, called out
 // explicitly so the classifier reads as a decision rather than a gap.
 const anthropicMessagesPath = "/v1/messages"
 
-// usageDialect classifies one request path for usage observation. The route
+// usageDialect classifies one request for usage observation. The route
 // table is the authority on what is inference (roleFor), so an unclassified
 // path — /api/pull, /api/ps, a verbatim-forwarded oddity — is never
-// observable whatever its body looks like.
-func (p engineProfile) usageDialect(method, path string) usageDialect {
+// observable whatever its body looks like. streaming says whether the
+// request body declared "stream":true (see bodyRequestsStream); only the
+// native dialect consults it, because a buffered native response is
+// indistinguishable from a done:true record and states nothing about
+// first-content timing (ruling R2A-6), while OpenAI-dialect usage only ever
+// arrives as SSE events that a buffered response never grows.
+func (p engineProfile) usageDialect(method, path string, streaming bool) usageDialect {
 	if method != http.MethodPost {
 		return usageDialectNone
 	}
@@ -268,25 +294,18 @@ func (p engineProfile) usageDialect(method, path string) usageDialect {
 		return usageDialectNone
 	case p.Name == "ollama" && ollamaNativeUsagePaths[path]:
 		// The native paths exist only in Ollama's route table; the name check
-		// keeps that scoping explicit rather than inferred.
+		// keeps that scoping explicit rather than inferred. Only a streaming
+		// request observes: a buffered native response would poison the
+		// estimator's decode span (ruling R2A-6).
+		if !streaming {
+			return usageDialectNone
+		}
 		return usageDialectObserveNative
-	case p.UsageInjectable && p.servesOpenAIInference(path):
+	case p.UsageInjectable && openAIUsagePaths[path]:
 		return usageDialectInjectOpenAI
 	default:
 		return usageDialectNone
 	}
-}
-
-// servesOpenAIInference reports whether the path is one of the shared
-// OpenAI-compatible inference routes, read from the route table itself so the
-// dialect can never drift from the surface the proxy actually classifies.
-func (p engineProfile) servesOpenAIInference(path string) bool {
-	for _, r := range openAIInferenceRoutes {
-		if r.Path == path && r.Role == roleInferencePOST {
-			return true
-		}
-	}
-	return false
 }
 
 var profiles = buildProfiles()
