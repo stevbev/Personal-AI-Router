@@ -1,3 +1,8 @@
+<!--
+SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+SPDX-License-Identifier: Apache-2.0
+-->
+
 # Routing Stage 3 Block 2A — Estimator Subsystem and Checkpoint 2 Implementation Plan
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
@@ -189,3 +194,44 @@
 ## Deferred to plan 2B (interfaces exist only after this block lands)
 
 Availability bearer token (Part 4 — proxy token store + add/rotate/revoke RPCs + Settings → Service card); Ollama parallel editable control (`launch_fields.go` schema extension; note `settings.go:37-44` already range-checks 1–4096); §6.10 context gate soft→hard on P-B5's `estimateTokens`; VRAM cold-load gate (needs the hardware-record VRAM carry the proxy doesn't read yet); federated `/v1/models` enrichment (dedupe preserved); §6.8 session affinity (plumbing affinity keys through `resolveCandidates`/`reserveCandidate`; ranks inside the new comparator). Strata-layered soak (routing over strata) remains scheduled after these land.
+
+---
+
+## Spike record
+
+Task 1 (connection-close spike) ran live on the arcturus hub 2026-12-27
+04:58–05:11 UTC via `scripts/spike-connection-close.mjs` (throwaway). Question:
+when a client hangs up mid-generation, does the engine stop or keep burning
+the GPU? Each firing: non-streaming count-to-2000 generation, `max_tokens 1024`,
+client connection aborted at ~40% of decode (token-counter-gated where the
+engine exposes counters, wall-timed at 40% of a calibrated duration otherwise),
+then 120 s watching the engine's own progress surface. Measured client-side
+through each engine's PAIR facade, so verdicts describe the deployed
+facade+engine stack — the surface stage-4 cancellation work faces. Raw NDJSON
+series, method detail, and the ollama control test:
+`.superpowers/sdd/2026-12-27-pair-routing-stage3-block2a-estimator/task-1-report.md`.
+
+| Engine | Verdict | Evidence | Timestamp (UTC) |
+|---|---|---|---|
+| vLLM `kjarni-ai/Qwen2.5-0.5B-Instruct` (127.0.0.1:8000) | stops-on-close | Closed at exactly 410/1024 decoded tokens; `vllm:generation_tokens_total` grew 0 tokens for 120 s after close (67407→67407) and `vllm:num_requests_running` went 1→0 within ~0.6 s. Run 1 agrees (+0 tokens). | 2026-12-27T05:07:23Z |
+| llama.cpp `mradermacher/Qwen2.5-0.5B-GGUF:Q4_K_M` (127.0.0.1:8080) | keeps-generating | Closed mid-generation at 1548 ms (`llamacpp:requests_processing`=1 at close); after close the engine finished the request to the **full 1024-token cap** — `llamacpp:tokens_predicted_total` +1024 (2236→3260) — freeing the slot ≈0.5–2 s post-close. Run 1 (04:58:01Z) identical (+1024 recorded post-close, still processing at +2 s). Counter batches at completion, so the growth shape is coarse but the completed-to-cap request post-close is unambiguous. | 2026-12-27T05:05:18Z |
+| ollama `qwen2.5-coder:0.5b` (127.0.0.1:11436) | UNKNOWN | Closed at 1581 ms of an ≈3.9 s calibrated generation (~312 t/s), in flight. No token counter through the facade; the 1-token probe method was disqualified by control test — a probe returned in 13 ms while a 1024-token generation was verifiably still running, so this hub's ollama serves concurrently and probe timing is blind to in-flight work. Fast probes post-close (16–45 ms vs 8.5 ms baseline) therefore distinguish nothing; no GPU telemetry authorized (powermetrics needs sudo; no nvidia-smi on macOS). | 2026-12-27T05:11:27Z |
+| LM Studio `qwen2.5-coder-0.5b-instruct-mlx` (127.0.0.1:1234) | UNKNOWN | Not fired: preflight native `/api/v0/models` reports `state="not-loaded"`; hub rule — fire at loaded rows only, never provoke a cold load. Independently no `/metrics`/progress surface through the facade, so even loaded the observation would be probe-timing-only (see ollama control test). | 2026-12-27T05:00:02Z |
+
+Method notes and honesty ledger: (1) hub log `facade enabled` lines confirmed
+for all four engines before firing (ollama line reads `port=11434`; at run time
+the ollama facade answered on 11436 from `nvpair-proxy`, matching the task's
+facade map — all spike traffic used 8080/1234/11436/8000). (2) The llama.cpp
+row read `unloaded` at first check and `loaded` after the prescribed
+`/metrics?model=` reconnaissance — the facade's own relay prepared the model;
+the row honestly read `loaded` when the spike fired, which is what the
+loaded-rows rule gates on. (3) First prompt shape let small models stop early
+(answer with code and quit); the seeded (`1..80`), greedy variant was used from
+run 2 (vLLM pilot: finish_reason `length` at exactly 1024). (4) The run-2 ollama
+observation loop paced 2 s apart for 108 s, then a pacing bug fired ~700 unpaced
+1-token probes in the final 12 s (all values after the verdict window; small
+load, disclosed); the committed script ends the window cleanly. (5) The spike
+cannot separate facade from engine for llama.cpp: whether the proxy held the
+upstream open or llama-server ignored the close, the GPU kept burning — either
+way stage 4 needs explicit upstream cancellation for engines that never observe
+the hang-up.
