@@ -219,20 +219,6 @@ func (p *Proxy) shiftPairLocked(key dispatchPair, delta int, at time.Time) {
 	}
 }
 
-// reseedObservationsLocked re-anchors every live record to the dispatch ledger
-// after a snapshot replaced that ledger wholesale (setPriorityLocked). The
-// snapshot has already counted the dispatches it drops in its own pending
-// numbers, so a record that went on carrying them would report a concurrency no
-// reader of in_flight_pair can see — including the §6.7 comparison against
-// in_flight_engine. Folding first keeps everything it measured while the ledger
-// still described the request.
-func (p *Proxy) reseedObservationsLocked(at time.Time) {
-	for _, obs := range p.observing {
-		obs.foldLocked(at)
-		obs.sampleCount = p.pairInFlight[obs.pair]
-	}
-}
-
 // reapObservationsLocked drops records whose request span has not come back
 // within observationRecordTTL. A record has no lifetime past its request: a
 // finish arriving after the sweep is dropped rather than reported, because its

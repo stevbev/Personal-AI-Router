@@ -2963,12 +2963,18 @@ func freshSlotCeiling(n Node, now time.Time) (int, bool) {
 // reservation is one in-flight dispatch this proxy has made since the last
 // scheduler snapshot, held so it can be released when the request ends.
 //
-// The generation is the snapshot the reservation was counted against. A
-// snapshot supersedes every reservation taken before it — its pending counts
-// already include that work — so a release carrying an older generation is
-// dropped. Without that check a long request finishing after a snapshot would
-// decrement a counter that had already been reset, pushing a node's estimated
-// load below zero and making it look permanently idle.
+// The generation stamps the reservation's CLAIM. A snapshot supersedes every
+// claim taken before it — its pending counts already include that work — so a
+// release carrying an older generation retires no claim. Without that check a
+// long request finishing after a snapshot would decrement a claim counter that
+// had already been reset, pushing a node's estimated load below zero and making
+// it look permanently idle.
+//
+// The per-(engine, node, model) ledger count the reservation carries is NOT a
+// claim: it is this proxy's own measurement of live dispatches (R2A-15), so it
+// ends with the request whatever the generation. A stale release retires no
+// claim, but it still clears the ledger cell it added — the measurement always
+// ends with the request.
 type reservation struct {
 	nodeID     string
 	generation uint64
@@ -2980,11 +2986,11 @@ type reservation struct {
 	// modelKey and modelGeneration name the (engine, model) constrained order
 	// this dispatch was claimed against, and the frame generation it was taken
 	// under. A zero modelGeneration means no frame applied when the
-	// reservation was taken, and the per-key ledger is untouched for it; the
-	// same generation rule guards it one scope down — a release from before
+	// reservation was taken, and the per-key claims are untouched for it; the
+	// same generation rule guards them one scope down — a release from before
 	// the frame generation this claim was taken against retires nothing,
-	// because applying that frame already cleared the ledger and the claims
-	// now in it are newer requests' (§6.5.1's undercount guard on the key
+	// because applying that frame already cleared this key's claims and the
+	// ones now in it are newer requests' (§6.5.1's undercount guard on the key
 	// axis).
 	modelKey        schedulerwire.ModelKey
 	modelGeneration uint64
@@ -3363,9 +3369,11 @@ func demoteCooling(cands []candidate, cooling map[string]bool) []candidate {
 // has ended, so the node stops counting as loaded before the next snapshot
 // arrives. Safe to call on a request that never reserved.
 //
-// A release from before the current snapshot is ignored: that snapshot already
-// accounts for the work, and decrementing here would double-count the
-// completion and leave the node looking idle.
+// The per-(engine, node, model) ledger count is a measurement of live dispatches
+// and always ends with the request (R2A-15): it is decremented unconditionally.
+// The node total CLAIM is epoch-stamped: a release from before the current
+// snapshot retires no claim, because that snapshot already accounts for the work
+// and decrementing the claim would double-count the completion.
 func (p *Proxy) releaseReservation(r reservation) {
 	if !r.held {
 		return
@@ -3373,13 +3381,14 @@ func (p *Proxy) releaseReservation(r reservation) {
 	p.priorityMu.Lock()
 	defer p.priorityMu.Unlock()
 	// The per-key claim retires under the frame generation, which is the
-	// per-key ledger's own epoch and independent of the node-wide one: a
-	// node-wide snapshot says nothing about the per-key ledger, so gating this
+	// per-key claim's own epoch and independent of the node-wide one: a
+	// node-wide snapshot says nothing about the per-key claims, so gating this
 	// on the node-wide guard below would leak the claim until the next frame
 	// apply. The frame-generation rule mirrors the node-wide one one scope
 	// down — a release from before the frame this claim was taken against
-	// retires nothing, because applying that frame already cleared the ledger
-	// and the claims now in it are newer requests' (§6.5.1's undercount guard).
+	// retires nothing, because applying that frame already cleared this key's
+	// claims and the ones now in it are newer requests' (§6.5.1's undercount
+	// guard).
 	if r.modelGeneration > 0 {
 		if applied, ok := p.modelPriorities[r.modelKey]; ok && applied.frame.Generation == r.modelGeneration {
 			res := nodeModelReservation{nodeID: r.nodeID, key: r.modelKey}
@@ -3392,13 +3401,18 @@ func (p *Proxy) releaseReservation(r reservation) {
 			}
 		}
 	}
+	// R2A-15: the per-(engine, node, model) ledger is a measurement of what
+	// this proxy has live, not a claim, so it is generation-INDEPENDENT: a
+	// request that outlives a snapshot still clears its cell exactly once
+	// here. A stale generation retires no claim below; the measurement always
+	// ends with the request.
+	p.clearPairDispatchLocked(r.engine, r.nodeID, r.model)
+	// The node-total CLAIM is epoch-stamped: a release from before the current
+	// snapshot retires no claim, because that snapshot already counted the
+	// work (§6.5.1's undercount guard).
 	if r.generation != p.appliedPriorityGeneration {
 		return
 	}
-	// Paired with the increment in reserveCandidate: the same generation rule
-	// guards both, so a release from before the current snapshot retires
-	// neither the reservation nor the per-(engine, node, model) count.
-	p.clearPairDispatchLocked(r.engine, r.nodeID, r.model)
 	if r.countedOnly {
 		// The counted paths never took a node-total claim, so there is
 		// nothing to decrement here — and decrementing would retire a framed
@@ -3419,9 +3433,11 @@ func (p *Proxy) releaseReservation(r reservation) {
 // now serving it starts.
 //
 // It returns the new reservation; the old one must not be released separately.
-// A move across a snapshot boundary takes a fresh reservation rather than
-// carrying the stale one forward, because the new snapshot has already
-// superseded it.
+// The ledger count is a measurement and moves with the request unconditionally
+// (R2A-15): the old cell clears and the new one notes even when an intervening
+// snapshot retired the claim. The node-total CLAIM is epoch-stamped: a move
+// across a snapshot boundary takes a fresh claim rather than carrying the stale
+// one forward, because the new snapshot has already superseded it.
 //
 // Count-only reservations move too: the ledger count follows the node that
 // serves, while the node-total and per-key claims stay untouched, because the
@@ -3435,10 +3451,10 @@ func (p *Proxy) moveReservation(r reservation, nodeID string) reservation {
 	// The per-key claim moves with the same independence as the node-wide one:
 	// its epoch is the frame generation, not the node-wide one. A stale claim
 	// (the frame moved on) retires nothing — the newer frame's apply already
-	// cleared the ledger — and the new claim is stamped at the generation
-	// applied now, exactly as the node-wide move re-stamps across a snapshot
-	// boundary: the request is in flight on the new node under the frame in
-	// force.
+	// cleared this key's claims — and the new claim is stamped at the
+	// generation applied now, exactly as the node-wide move re-stamps across a
+	// snapshot boundary: the request is in flight on the new node under the
+	// frame in force.
 	modelGeneration := r.modelGeneration
 	if r.modelGeneration > 0 {
 		if applied, ok := p.modelPriorities[r.modelKey]; ok {
@@ -3454,15 +3470,18 @@ func (p *Proxy) moveReservation(r reservation, nodeID string) reservation {
 			modelGeneration = applied.frame.Generation
 		}
 	}
-	if r.generation == p.appliedPriorityGeneration {
-		if !r.countedOnly {
-			if p.priorityReservations[r.nodeID] <= 1 {
-				delete(p.priorityReservations, r.nodeID)
-			} else {
-				p.priorityReservations[r.nodeID]--
-			}
+	// R2A-15: the ledger is a measurement, not a claim. The count follows the
+	// node that serves even when an intervening snapshot retired the claim:
+	// clear the old cell here and note the new one below, unconditionally.
+	p.clearPairDispatchLocked(r.engine, r.nodeID, r.model)
+	// The node-total CLAIM is epoch-stamped: only the current generation's
+	// claim retires from the old node.
+	if r.generation == p.appliedPriorityGeneration && !r.countedOnly {
+		if p.priorityReservations[r.nodeID] <= 1 {
+			delete(p.priorityReservations, r.nodeID)
+		} else {
+			p.priorityReservations[r.nodeID]--
 		}
-		p.clearPairDispatchLocked(r.engine, r.nodeID, r.model)
 	}
 	if p.priorityReservations == nil {
 		p.priorityReservations = make(map[string]int)
@@ -3529,10 +3548,10 @@ func (p *Proxy) stampPairTouchLocked(key dispatchPair) {
 	p.pairTouch[key] = time.Now()
 }
 
-// clearPairDispatchLocked retires one in-flight dispatch. Caller holds
-// priorityMu, and every caller pairs it with a reservation decrement —
-// including the generation check in front of it, so a release superseded by
-// a snapshot retires neither the reservation nor this count.
+// clearPairDispatchLocked retires one in-flight dispatch from the ledger.
+// Caller holds priorityMu. The ledger is a measurement (R2A-15), so this is not
+// epoch-gated: every release and every move clears exactly one count, whether
+// or not a snapshot has since retired the reservation's claim.
 func (p *Proxy) clearPairDispatchLocked(engine, nodeID, model string) {
 	key := dispatchPair{engine: engine, nodeID: nodeID, model: model}
 	if p.pairInFlight[key] <= 1 {
@@ -3984,16 +4003,19 @@ func (p *Proxy) setPriorityLocked(priority schedulerwire.Priority) int {
 	p.priority = cleaned
 	p.priorityPending = pending
 	p.priorityGPUPressure = gpuPressure
+	// The snapshot owns the CLAIM epoch: it clears the optimistic node-total
+	// reservations because the new pending numbers already count that work —
+	// the undercount the generation stamp above guards. The observed peaks
+	// never reset here; only a proxy restart does that.
 	p.priorityReservations = make(map[string]int)
-	// The live per-(engine, node, model) counts follow the reservations they
-	// sit beside: a snapshot has already counted that work in its pending
-	// numbers. The observed peaks never reset here — only a proxy restart
-	// does that.
-	p.pairInFlight = make(map[dispatchPair]int)
-	// Live observations cannot keep counting counts this ledger no longer holds,
-	// and their concurrency label is only worth what in_flight_pair means to every
-	// other reader of it, so they fold what they measured and re-anchor here.
-	p.reseedObservationsLocked(time.Now())
+	// R2A-15: the ledger belongs to the dispatcher. pairInFlight is this
+	// proxy's own measurement of what IT has live in flight, so a snapshot —
+	// which owns ranking inputs and claims, not local liveness — must not wipe
+	// it or re-anchor the live observations measuring it. Requests outlive
+	// snapshots (seconds of streaming against ~2 snapshots/s), and the old wipe
+	// plus re-anchor crushed every mid-stream request's concurrency label to
+	// zero: the Checkpoint-2 bucket-1 collapse. The ledger stays bounded by
+	// note/clear symmetry plus reapLedgers' zero-cell and idle pruning.
 	p.appliedPriorityAt = time.Now()
 	return len(cleaned)
 }

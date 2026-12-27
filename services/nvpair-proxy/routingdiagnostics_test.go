@@ -184,15 +184,16 @@ func TestInFlightLedger_RecordsTheHighestConcurrencyItHasSeenPerNodeAndModel(t *
 	assert.Zero(t, drained, "in-flight counts must drain when every request ends")
 
 	// The peak is a measurement that outlives scheduler state: a new
-	// snapshot clears the live counts with the reservations, never the
-	// peaks. Only a proxy restart resets those.
+	// snapshot clears the claim reservations, never the peaks, and under
+	// R2A-15 it no longer touches the live dispatch counts either. Only a
+	// proxy restart resets the peaks.
 	p.SetPriority([]string{"engine"})
 	p.priorityMu.RLock()
 	peakAfterSnapshot := p.observedPeakPair[dispatchPair{engine: tc.profile.Name, nodeID: "engine", model: busyModel}]
 	liveAfterSnapshot := len(p.pairInFlight)
 	p.priorityMu.RUnlock()
 	assert.Equal(t, 3, peakAfterSnapshot, "a priority snapshot must not reset the observed peak")
-	assert.Zero(t, liveAfterSnapshot, "the live counts follow the reservations the snapshot clears")
+	assert.Zero(t, liveAfterSnapshot, "live counts are zero because every request has completed and released; the snapshot no longer clears them (R2A-15)")
 }
 
 // A throttled routing snapshot copies nodeactivity.Reporter's coalesced

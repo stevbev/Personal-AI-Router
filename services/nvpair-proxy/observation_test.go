@@ -545,12 +545,14 @@ func TestObservationLedgerReap_KeepsALiveAttempt(t *testing.T) {
 	assert.Len(t, observationFrames(t, link), 1, "a request inside the bound keeps its sample")
 }
 
-// TestObservationLedgerReset_ReseedsConcurrencyAfterASnapshot keeps the
-// accumulator's count in step with the ledger it reports: a scheduler snapshot
-// replaces pairInFlight wholesale, and a record that went on counting the
-// counts that reset forgot would report a concurrency no other reader of the
-// ledger can see.
-func TestObservationLedgerReset_ReseedsConcurrencyAfterASnapshot(t *testing.T) {
+// TestObservation_SnapshotDoesNotReseedLiveObservation is the R2A-15 re-pin of
+// the Task-4-era "post-snapshot re-anchor" contract. A scheduler snapshot owns
+// ranking inputs and the claim epoch, not the dispatcher's ledger: it no longer
+// wipes pairInFlight or re-anchors live records. A record mid-life when a
+// snapshot lands keeps the concurrency the ledger actually held — here two
+// dispatches, so the mean rounds to bucket 2 — instead of being re-seeded to an
+// emptied cell and floored to solo.
+func TestObservation_SnapshotDoesNotReseedLiveObservation(t *testing.T) {
 	proxy, facade, link := newObservationProxy(t)
 	pairDispatchOn(t, proxy, observationNode, observationModel)
 	committed := time.Now()
@@ -559,8 +561,8 @@ func TestObservationLedgerReset_ReseedsConcurrencyAfterASnapshot(t *testing.T) {
 	pairDispatchOn(t, proxy, observationNode, observationModel)
 	time.Sleep(20 * time.Millisecond)
 
-	// A newer snapshot replaces the live counts: this request's own claim is
-	// now absent from them, because the snapshot counted that work already.
+	// A newer snapshot arrives. Under R2A-15 it clears only the claim epoch;
+	// the ledger and this live record are untouched.
 	require.Equal(t, 1, proxy.SetPrioritySnapshot(schedulerwire.Priority{Generation: 1, Nodes: []string{observationNode}}))
 	time.Sleep(20 * time.Millisecond)
 
@@ -569,8 +571,8 @@ func TestObservationLedgerReset_ReseedsConcurrencyAfterASnapshot(t *testing.T) {
 
 	got := observationFrames(t, link)
 	require.Len(t, got, 1, "a snapshot boundary does not by itself make a clean request unmeasurable")
-	assert.Equal(t, 1, got[0].Bucket,
-		"the mean follows the ledger across the reset instead of counting dispatches the ledger no longer holds")
+	assert.Equal(t, 2, got[0].Bucket,
+		"the ledger survives the snapshot, so the mean keeps the concurrency it measured instead of re-anchoring to an emptied cell")
 }
 
 // TestObservationBrokerLinkFailure_LeavesTheRequestAlone pins that reporting is
@@ -1025,10 +1027,11 @@ func TestObservation_OpenAIPathConcurrentBurstLabelsConcurrency(t *testing.T) {
 // runBurstWithMidSnapshot fires a 4-deep concurrent burst through real
 // handleHTTP and, optionally, applies a scheduler priority snapshot while the
 // burst is in flight. It returns every surviving sample's bucket. The snapshot
-// is the root-cause probe: setPriorityLocked resets pairInFlight to empty and
-// reseeds every live observation's sampleCount to the (now-empty) ledger, so a
-// snapshot landing mid-burst collapses the concurrency label of requests that
-// are still genuinely concurrent.
+// is the R2A-15 probe: under the old contract setPriorityLocked wiped
+// pairInFlight and reseeded every live observation to the emptied ledger,
+// collapsing the concurrency label of requests that were still genuinely
+// concurrent. Under R2A-15 a snapshot owns only the claims, so the label must
+// survive — this helper is how the anchor proves it.
 func runBurstWithMidSnapshot(t *testing.T, withSnapshot bool) []int {
 	t.Helper()
 	const burst = 4
@@ -1072,7 +1075,7 @@ func runBurstWithMidSnapshot(t *testing.T, withSnapshot bool) []int {
 	}
 	if withSnapshot {
 		// All four have reserved and committed by now and are mid-stream; the
-		// snapshot's generation advance resets the ledger and reseeds them.
+		// snapshot lands on live dispatches whose counts must survive it.
 		time.Sleep(120 * time.Millisecond)
 		p.SetPrioritySnapshot(schedulerwire.Priority{
 			Generation: 1,
@@ -1095,16 +1098,18 @@ func runBurstWithMidSnapshot(t *testing.T, withSnapshot bool) []int {
 	return buckets
 }
 
-// TestObservation_PrioritySnapshotMidBurstCollapsesLabel is the root-cause
-// reproduction for the live Checkpoint-2 bucket-1 collapse. The same 4-deep
-// concurrent burst labels itself correctly (bucket >= 2) with no scheduler
-// snapshot, but collapses toward solo once a priority snapshot lands mid-burst:
-// setPriorityLocked clears pairInFlight and reseeds every live observation to
-// the emptied ledger, so a request that is still genuinely concurrent reports a
-// concurrency the ledger no longer holds. The live hub applies snapshots on a
-// sub-request cadence (the diagnostic log coalesces them to 30 s, but the
-// generation counter advances ~2/s), so nearly every request straddles one.
-func TestObservation_PrioritySnapshotMidBurstCollapsesLabel(t *testing.T) {
+// TestObservation_PrioritySnapshotMidBurstPreservesLabel is the R2A-15 anchor:
+// the ledger belongs to the dispatcher, so a scheduler priority snapshot that
+// lands mid-burst must NOT rewrite the live dispatch counts or the observations
+// measuring them. The same 4-deep concurrent burst labels itself correctly
+// (bucket >= 2) with no snapshot, and must keep that label when a snapshot
+// lands mid-flight — the live hub applies snapshots on a sub-request cadence
+// (the diagnostic log coalesces them to 30 s, but the generation counter
+// advances ~2/s), so nearly every request straddles one. This test flipped from
+// the Task-12 root-cause repro (which pinned the collapse to bucket 1): it was
+// RED against the old wipe-and-reseed contract and is GREEN now that
+// setPriorityLocked leaves the ledger and the live observations alone.
+func TestObservation_PrioritySnapshotMidBurstPreservesLabel(t *testing.T) {
 	without := runBurstWithMidSnapshot(t, false)
 	maxWithout := 0
 	for _, b := range without {
@@ -1118,12 +1123,13 @@ func TestObservation_PrioritySnapshotMidBurstCollapsesLabel(t *testing.T) {
 		maxWith = max(maxWith, b)
 	}
 	t.Logf("baseline max bucket=%d, mid-burst-snapshot max bucket=%d", maxWithout, maxWith)
-	// The defect, pinned: the snapshot collapses the label of requests that are
-	// still concurrent. The next fix must keep an in-flight request's measured
-	// concurrency honest across a snapshot rather than reseeding it to the
-	// emptied ledger.
-	assert.Less(t, maxWith, maxWithout,
-		"a mid-burst priority snapshot must not leave the concurrency label intact (root-cause repro)")
+	// R2A-15: the snapshot owns ranking inputs and the claim epoch, not local
+	// liveness. A mid-burst snapshot must leave the genuinely-concurrent burst's
+	// label intact rather than collapsing it to solo.
+	assert.GreaterOrEqual(t, maxWith, 2,
+		"a mid-burst priority snapshot must not collapse a genuinely concurrent burst to solo")
+	assert.Equal(t, maxWithout, maxWith,
+		"a mid-burst priority snapshot must preserve the concurrency label")
 }
 
 // ollamaNativeStreamEngine is a fake Ollama whose streaming answer carries its

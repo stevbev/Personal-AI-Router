@@ -454,6 +454,43 @@ func TestServeCapacity_ModelFilterAndLimitQuerySelectAndClamp(t *testing.T) {
 	})
 }
 
+// TestServeCapacity_InFlightPairSurvivesAMidRequestSnapshot is R2A-15's capacity
+// pin. The /v1/capacity document subtracts this proxy's own in-flight dispatches
+// (the dispatch ledger) from the free-slot figure. A priority snapshot used to
+// wipe that ledger ~2x/s, so the document intermittently over-reported free
+// slots — it stopped seeing dispatches that were genuinely in flight. Under
+// R2A-15 the ledger belongs to the dispatcher, so a snapshot landing while a
+// dispatch is in flight must leave the document alone: the in-flight count still
+// holds back its slots. The schema is unchanged — this is the same slotsFree
+// figure, no longer intermittently inflated.
+func TestServeCapacity_InFlightPairSurvivesAMidRequestSnapshot(t *testing.T) {
+	now := time.Now()
+	node := capacityNode("workstation", &noderec.EngineCapacity{
+		SlotsTotal: capacityInt(4), SlotsInUse: capacityInt(1), ObservedAtUnix: now.Unix(),
+		Models: []noderec.ModelEntry{{
+			Name: "qwen3:latest", SlotsShare: capacityInt(4), SlotsSource: noderec.SlotsSourceRunnerArgv,
+		}},
+	})
+	p, f := capacityFixture(t, node)
+	// A dispatch is in flight: it holds back two of the node's four slots.
+	seedPairDispatch(p, "ollama", "workstation", "qwen3:latest", 2)
+
+	// A scheduler snapshot lands while that dispatch is still in flight.
+	p.SetPriority([]string{"workstation"})
+
+	rec := httptest.NewRecorder()
+	f.handleHTTP(rec, httptest.NewRequest(http.MethodGet, "/v1/capacity", nil))
+	require.Equal(t, http.StatusOK, rec.Code)
+	doc := decodeCapacityDoc(t, rec)
+	require.Len(t, doc.Models, 1)
+	require.Len(t, doc.Models[0].Nodes, 1)
+	require.NotNil(t, doc.Models[0].Nodes[0].SlotsFree)
+	// 4 total − 1 engine-busy − 2 own in-flight. The snapshot did not wipe the
+	// ledger, so the in-flight dispatch still holds back its slots.
+	assert.Equal(t, 1, *doc.Models[0].Nodes[0].SlotsFree,
+		"the in-flight dispatch survives the snapshot and still holds back its slots")
+}
+
 func TestRouteFor_CapacityGETIsClassifiedOnAllFourEngineProfiles(t *testing.T) {
 	// GET /v1/capacity must be classified on every profile: Routes is a
 	// classifier, not an allowlist, so an unlisted path would be forwarded

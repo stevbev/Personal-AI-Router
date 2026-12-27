@@ -409,6 +409,18 @@ func livePairCells(p *Proxy) int {
 	return live
 }
 
+// totalPairLedgerCount sums the live counts across every cell of the dispatch
+// ledger, so a burst spread over several nodes reads its true total.
+func totalPairLedgerCount(p *Proxy) int {
+	p.priorityMu.RLock()
+	defer p.priorityMu.RUnlock()
+	total := 0
+	for _, count := range p.pairInFlight {
+		total += count
+	}
+	return total
+}
+
 // CP2 finding A: every request PAIR actually dispatches is counted in the
 // per-(engine, node, model) ledger for exactly the duration it is in flight.
 // The three paths that used to return without taking anything — the facade's
@@ -545,6 +557,149 @@ func TestReserveCandidate_FailoverChainFollowsTheServingNode(t *testing.T) {
 
 	p.releaseReservation(second)
 	assert.Zero(t, livePairCells(p), "both cells drain")
+}
+
+// TestReserveCandidate_MidSnapshotBurstDrainsToZero is R2A-15's no-phantom
+// pin. Now that a snapshot no longer wipes the ledger, the only thing keeping
+// it bounded is note/clear symmetry: every dispatch's note must be retired by
+// exactly one release. Fire a concurrent burst, land snapshots mid-burst (the
+// live hub applies them ~2/s, so a multi-second request straddles many), and
+// check two things: the live counts survive the snapshots — the old wipe would
+// have zeroed them — and they drain to zero once the burst completes, leaving
+// no phantom cell the removed wipe used to paper over.
+func TestReserveCandidate_MidSnapshotBurstDrainsToZero(t *testing.T) {
+	p := prProxy(t, "a", "b")
+	flatPriority(p, 1, "a", "b")
+
+	const burst = 8
+	held := make([]reservation, burst)
+	var wg sync.WaitGroup
+	for i := range burst {
+		// Each goroutine writes its own slot, so the slice needs no lock.
+		wg.Go(func() {
+			_, held[i] = p.reserveCandidate(p.soleFacade(), "m", reservationCandidates("a", "b"))
+		})
+	}
+	wg.Wait()
+	for _, r := range held {
+		require.True(t, r.held, "every burst member reserved a dispatch")
+	}
+
+	// Snapshots land mid-burst: they replace the claims, but the ledger is the
+	// dispatcher's own measurement and keeps every live count.
+	flatPriority(p, 2, "a", "b")
+	flatPriority(p, 3, "a", "b")
+	assert.Equal(t, burst, totalPairLedgerCount(p),
+		"the ledger counts every live dispatch; mid-burst snapshots must not wipe it")
+
+	// Every request completes and releases its dispatch.
+	for _, r := range held {
+		p.releaseReservation(r)
+	}
+	assert.Zero(t, livePairCells(p),
+		"note/clear symmetry drains the ledger: the removed wipe was a phantom backstop for a class that cannot arise")
+}
+
+// TestRelease_AcrossASnapshotDecrementsTheLedgerExactlyOnce is R2A-15's
+// generation-independence pin. A request that outlives a snapshot is the normal
+// case — requests run seconds, snapshots arrive ~2x/s — so its release must
+// still retire its ledger cell exactly once even though the snapshot already
+// retired its claim. Two dispatches share one cell, so a release that decremented
+// twice, or not at all, is visible in the count the other dispatch leaves behind.
+func TestRelease_AcrossASnapshotDecrementsTheLedgerExactlyOnce(t *testing.T) {
+	t.Run("claimed dispatch", func(t *testing.T) {
+		p := prProxy(t, "a")
+		engine := p.soleFacade().profile.Name
+		flatPriority(p, 1, "a")
+
+		_, first := p.reserveCandidate(p.soleFacade(), "m", reservationCandidates("a"))
+		_, second := p.reserveCandidate(p.soleFacade(), "m", reservationCandidates("a"))
+		require.True(t, first.held && second.held, "both dispatches reserved")
+		require.Equal(t, 2, pairLedgerCount(p, engine, "a", "m"), "both dispatches are in flight")
+		require.Equal(t, 2, reservationCount(p, "a"), "both dispatches claim the node")
+
+		// A newer snapshot retires the claims and leaves the ledger alone.
+		flatPriority(p, 2, "a")
+		require.Equal(t, 2, pairLedgerCount(p, engine, "a", "m"), "the snapshot does not wipe the ledger")
+		require.Zero(t, reservationCount(p, "a"), "the snapshot clears the claims")
+
+		// The first request finishes after the snapshot: its release retires its
+		// ledger cell exactly once and retires no claim, because the epoch guard
+		// drops the stale claim.
+		p.releaseReservation(first)
+		assert.Equal(t, 1, pairLedgerCount(p, engine, "a", "m"),
+			"the stale release decrements the ledger exactly once, leaving the still-live dispatch")
+		assert.Zero(t, reservationCount(p, "a"), "the stale release retires no claim")
+
+		// The second request finishes too: the cell drains.
+		p.releaseReservation(second)
+		assert.Zero(t, pairLedgerCount(p, engine, "a", "m"), "the last dispatch drains the cell")
+		assert.Zero(t, livePairCells(p), "no phantom cell is left behind")
+	})
+
+	t.Run("counted-only dispatch", func(t *testing.T) {
+		p := prProxy(t, "a", "b")
+		engine := p.soleFacade().profile.Name
+		p.soleFacade().SetSelected("a")
+
+		_, first := p.reserveCandidate(p.soleFacade(), "m", reservationCandidates("a", "b"))
+		_, second := p.reserveCandidate(p.soleFacade(), "m", reservationCandidates("a", "b"))
+		require.True(t, first.held && second.held, "both pinned dispatches reserved")
+		require.True(t, first.countedOnly && second.countedOnly, "the pin counts without claiming")
+		require.Equal(t, 2, pairLedgerCount(p, engine, "a", "m"), "both dispatches are in flight")
+
+		// A snapshot lands mid-flight.
+		flatPriority(p, 2, "a", "b")
+		require.Equal(t, 2, pairLedgerCount(p, engine, "a", "m"), "the snapshot does not wipe the ledger")
+
+		// A counted-only release under a stale generation still clears the ledger
+		// and touches neither claims nor totals.
+		p.releaseReservation(first)
+		assert.Equal(t, 1, pairLedgerCount(p, engine, "a", "m"),
+			"the stale counted-only release decrements the ledger exactly once")
+		assert.Zero(t, reservationCount(p, "a"), "the counted-only release touches no node-total claim")
+
+		p.releaseReservation(second)
+		assert.Zero(t, pairLedgerCount(p, engine, "a", "m"), "the last dispatch drains the cell")
+		assert.Zero(t, livePairCells(p), "no phantom cell is left behind")
+	})
+}
+
+// TestMoveReservation_CountFollowsTheServingNodeAcrossASnapshot is R2A-15's
+// failover pin. Failover moves a dispatch to the node that actually served it.
+// When an intervening snapshot retired the dispatch's claim, the ledger count
+// must still follow the server — the old cell clears and the new one notes —
+// because the ledger is a measurement, not a claim.
+func TestMoveReservation_CountFollowsTheServingNodeAcrossASnapshot(t *testing.T) {
+	p := prProxy(t, "a", "b")
+	engine := p.soleFacade().profile.Name
+	flatPriority(p, 1, "a", "b")
+
+	_, held := p.reserveCandidate(p.soleFacade(), "m", reservationCandidates("a", "b"))
+	require.True(t, held.held, "the dispatch reserved")
+	from := held.nodeID
+	to := "a"
+	if from == to {
+		to = "b"
+	}
+	require.Equal(t, 1, pairLedgerCount(p, engine, from, "m"), "the dispatch is in flight on the chosen node")
+
+	// A snapshot retires the claim but leaves the live count alone.
+	flatPriority(p, 2, "a", "b")
+	require.Zero(t, reservationCount(p, from), "the snapshot clears the claim")
+	require.Equal(t, 1, pairLedgerCount(p, engine, from, "m"), "the snapshot does not wipe the ledger")
+
+	// Failover moves the dispatch. The count follows the server even though the
+	// claim was retired by the snapshot.
+	moved := p.moveReservation(held, to)
+	require.Equal(t, to, moved.nodeID, "the move re-points the dispatch")
+	assert.Zero(t, pairLedgerCount(p, engine, from, "m"), "the refusing node must not keep the count")
+	assert.Equal(t, 1, pairLedgerCount(p, engine, to, "m"), "the serving node holds the count")
+
+	// Releasing the moved dispatch drains the serving cell.
+	p.releaseReservation(moved)
+	assert.Zero(t, pairLedgerCount(p, engine, to, "m"), "the release retires the serving cell")
+	assert.Zero(t, livePairCells(p), "the chain leaves nothing behind")
 }
 
 // CP2 finding A, abort paths: a pinned dispatch whose upstream dies
