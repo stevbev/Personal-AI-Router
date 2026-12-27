@@ -150,7 +150,7 @@ func (d *Discovery) Nodes() []Node {
 	out := make([]Node, 0, len(d.manualNodes)+len(d.subscribedNodes))
 	seen := make(map[string]struct{}, len(d.subscribedNodes))
 	if d.localNode != nil {
-		out = append(out, *d.localNode)
+		out = append(out, d.localNodeLocked())
 		seen[d.localNode.ID] = struct{}{}
 	}
 	for id, n := range d.subscribedNodes {
@@ -195,13 +195,36 @@ func (d *Discovery) Get(id string) (Node, bool) {
 	d.mu.RLock()
 	defer d.mu.RUnlock()
 	if d.localNode != nil && d.localNode.ID == id {
-		return *d.localNode, true
+		return d.localNodeLocked(), true
 	}
 	if n, ok := d.subscribedNodes[id]; ok {
 		return n, true
 	}
 	n, ok := d.manualNodes[id]
 	return n, ok
+}
+
+// localNodeLocked projects the local node as the reads must report it. The
+// broker-owned inventory projection never carries a capacity row, yet for a
+// load-on-request engine it is the only copy of this host under that id: the
+// relay's capacity-bearing record for the same host UUID is shadowed by the
+// precedence Get and Nodes apply. The id collision can only mean this host's
+// own UUID — the broker stamps the projection with its node id, the relay
+// keys records by host UUID, and both name this machine — so the twin's row
+// is this host's loopback measurement pointed at this host: inheriting it
+// states a fact this host measured itself, while withholding it would read
+// "no opinion" about an engine this very proxy answers for. The twin is
+// replaced wholesale on every snapshot, so the merge always reads the newest
+// sample. Relay-only: manual entries are user config and hold no capacity to
+// inherit. The caller must hold d.mu.
+func (d *Discovery) localNodeLocked() Node {
+	n := *d.localNode
+	if n.Capacity == nil {
+		if twin, ok := d.subscribedNodes[n.ID]; ok {
+			n.Capacity = twin.Capacity
+		}
+	}
+	return n
 }
 
 // SetSubscribed replaces the relay-fed routing overlay with the given set and

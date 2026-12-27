@@ -61,3 +61,68 @@ func TestDiscovery_Get_PinsTheStampSitesRead(t *testing.T) {
 		assert.Equal(t, Node{}, got, "a miss carries no node")
 	})
 }
+
+// TestDiscovery_LocalNode_InheritsCapacityFromItsShadowedTwin: the broker-owned
+// local projection carries no capacity — it states models and the loopback
+// backend, nothing about slots — while the relay's record for the same host
+// holds this host's own loopback-measured capacity row. A load-on-request
+// facade sees only the projection because both sides key to this host's UUID,
+// so the read must hand back the projection's address with the shadowed twin's
+// capacity. Routing and the capacity endpoint must not read "no opinion" for
+// the host's own engine while the relay carries the measurement.
+func TestDiscovery_LocalNode_InheritsCapacityFromItsShadowedTwin(t *testing.T) {
+	t.Run("Get returns the projection with the twin's capacity", func(t *testing.T) {
+		disc := NewDiscovery()
+		local := prNode("self")
+		local.Host = "127.0.0.1"
+		disc.SetLocal(local)
+		twin := prNode("self")
+		twin.Host = "192.0.2.1"
+		twin.Capacity = freshCapacity(32, 0)
+		disc.SetSubscribed([]Node{twin})
+
+		got, ok := disc.Get("self")
+		require.True(t, ok, "the local projection answers under its id")
+		assert.Equal(t, "127.0.0.1", got.Host, "the address stays the broker's projection")
+		require.NotNil(t, got.Capacity, "the shadowed twin's capacity answers through the projection")
+		assert.Equal(t, 32, *got.Capacity.SlotsTotal)
+		assert.Equal(t, 0, *got.Capacity.SlotsInUse)
+	})
+
+	t.Run("Nodes carries the inherited capacity too", func(t *testing.T) {
+		disc := NewDiscovery()
+		local := prNode("self")
+		disc.SetLocal(local)
+		twin := prNode("self")
+		twin.Capacity = freshCapacity(4, 2)
+		disc.SetSubscribed([]Node{twin})
+
+		nodes := disc.Nodes()
+		require.Len(t, nodes, 1, "the same-id twins merge into one row, as always")
+		require.NotNil(t, nodes[0].Capacity, "the merged row is not capacity-blind")
+		assert.Equal(t, 4, *nodes[0].Capacity.SlotsTotal)
+	})
+
+	t.Run("a later snapshot re-points the inherited capacity", func(t *testing.T) {
+		disc := NewDiscovery()
+		disc.SetLocal(prNode("self"))
+		disc.SetSubscribed([]Node{{ID: "self", Capacity: freshCapacity(4, 0)}})
+
+		fresh := freshCapacity(4, 3)
+		disc.SetSubscribed([]Node{{ID: "self", Capacity: fresh}})
+
+		got, _ := disc.Get("self")
+		require.NotNil(t, got.Capacity, "the newest snapshot's answer is what reads see")
+		assert.Equal(t, 3, *got.Capacity.SlotsInUse, "the read-time merge always takes the live twin")
+	})
+
+	t.Run("no twin means no capacity statement", func(t *testing.T) {
+		disc := NewDiscovery()
+		local := prNode("self")
+		disc.SetLocal(local)
+
+		got, ok := disc.Get("self")
+		require.True(t, ok, "the projection stands alone before any relay record arrives")
+		assert.Nil(t, got.Capacity, "absence stays absence: no twin, no capacity claim")
+	})
+}
