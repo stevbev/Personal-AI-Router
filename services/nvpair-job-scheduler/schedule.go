@@ -151,6 +151,21 @@ func (m *Manager) emitIfChanged(engine string, order []string, ranks []NodeRank,
 	slog.Info("emitted priority", "engine", engine, "nodes", order)
 }
 
+// ObservationEstimate is the scheduler:get-status view of one (engine,
+// host, model) observation fit — the Checkpoint 2 measurement surface: the
+// stored per-bucket counts and the fit's verdict, so a live cluster can be
+// checked against the rules without a debugger. A believed-but-unfit key is
+// present with usable:false and no rates, because what the scheduler
+// believes includes believing too little; stale keys are absent exactly like
+// the capacity section's.
+type ObservationEstimate struct {
+	SamplesPerBucket []int   `json:"samplesPerBucket"`
+	SoloRate         float64 `json:"soloRate"`
+	Contention       float64 `json:"contention"`
+	Usable           bool    `json:"usable"`
+	LastSeen         int64   `json:"lastSeen"`
+}
+
 // status snapshots the scheduler state for scheduler:get-status.
 func (m *Manager) status() statusResult {
 	m.mu.Lock()
@@ -181,12 +196,47 @@ func (m *Manager) status() statusResult {
 			capacity[hostUUID] = fresh
 		}
 	}
-	return statusResult{IntervalMs: m.interval.Milliseconds(), Engines: engines, Capacity: capacity}
+	// The estimates section — Checkpoint 2's measurement surface — nests like
+	// the store's own key order, engine → model → host, and applies the same
+	// freshness verdict the estimator's reads give: a key whose newest sample
+	// aged past the window is absent, exactly like the capacity section
+	// treats a stale host.
+	estimates := make(map[string]map[string]map[string]ObservationEstimate)
+	for key, stored := range m.observations {
+		if now.Sub(stored.lastSeen) > observationFreshness {
+			continue
+		}
+		fit := fitObservationEstimate(stored)
+		byModel := estimates[key.engine]
+		if byModel == nil {
+			byModel = make(map[string]map[string]ObservationEstimate)
+			estimates[key.engine] = byModel
+		}
+		byHost := byModel[key.model]
+		if byHost == nil {
+			byHost = make(map[string]ObservationEstimate)
+			byModel[key.model] = byHost
+		}
+		byHost[key.host] = ObservationEstimate{
+			SamplesPerBucket: slices.Clone(fit.bucketCounts[:]),
+			SoloRate:         fit.soloRate,
+			Contention:       fit.contention,
+			Usable:           fit.usable,
+			LastSeen:         fit.lastSeen.UnixMilli(),
+		}
+	}
+	return statusResult{
+		IntervalMs: m.interval.Milliseconds(),
+		Engines:    engines,
+		Capacity:   capacity,
+		Estimates:  estimates,
+	}
 }
 
 // statusResult is the scheduler:get-status response shape.
 type statusResult struct {
-	IntervalMs int64                                        `json:"interval_ms"`
-	Engines    map[string]EngineSchedule                    `json:"engines"`
-	Capacity   map[string]map[string]noderec.EngineCapacity `json:"capacity"`
+	IntervalMs int64                                                `json:"interval_ms"`
+	Engines    map[string]EngineSchedule                            `json:"engines"`
+	Capacity   map[string]map[string]noderec.EngineCapacity         `json:"capacity"`
+	Estimates  map[string]map[string]map[string]ObservationEstimate `json:"estimates"`
 }

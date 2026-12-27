@@ -35,15 +35,38 @@ const (
 	observationEWMAAlpha = gpuEWMAAlpha
 
 	// The wire bucket is a mean concurrency the proxy clipped to 1..5
-	// (ruling P-B1). One value past the top is stored clipped — the request
-	// really was at least five-deep, and a bucket-starved top bucket is what
-	// an off-by-one producer would leave behind. Anything further
-	// contradicts the clip rule outright and is rejected unchanged: a
-	// mislabeled concurrency poisons its bucket and mispredicts at every
-	// higher concurrency.
+	// (ruling P-B1), and bucket 5 means "5+". A six therefore cannot lie
+	// about being at least five-deep: it is genuinely inside the top
+	// bucket's range and is stored clipped — the trace an off-by-one
+	// producer leaves, and a starved top bucket is the worse failure.
+	// Seven and past cannot even claim to be a clipped reading, because no
+	// clip path reaches past five, so it reads as corruption and is
+	// rejected unchanged: a mislabeled concurrency poisons its bucket and
+	// mispredicts at every higher concurrency.
 	observationBucketLow   = 1
 	observationBucketHigh  = 6
 	observationBucketCount = 5
+
+	// estimateBucketMinSamples is the per-bucket floor (ruling P-B1: an
+	// estimate for one (engine, node, model, bucket) is usable at ≥3
+	// samples). Bucket 1's floor is the anchor gate for the whole key; the
+	// same floor makes a deeper bucket fit-eligible for the contention fit.
+	estimateBucketMinSamples = 3
+
+	// estimateContentionMinSamples is the total-sample floor below which
+	// the contention fit does not run at all (ruling P-B2), alongside the
+	// requirement that at least two buckets hold estimateBucketMinSamples
+	// samples each. Below the gates contention reads 0: every concurrency
+	// prices at the solo rate, so thin data never predicts better than solo.
+	estimateContentionMinSamples = 8
+
+	// estimateStalenessGrowthStart and estimateStalenessPenaltyCap define
+	// the degradation toward the unknown band (ruling P-B4): a still-known
+	// estimate with no samples older than the growth start is multiplied by
+	// 1 + 0.25 × (age − 5 min)/(5 min), reaching ×1.25 exactly as the
+	// freshness window closes.
+	estimateStalenessGrowthStart = 5 * time.Minute
+	estimateStalenessPenaltyCap  = 0.25
 )
 
 // obsKey identifies one host's observation stream for one (engine, model).
@@ -57,11 +80,15 @@ type obsKey struct {
 
 // obsBucket accumulates one concurrency bucket's statistics. The sums let a
 // later fit pool the samples' decode rates (output tokens over decode
-// milliseconds), and rateEma keeps an online smoothed rate per sample.
+// milliseconds) and — from the solo bucket — the prefill rate (prompt tokens
+// over time-to-first-token), and rateEma keeps an online smoothed rate per
+// sample for surfaces that want recency over aggregation.
 type obsBucket struct {
 	samples         int
 	sumDecodeMs     int64
 	sumOutputTokens int64
+	sumTTFBMs       int64
+	sumPromptTokens int64
 	rateEma         float64
 	rateKnown       bool
 }
@@ -85,10 +112,13 @@ type obsTokenPriors struct {
 }
 
 // modelEstimate is one host's stored observation state for one (engine,
-// model), shaped for the estimator's reads. Only counts and lastSeen are
-// populated by intake; the rate fields (rateTps, soloRate, contention,
-// usable) belong to the fit that consumes the store, and their zero values
-// mean exactly "no fit yet" — which must never be read as "zero rate".
+// model), shaped for the estimator's reads and produced whole by
+// fitObservationEstimate. rateTps is the pooled decode rate over every
+// sample — an aggregate observation, not a prediction. soloRate is the
+// bucket-1 anchor and contention the fitted per-extra-concurrency penalty
+// (rulings P-B1, P-B2); both are populated exactly when usable says they
+// may be read, and a zero where usable is false means "no fit yet" — which
+// must never be read as "zero rate".
 type modelEstimate struct {
 	rateTps      float64
 	soloRate     float64
@@ -126,6 +156,7 @@ func (m *Manager) applyObservationAt(observed schedulerwire.Observation, seenAt 
 	}
 	bucket := min(observed.Bucket, observationBucketCount)
 	decodeMs := max(observed.WallMs-observed.TTFBMs, 0)
+	ttfbMs := max(observed.TTFBMs, 0)
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -136,6 +167,15 @@ func (m *Manager) applyObservationAt(observed schedulerwire.Observation, seenAt 
 	observedBucket.samples++
 	observedBucket.sumDecodeMs += decodeMs
 	observedBucket.sumOutputTokens += int64(observed.OutputTokens)
+	// The prefill sums stay paired: a sample that stated no time-to-first-
+	// token contributes no prompt tokens either, so the pair's quotient can
+	// only be computed over samples that actually measured prompt time.
+	// Folding their tokens without their time would inflate the derived
+	// rate, and a prediction may be pessimistic but never optimistic.
+	if ttfbMs > 0 {
+		observedBucket.sumTTFBMs += ttfbMs
+		observedBucket.sumPromptTokens += int64(max(observed.PromptTokens, 0))
+	}
 	if decodeMs > 0 {
 		rate := float64(observed.OutputTokens) * 1000 / float64(decodeMs)
 		if observedBucket.rateKnown {
@@ -163,10 +203,15 @@ func (m *Manager) applyObservationAt(observed schedulerwire.Observation, seenAt 
 }
 
 // observationEstimates returns one entry per host with samples for the
-// (engine, model) key that are still fresh at now. Absent and stale are
-// deliberately indistinguishable (ruling P-B3): a host whose newest sample is
-// older than observationFreshness is simply not in the map — never a zero
-// rate read as an idle opinion.
+// (engine, model) key that are still fresh at now, fit whole by
+// fitObservationEstimate. Absent and stale are deliberately
+// indistinguishable (ruling P-B3): a host whose newest sample is older than
+// observationFreshness is simply not in the map — never a zero rate read as
+// an idle opinion. The comparison is strictly-greater, so the boundary
+// belongs to the window's end: a newest sample exactly one
+// observationFreshness old is still believed, and only the first instant
+// past it drops the host. predictedSecondsAt cuts one instant earlier, at
+// the boundary P-B4 rules for its own read.
 func (m *Manager) observationEstimates(engine, model string, now time.Time) map[string]modelEstimate {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -178,14 +223,197 @@ func (m *Manager) observationEstimates(engine, model string, now time.Time) map[
 		if now.Sub(stored.lastSeen) > observationFreshness {
 			continue
 		}
-		estimate := modelEstimate{lastSeen: stored.lastSeen}
-		for i, bucket := range stored.buckets {
-			estimate.samples += bucket.samples
-			estimate.bucketCounts[i] = bucket.samples
-		}
-		estimates[key.host] = estimate
+		estimates[key.host] = fitObservationEstimate(stored)
 	}
 	return estimates
+}
+
+// fitObservationEstimate turns one stored key into what the scheduler
+// believes about it: the raw sample counts, the pooled rate, the P-B1 solo
+// anchor, and the P-B2 contention parameter — zero while the fit's gates are
+// unmet, which means "every concurrency reads the solo rate", not "no
+// contention". A pure read of the stored sums: the fit keeps no state.
+func fitObservationEstimate(stored obsBuckets) modelEstimate {
+	estimate := modelEstimate{lastSeen: stored.lastSeen}
+	var totalDecodeMs, totalOutputTokens int64
+	for i, bucket := range stored.buckets {
+		estimate.samples += bucket.samples
+		estimate.bucketCounts[i] = bucket.samples
+		totalDecodeMs += bucket.sumDecodeMs
+		totalOutputTokens += bucket.sumOutputTokens
+	}
+	if totalDecodeMs > 0 && totalOutputTokens > 0 {
+		estimate.rateTps = float64(totalOutputTokens) * 1000 / float64(totalDecodeMs)
+	}
+	if solo, ok := estimateSoloRate(stored.buckets); ok {
+		estimate.soloRate = solo
+		estimate.contention = estimateContention(stored.buckets, solo)
+		estimate.usable = true
+	}
+	return estimate
+}
+
+// pooledDecodeRate is the bucket's aggregate tokens per second — summed
+// output over summed decoded milliseconds — the form that weighs each
+// sample by the time it actually spent generating. ok=false means the
+// bucket cannot state a rate: without samples, or without any that measured
+// decode, the honest answer is unknown, not zero.
+func (b obsBucket) pooledDecodeRate() (float64, bool) {
+	if b.samples == 0 || b.sumDecodeMs <= 0 || b.sumOutputTokens <= 0 {
+		return 0, false
+	}
+	return float64(b.sumOutputTokens) * 1000 / float64(b.sumDecodeMs), true
+}
+
+// estimateSoloRate is the anchor every other rate is measured against: the
+// pooled decode rate of bucket 1, the concurrency-1 samples. Decode rate is
+// derived as summed output tokens over summed decode time, where decode
+// time is wall minus time-to-first-token — the window the intake already
+// folds, spanning generation exactly (prompt processing precedes the first
+// token). P-B1 requires at least estimateBucketMinSamples samples there
+// before the anchor exists; deeper buckets' data cannot stand in, because
+// there would be nothing left to attribute the contention to. Without the
+// anchor there is no estimate at all — absent, never a zero rate.
+func estimateSoloRate(buckets [observationBucketCount]obsBucket) (tps float64, ok bool) {
+	if buckets[observationBucketLow-1].samples < estimateBucketMinSamples {
+		return 0, false
+	}
+	return buckets[observationBucketLow-1].pooledDecodeRate()
+}
+
+// estimateContention fits the single contention parameter P-B2 rules: a
+// least-squares line through the origin of y = decode_solo/observed − 1
+// against x = concurrency − 1, pooled over every bucket that clears
+// estimateBucketMinSamples samples and can state a rate — and only once
+// estimateContentionMinSamples samples total are spread across at least two
+// such buckets. Below the gates it returns 0: the solo rate serves every
+// concurrency, so thin data never predicts better than solo. A fitted slope
+// below zero — deeper concurrency measured faster than solo, which is noise
+// rather than physics — clamps up to the ruled c_fit ≥ 0 for the same
+// reason. The anchor bucket sits at x = 0 and contributes nothing to the
+// slope; it still counts toward the two-bucket spread and the sample total.
+func estimateContention(buckets [observationBucketCount]obsBucket, soloRate float64) float64 {
+	if soloRate <= 0 {
+		return 0
+	}
+	var totalSamples, fitEligible int
+	var sumXY, sumXX float64
+	for i, bucket := range buckets {
+		totalSamples += bucket.samples
+		rate, ok := bucket.pooledDecodeRate()
+		if !ok || bucket.samples < estimateBucketMinSamples {
+			continue
+		}
+		fitEligible++
+		if i == 0 {
+			continue
+		}
+		x := float64(i) // bucket index i means concurrency i+1, so x = c − 1.
+		y := soloRate/rate - 1
+		sumXY += x * y
+		sumXX += x * x
+	}
+	if totalSamples < estimateContentionMinSamples || fitEligible < 2 {
+		return 0
+	}
+	return max(sumXY/sumXX, 0)
+}
+
+// estimatePrefillRate derives the key's prompt-processing rate from the
+// solo bucket's paired sums: prompt tokens per time-to-first-token. An
+// engine emits the first token only after processing the prompt, so ttfb is
+// an upper bound on prompt time — it also carries queueing and scheduling —
+// and the quotient is a lower bound on the prefill rate: predictions may be
+// pessimistic about prompt work but never optimistic. Deeper buckets are
+// deliberately excluded: their time-to-first-token is mostly waiting for a
+// slot, which is contention's parameter to carry, not prefill's.
+func estimatePrefillRate(buckets [observationBucketCount]obsBucket) (tps float64, ok bool) {
+	solo := buckets[observationBucketLow-1]
+	if solo.sumTTFBMs <= 0 || solo.sumPromptTokens <= 0 {
+		return 0, false
+	}
+	return float64(solo.sumPromptTokens) * 1000 / float64(solo.sumTTFBMs), true
+}
+
+// predictedSeconds prices one request at (engine, model) on one host with
+// §6.5's decode math over the fit:
+//
+//	predicted = max(prompt_est − cache_est, 0)/prefill
+//	          + output_est/decode_rate(expected_concurrency + 1)
+//
+//	decode_rate(c) = soloRate/(1 + contention×(c − 1))
+//
+// The load penalty of §6.5 is zero here — its C1–C4 terms arrive with the
+// comparator's task and layer on top of this value. The result is degraded
+// but ordered toward the unknown band per P-B4, and never negative: every
+// term is non-negative by construction (cached work discounts at most to
+// zero, counts clamp at zero, and contention ≥ 0 only ever lengthens the
+// decode). ok=false is the unknown verdict: no key, no solo anchor, no
+// prefill rate where uncached prompt work needs one, or age past the P-B4
+// boundary — unknowns rank after estimated hosts and must never read as
+// zero seconds.
+func (m *Manager) predictedSeconds(engine, model string, host string, expectedConcurrency int, promptEst, cacheEst, outputEst int) (secs float64, ok bool) {
+	return m.predictedSecondsAt(engine, model, host, expectedConcurrency, promptEst, cacheEst, outputEst, time.Now())
+}
+
+// predictedSecondsAt exists so the staleness curve can be tested without
+// wall-clock sleeps, the applyObservationAt pattern.
+func (m *Manager) predictedSecondsAt(engine, model string, host string, expectedConcurrency int, promptEst, cacheEst, outputEst int, now time.Time) (secs float64, ok bool) {
+	m.mu.Lock()
+	stored, found := m.observations[obsKey{engine: engine, host: host, model: model}]
+	m.mu.Unlock()
+	if !found {
+		return 0, false
+	}
+	age := now.Sub(stored.lastSeen)
+	// P-B4's boundary, named: the ruling says the owner is unknown AT ten
+	// minutes, so this read cuts at age ≥ observationFreshness — one instant
+	// earlier than observationEstimates' strict >, because a ranking
+	// decision must not price a sample whose whole window it has consumed.
+	if age >= observationFreshness {
+		return 0, false
+	}
+	estimate := fitObservationEstimate(stored)
+	if !estimate.usable {
+		return 0, false // P-B1: no solo anchor, no estimate — never a guessed price.
+	}
+	uncached := max(promptEst-cacheEst, 0)
+	if uncached > 0 {
+		prefill, ok := estimatePrefillRate(stored.buckets)
+		if !ok {
+			return 0, false // Absent ≠ zero: uncached prompt work cannot predict as free.
+		}
+		secs = float64(uncached) / prefill
+	}
+	decodeConcurrency := max(expectedConcurrency, 0) + 1
+	decodeRate := estimate.soloRate / (1 + estimate.contention*float64(decodeConcurrency-1))
+	secs += float64(max(outputEst, 0)) / decodeRate
+	if age > estimateStalenessGrowthStart {
+		secs *= 1 + estimateStalenessPenaltyCap*float64(age-estimateStalenessGrowthStart)/float64(estimateStalenessGrowthStart)
+	}
+	return secs, true
+}
+
+// modelTokenPriors returns the (engine, model) request-size EMAs folded from
+// the observation stream's token counts — P-B5's frame-time priors for a
+// request whose size nobody estimated yet. They read through the same
+// freshness window as the samples they summarize: with no sample inside it
+// the scheduler has no honest basis for a request size, and the answer is
+// ok=false — not a stale fold, and never a zero-size request.
+func (m *Manager) modelTokenPriors(engine, model string) (promptEMA, outputEMA float64, ok bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	priors, folded := m.obsTokenPriors[schedulerwire.ModelKey{Engine: engine, Model: model}]
+	if !folded {
+		return 0, 0, false
+	}
+	now := time.Now()
+	for key, stored := range m.observations {
+		if key.engine == engine && key.model == model && now.Sub(stored.lastSeen) <= observationFreshness {
+			return priors.prompt, priors.output, true
+		}
+	}
+	return 0, 0, false
 }
 
 // sweepObservationsAt drops observation state idle past observationIdleTTL

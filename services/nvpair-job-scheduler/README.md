@@ -148,7 +148,7 @@ carry served-model, slots, context, and in-flight counters.
 
 | Method | Result |
 | --- | --- |
-| `scheduler:get-status` | `{ interval_ms, engines: { <engine>: { engine, emitted, lastEmittedAt } } }` |
+| `scheduler:get-status` | `{ interval_ms, engines: { <engine>: { engine, emitted, lastEmittedAt } }, capacity: { <hostUuid>: { <engine>: EngineCapacity } }, estimates: { <engine>: { <model>: { <hostUuid>: { samplesPerBucket, soloRate, contention, usable, lastSeen } } } } }` — `estimates` publishes the rate fit per key: bucket sample counts, the solo anchor and contention coefficient once the P-B1/P-B2 gates clear, and the newest sample's stamp; keys whose samples aged past the freshness window are absent |
 | `scheduler:get-interval` | `{ interval_ms }` |
 | `scheduler:set-interval` | `{ interval_ms }` — values below the `200ms` floor are clamped |
 | `scheduler:tick` | `{ ticked: true }` — forces an immediate recompute |

@@ -210,7 +210,7 @@ Requests (Broker → scheduler):
 
 | Method | Params | Result |
 |--------|--------|--------|
-| `scheduler:get-status` | — | `{ interval_ms, engines: { ollama: EngineSchedule, lmstudio: EngineSchedule, llamacpp: EngineSchedule, vllm: EngineSchedule } }` |
+| `scheduler:get-status` | — | `{ interval_ms, engines: { ollama: EngineSchedule, lmstudio: EngineSchedule, llamacpp: EngineSchedule, vllm: EngineSchedule }, capacity: { <hostUuid>: { <engine>: EngineCapacity } }, estimates: { <engine>: { <model>: { <hostUuid>: ObservationEstimate } } } }` |
 | `scheduler:get-interval` | — | `{ interval_ms }` |
 | `scheduler:set-interval` | `{ interval_ms }` | `{ interval_ms }` — live; clamped to the floor (§7.5); effective next tick |
 | `scheduler:tick` | — | `{ ticked: true }` — force an immediate recompute + re-emit (tests/debug) |
@@ -226,6 +226,24 @@ Requests (Broker → scheduler):
 }
 ```
 
+`capacity` relays each host's stored per-engine records unaltered; hosts whose
+sample aged past the capacity window are absent, exactly like absent hosts.
+`estimates` is the rate-fit measurement surface: per `(engine, model)` every
+host with observation samples still inside the freshness window.
+
+```json
+{
+  samplesPerBucket: [number] // 5 concurrency-bucket sample counts, buckets 1..5(+)
+  soloRate: number           // bucket-1 pooled decode rate, tokens/s; 0 when unusable
+  contention: number         // fitted per-extra-concurrency penalty, >= 0; 0 also means "fit off"
+  usable: boolean            // a solo anchor exists (>= 3 bucket-1 samples); read the rates only when true
+  lastSeen: number           // epoch ms of the newest folded sample
+}
+```
+
+`usable: false` entries stay visible: what the scheduler believes includes
+believing too little. Past the freshness window a key is absent, never zeroed.
+
 Notifications:
 
 | Method | Direction | Params | Meaning |
@@ -234,7 +252,7 @@ Notifications:
 | `errors:report` / `errors:clear` | scheduler → Broker | `ServiceError` / `{ id }` | Errors pipeline (§13). |
 | `workloads:upsert` / `workloads:remove` | Broker → scheduler | (WM shapes) | Workload stream (§6). |
 | `scheduler:telemetry` | Broker → scheduler | `{ hostUuid, gpuUtilizationPercent, telemetryValid, msSince }` | Compact maximum-GPU telemetry stream (§6). |
-| `scheduler:observation` | Broker → scheduler (relayed verbatim from the proxy) | `{ engine, model, hostUuid, bucket, wallMs, ttfbMs, promptTokens, outputTokens, cachedTokens?, coldLoad }` | One clean completed request per notification; concurrency-bucketed timing and token integers only, no prompt/content/request ID. Folds into the in-memory estimate store (fresh 10 min, idle-dropped 1 h); intake only until the rate fit consumes it. |
+| `scheduler:observation` | Broker → scheduler (relayed verbatim from the proxy) | `{ engine, model, hostUuid, bucket, wallMs, ttfbMs, promptTokens, outputTokens, cachedTokens?, coldLoad }` | One clean completed request per notification; concurrency-bucketed timing and token integers only, no prompt/content/request ID. Folds into the in-memory estimate store (fresh 10 min, idle-dropped 1 h); the rate fit reads it and publishes per-key verdicts on `scheduler:get-status`. |
 | `discovery:nodes-changed` | Broker → scheduler | `[AvailableNode]` | Node-universe stream (§6). |
 
 ### 7.1 The `node/set-priority` proxy contract (delivered by the Broker)
@@ -413,8 +431,11 @@ side.
 - **Logging**: per-recompute outcome (trigger, node count, top ids + counts, emitted
   vs. unchanged); view sizes; interval changes; startup/clean shutdown. Order
   *changes* log at `info`.
-- **Status** (via `scheduler:get-status`): current interval and each engine's last
-  emitted ranks and emission time.
+- **Status** (via `scheduler:get-status`): current interval; each engine's last
+  emitted ranks and emission time; the currently-fresh engine-capacity records
+  per host; and the `estimates` section — per `(engine, model)`, per host, the
+  observation sample counts, fitted solo rate and contention, usable verdict,
+  and last-seen stamp (the Checkpoint 2 measurement surface).
 - **Alerts** (errors pipeline): a workload, telemetry, or discovery stream gone
   silent far longer than expected. Proxy-reachability alerting belongs to the
   Broker.
