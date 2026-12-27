@@ -1030,27 +1030,51 @@ func TestReadLMStudioCapacity_UnloadedRowCarriesStaticContext(t *testing.T) {
 
 // R64's multi-instance rule: with more than one loaded instance the slots
 // stay absent — PAIR never sums engine facts across instances — while the
-// row stays loaded and the context comes from the FIRST instance.
+// row stays loaded and the context is the FIRST instance that states a
+// config.context_length, which wins over the row's static ceiling.
 func TestReadLMStudioCapacity_MultipleInstancesStateNoSlots(t *testing.T) {
-	ex := llamaTestExecutor(t, "lmstudio")
-	markRunning(t, ex, "lmstudio", nil)
-	ex.client = capacityTransport(t, map[string]capacityRoute{
-		"/api/v1/models": ok(`{"models":[` +
-			`{"key":"qwen3-4b","type":"llm","max_context_length":32768,"loaded_instances":[` +
-			`{"id":"qwen3-4b","engine":"mlx-llm","config":{"context_length":4096,"parallel":2}},` +
-			`{"id":"qwen3-4b","engine":"mlx-llm","config":{"context_length":8192,"parallel":4}}` +
-			`]}` +
-			`]}`),
-	}, nil)
+	cases := []struct {
+		name        string
+		body        string
+		wantContext int
+	}{
+		{
+			name: "both instances state configs: the first one's context",
+			body: `{"models":[{"key":"qwen3-4b","type":"llm","max_context_length":32768,"loaded_instances":[` +
+				`{"id":"qwen3-4b","engine":"mlx-llm","config":{"context_length":4096,"parallel":2}},` +
+				`{"id":"qwen3-4b","engine":"mlx-llm","config":{"context_length":8192,"parallel":4}}` +
+				`]}` +
+				`]}`,
+			wantContext: 4096,
+		},
+		{
+			name: "the first instance states no context: the next one that does",
+			body: `{"models":[{"key":"qwen3-4b","type":"llm","max_context_length":2048,"loaded_instances":[` +
+				`{"id":"qwen3-4b","engine":"mlx-llm"},` +
+				`{"id":"qwen3-4b","engine":"mlx-llm","config":{"context_length":8192}}` +
+				`]}` +
+				`]}`,
+			wantContext: 8192,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ex := llamaTestExecutor(t, "lmstudio")
+			markRunning(t, ex, "lmstudio", nil)
+			ex.client = capacityTransport(t, map[string]capacityRoute{
+				"/api/v1/models": ok(tc.body),
+			}, nil)
 
-	sample, err := ex.readEngineCapacity(context.Background(), "lmstudio", 1235, false)
-	require.NoError(t, err)
-	require.Len(t, sample.Models, 1)
-	row := sample.Models["qwen3-4b"]
-	require.True(t, row.Loaded, "loaded instances keep the row loaded")
-	requireUnknown(t, "Models[qwen3-4b].SlotsShare (instances != 1 states no slots)", row.SlotsShare)
-	requireReported(t, "Models[qwen3-4b].ContextPerSlot (the first instance's config)", row.ContextPerSlot, 4096)
-	require.Empty(t, row.SlotsSource, "an unstated row carries no source tag")
+			sample, err := ex.readEngineCapacity(context.Background(), "lmstudio", 1235, false)
+			require.NoError(t, err)
+			require.Len(t, sample.Models, 1)
+			row := sample.Models["qwen3-4b"]
+			require.True(t, row.Loaded, "loaded instances keep the row loaded")
+			requireUnknown(t, "Models[qwen3-4b].SlotsShare (instances != 1 states no slots)", row.SlotsShare)
+			requireReported(t, "Models[qwen3-4b].ContextPerSlot (the first instance that states one)", row.ContextPerSlot, tc.wantContext)
+			require.Empty(t, row.SlotsSource, "an unstated row carries no source tag")
+		})
+	}
 }
 
 // The per-row hostility doctrine on the captured fields: a missing or

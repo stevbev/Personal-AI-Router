@@ -32,11 +32,12 @@
 // So a row publishes: Loaded from the array's nonemptiness; SlotsShare
 // only under R64's single-instance rule — exactly one loaded instance
 // states config.parallel, else slots stay absent and engine facts are
-// never summed across instances; ContextPerSlot from the first instance's
-// config.context_length, else the row's static max_context_length, else
-// nil. A wrong-typed or missing figure is that FACT's absence — never a
-// zero and never a failed row: the row still publishes, under the same
-// per-row hostility doctrine this reader has always held.
+// never summed across instances; ContextPerSlot from the first instance
+// that states a config.context_length, else the row's static
+// max_context_length, else nil. A wrong-typed or missing figure is that
+// FACT's absence — never a zero and never a failed row: the row still
+// publishes, under the same per-row hostility doctrine this reader has
+// always held.
 //
 // No slot-source tag is needed: LM Studio's only slot source is the
 // engine's own statement, so there is no ladder to label, and the
@@ -132,24 +133,33 @@ func (e *Executor) readLMStudioCapacity(ctx context.Context, engine string, port
 
 // lmStudioRowCapacity decodes one row into its published facts: residency
 // from the array's nonemptiness; slots only under R64's single-instance
-// rule; context from the first instance's config, else the row's static
-// max_context_length. Every figure the row does not state stays nil —
-// absent is never zero, and a dropped fact never drops the row.
+// rule; context from the first instance that states a config.context_length,
+// else the row's static max_context_length. Every figure the row does not
+// state stays nil — absent is never zero, and a dropped fact never drops
+// the row.
 func lmStudioRowCapacity(listed lmStudioModelRow) modelCapacity {
 	instances := lmStudioRawInstances(listed.LoadedInstances)
 	row := modelCapacity{Loaded: len(instances) > 0}
-	if len(instances) > 0 {
-		// The first instance is the row's context source and — alone in
-		// the array — its slot source. A wrong-typed entry drops its
-		// facts, and the context falls through to the row's ceiling.
-		var first lmStudioLoadedInstance
-		if err := json.Unmarshal(instances[0], &first); err == nil {
-			row.ContextPerSlot = statedContext(first.Config.ContextLength)
-			// R64: slots only when exactly one instance states them —
-			// never a sum across instances.
-			if len(instances) == 1 && first.Config.Parallel != nil && *first.Config.Parallel > 0 {
-				row.SlotsShare = intPtr(*first.Config.Parallel)
-			}
+	// R64's context rule: scan the instances in order and use the first one
+	// that states a positive config.context_length. A wrong-typed entry
+	// states nothing and the scan moves on; none stating one leaves the
+	// fact nil here for the row's static ceiling to answer below.
+	for _, raw := range instances {
+		var instance lmStudioLoadedInstance
+		if err := json.Unmarshal(raw, &instance); err != nil {
+			continue
+		}
+		if stated := statedContext(instance.Config.ContextLength); stated != nil {
+			row.ContextPerSlot = stated
+			break
+		}
+	}
+	// R64's slot rule: slots only when exactly one instance is loaded and
+	// states them — never a sum across instances.
+	if len(instances) == 1 {
+		var only lmStudioLoadedInstance
+		if err := json.Unmarshal(instances[0], &only); err == nil && only.Config.Parallel != nil && *only.Config.Parallel > 0 {
+			row.SlotsShare = intPtr(*only.Config.Parallel)
 		}
 	}
 	if row.ContextPerSlot == nil {
