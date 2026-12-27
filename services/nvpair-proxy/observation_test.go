@@ -19,6 +19,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -684,6 +685,85 @@ func TestHandleHTTP_FailedOverRequest_ReportsNoObservation(t *testing.T) {
 	live := len(proxy.observing)
 	proxy.priorityMu.Unlock()
 	assert.Zero(t, live, "a failed-over attempt's record is retired, not left for the sweep")
+}
+
+// CP2 finding A, hazard 4 — the end-to-end pin that was impossible before the
+// fix: a concurrent burst through the selected-node pin (selectedID set, no
+// frames, no scheduler baseline — the hub's dominant shape) must feed the real
+// observation accumulator a live concurrency label. Every member is counted at
+// reserveCandidate, so each record seeds at the burst depth and the bucket is
+// the burst's mean concurrency, not the solo rate. The barrier upstream holds
+// every member until all have arrived, so all are counted before the first
+// commit and the label cannot rise one at a time behind the requests.
+func TestHandleHTTP_PinnedBurstLabelsConcurrencyInObservations(t *testing.T) {
+	const burst = 3
+
+	// A barrier, not a sleep: every request is held at the upstream until the
+	// whole burst has arrived, so the cell holds the burst depth before any
+	// record opens.
+	arrived := make(chan string, burst)
+	release := make(chan struct{})
+	engine := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.ReadAll(r.Body)
+		arrived <- "serving-node"
+		<-release
+		w.Header().Set("Content-Type", "application/x-ndjson")
+		w.WriteHeader(http.StatusOK)
+		flusher, _ := w.(http.Flusher)
+		write := func(line string) {
+			_, _ = io.WriteString(w, line+"\n")
+			if flusher != nil {
+				flusher.Flush()
+			}
+		}
+		write(`{"model":"` + observationModel + `","done":false}`)
+		time.Sleep(40 * time.Millisecond)
+		write(`{"model":"` + observationModel + `","done":true,"done_reason":"stop","prompt_eval_count":12,"eval_count":40}`)
+	}))
+	t.Cleanup(engine.Close)
+
+	ollama, ok := profileFor("ollama")
+	require.True(t, ok, "ollama profile")
+	link := &recRW{}
+	disc := NewDiscovery()
+	disc.AddManual(nodeForModel(t, "serving-node", engine.URL, observationModel))
+	p := newTestProxy(ollama, NewCodec(link), disc, 61435)
+	p.soleFacade().SetSelected("serving-node")
+
+	codes := make(chan int, burst)
+	var wg sync.WaitGroup
+	for range burst {
+		wg.Go(func() {
+			rec := httptest.NewRecorder()
+			p.soleFacade().handleHTTP(rec, nativeStreamRequest(t, observationModel))
+			codes <- rec.Code
+		})
+	}
+	for range burst {
+		select {
+		case <-arrived:
+		case <-time.After(5 * time.Second):
+			require.FailNow(t, "the burst never all arrived at the upstream")
+		}
+	}
+	// Every member is reserved and in flight before any commit: the cell
+	// holds the burst depth from the first reservation onward.
+	assert.Equal(t, burst, pairLedgerCount(p, "ollama", "serving-node", observationModel),
+		"the pinned burst is counted in the ledger before the first commit")
+
+	close(release)
+	wg.Wait()
+	for range burst {
+		require.Equal(t, http.StatusOK, <-codes, "burst member status")
+	}
+
+	got := observationFrames(t, link)
+	require.Len(t, got, burst, "one observation per clean completion")
+	for _, obs := range got {
+		assert.GreaterOrEqual(t, obs.Bucket, 2, "a %d-deep pinned burst must not label itself solo", burst)
+	}
+	assert.Zero(t, pairLedgerCount(p, "ollama", "serving-node", observationModel),
+		"the ledger drains when the burst ends")
 }
 
 // ollamaNativeStreamEngine is a fake Ollama whose streaming answer carries its

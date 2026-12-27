@@ -4,8 +4,14 @@
 package main
 
 import (
+	"bufio"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -377,4 +383,270 @@ func TestReservations_AreSharedAcrossFacades(t *testing.T) {
 	require.NotEqual(t, second.nodeID, first.nodeID, "both dispatches chose")
 	assert.Equal(t, 1, reservationCount(p, first.nodeID), "node")
 	assert.Equal(t, 1, reservationCount(p, second.nodeID), "node")
+}
+
+// pairLedgerCount reads the live in-flight count on one (engine, node, model)
+// cell of the dispatch ledger.
+func pairLedgerCount(p *Proxy, engine, nodeID, model string) int {
+	p.priorityMu.RLock()
+	defer p.priorityMu.RUnlock()
+	return p.pairInFlight[dispatchPair{engine: engine, nodeID: nodeID, model: model}]
+}
+
+// livePairCells counts the ledger cells holding a live count. A released
+// dispatch leaves no cell behind — clearPairDispatchLocked deletes the cell
+// at zero — so a drain assertion reads zero here rather than a zero-valued
+// entry.
+func livePairCells(p *Proxy) int {
+	p.priorityMu.RLock()
+	defer p.priorityMu.RUnlock()
+	live := 0
+	for _, count := range p.pairInFlight {
+		if count > 0 {
+			live++
+		}
+	}
+	return live
+}
+
+// CP2 finding A: every request PAIR actually dispatches is counted in the
+// per-(engine, node, model) ledger for exactly the duration it is in flight.
+// The three paths that used to return without taking anything — the facade's
+// selected-node pin, the frameless round, and a round whose candidates the
+// scheduler does not list — all dispatch, so all three count. Their
+// reservations are count-only: no node claim, no frame scoping, no
+// reordering. Release symmetry is the whole risk of the fix (a note without
+// a paired release is a permanent phantom in-flight), so each counted path is
+// pinned with its release, and a counted-only release is pinned not to
+// disturb a framed claim sitting on the same node.
+func TestReserveCandidate_CountedPathsReleaseSymmetrically(t *testing.T) {
+	t.Run("route pin", func(t *testing.T) {
+		p := prProxy(t, "a", "b")
+		engine := p.soleFacade().profile.Name
+		p.soleFacade().SetSelected("a")
+
+		ordered, held := p.reserveCandidate(p.soleFacade(), "m", reservationCandidates("a", "b"))
+		require.True(t, held.held, "the pin took no reservation")
+		assert.Equal(t, []string{"a", "b"}, candidateIDsFrom(ordered), "the pin must not reorder the round")
+		assert.Equal(t, "a", held.nodeID, "the pin counts the node the round is pinned to")
+		assert.Equal(t, 1, pairLedgerCount(p, engine, "a", "m"), "the pinned dispatch is in flight")
+		assert.Zero(t, reservationCount(p, "a"), "the pin must not claim the node-total ledger")
+
+		p.releaseReservation(held)
+		assert.Zero(t, pairLedgerCount(p, engine, "a", "m"), "the release retires the count")
+		assert.Zero(t, livePairCells(p), "a released dispatch leaves no cell behind")
+	})
+
+	t.Run("frameless", func(t *testing.T) {
+		p := prProxy(t, "a", "b")
+		engine := p.soleFacade().profile.Name
+		// No snapshot has ever been applied: the round is frameless, and the
+		// loop dispatches its head first.
+
+		ordered, held := p.reserveCandidate(p.soleFacade(), "m", reservationCandidates("a", "b"))
+		require.True(t, held.held, "the frameless round took no reservation")
+		assert.Equal(t, []string{"a", "b"}, candidateIDsFrom(ordered), "a frameless round is not reordered")
+		assert.Equal(t, "a", held.nodeID, "the frameless count sits on the round's head")
+		assert.Equal(t, 1, pairLedgerCount(p, engine, "a", "m"), "the frameless dispatch is in flight")
+		assert.Zero(t, reservationCount(p, "a"), "a frameless round claims nothing")
+
+		p.releaseReservation(held)
+		assert.Zero(t, pairLedgerCount(p, engine, "a", "m"), "the release retires the count")
+		assert.Zero(t, livePairCells(p), "a released dispatch leaves no cell behind")
+	})
+
+	t.Run("unlisted candidates", func(t *testing.T) {
+		p := prProxy(t, "a", "b")
+		engine := p.soleFacade().profile.Name
+		// The scheduler lists a node that is not among the candidates (manual
+		// owners only): stage 1 finds nothing to reserve against, but the
+		// round still dispatches to its head.
+		applySnapshot(p, schedulerwire.Priority{
+			Nodes: []string{"z"},
+			Ranks: []schedulerwire.NodeRank{{ID: "z"}},
+		})
+
+		ordered, held := p.reserveCandidate(p.soleFacade(), "m", reservationCandidates("a", "b"))
+		require.True(t, held.held, "the unlisted round took no reservation")
+		assert.Equal(t, []string{"a", "b"}, candidateIDsFrom(ordered), "an unlisted round is not reordered")
+		assert.Equal(t, "a", held.nodeID, "the count sits on the round's head")
+		assert.Equal(t, 1, pairLedgerCount(p, engine, "a", "m"), "the unlisted dispatch is in flight")
+		assert.Zero(t, reservationCount(p, "a"), "an unlisted round claims nothing")
+
+		p.releaseReservation(held)
+		assert.Zero(t, pairLedgerCount(p, engine, "a", "m"), "the release retires the count")
+		assert.Zero(t, livePairCells(p), "a released dispatch leaves no cell behind")
+	})
+
+	t.Run("counted release leaves a framed claim alone", func(t *testing.T) {
+		p := prProxy(t, "a", "b")
+		engine := p.soleFacade().profile.Name
+		flatPriority(p, 1, "a", "b")
+		applyModelFrame(t, p, engine, "m-frame", 1, "a")
+		_, framed := p.reserveCandidate(p.soleFacade(), "m-frame", frameCandidates(prNode("a"), prNode("b")))
+		require.True(t, framed.held, "the frame took no claim")
+		require.Equal(t, 1, reservationCount(p, "a"), "the framed node claim")
+		require.Equal(t, 1, pairLedgerCount(p, engine, "a", "m-frame"), "the framed dispatch is in flight")
+
+		// A pinned request lands on the same node while the framed one is
+		// still in flight.
+		p.soleFacade().SetSelected("a")
+		_, pinned := p.reserveCandidate(p.soleFacade(), "m-pin", reservationCandidates("a", "b"))
+		require.True(t, pinned.held, "the pin took no reservation")
+
+		p.releaseReservation(pinned)
+
+		assert.Zero(t, pairLedgerCount(p, engine, "a", "m-pin"), "the counted dispatch retired")
+		assert.Equal(t, 1, reservationCount(p, "a"), "a counted release must not touch the framed node claim")
+		assert.Equal(t, 1, modelReservationCount(p, "a", modelKeyFor(engine, "m-frame")), "a counted release must not touch the framed per-key claim")
+		assert.Equal(t, 1, pairLedgerCount(p, engine, "a", "m-frame"), "the framed dispatch is still in flight")
+	})
+}
+
+// CP2 finding A, failover chains: a request that moves between nodes must not
+// strand the node it left. The move is atomic under the ledger lock — the old
+// cell clears and the new one notes in one critical section — so a single
+// request never shows on two cells at once, which is stricter than a transient
+// both-read-one. Two concurrent requests on two cells read one each, which is
+// true load, and each release clears only its own cell.
+func TestReserveCandidate_FailoverChainFollowsTheServingNode(t *testing.T) {
+	p := prProxy(t, "a", "b")
+	engine := p.soleFacade().profile.Name
+
+	// One request fails over from a to b: the frameless round counts on the
+	// head, and the move relocates the count to the node that serves.
+	_, held := p.reserveCandidate(p.soleFacade(), "m", reservationCandidates("a", "b"))
+	require.True(t, held.held, "the frameless round took no reservation")
+	require.Equal(t, 1, pairLedgerCount(p, engine, "a", "m"), "the first attempt is in flight on a")
+
+	moved := p.moveReservation(held, "b")
+	assert.Equal(t, "b", moved.nodeID, "the move re-points the reservation")
+	assert.Zero(t, pairLedgerCount(p, engine, "a", "m"), "the refusing node must not keep the count")
+	assert.Equal(t, 1, pairLedgerCount(p, engine, "b", "m"), "the serving node holds the count")
+	assert.Zero(t, reservationCount(p, "a"), "a counted move claims nothing on the refusing node")
+	assert.Zero(t, reservationCount(p, "b"), "a counted move claims nothing on the serving node")
+
+	p.releaseReservation(moved)
+	assert.Zero(t, pairLedgerCount(p, engine, "b", "m"), "the release retires the serving cell")
+	assert.Zero(t, livePairCells(p), "the chain leaves nothing behind")
+
+	// Two requests, two cells, one each: true load, and each release clears
+	// only its own cell.
+	_, first := p.reserveCandidate(p.soleFacade(), "m", reservationCandidates("a", "b"))
+	require.True(t, first.held, "the first request took no reservation")
+	_, second := p.reserveCandidate(p.soleFacade(), "m", reservationCandidates("b"))
+	require.True(t, second.held, "the second request took no reservation")
+	assert.Equal(t, 1, pairLedgerCount(p, engine, "a", "m"), "the first request is in flight on a")
+	assert.Equal(t, 1, pairLedgerCount(p, engine, "b", "m"), "the second request is in flight on b")
+
+	p.releaseReservation(first)
+	assert.Zero(t, pairLedgerCount(p, engine, "a", "m"), "the first request's cell clears on its release")
+	assert.Equal(t, 1, pairLedgerCount(p, engine, "b", "m"), "the second request keeps its cell")
+
+	p.releaseReservation(second)
+	assert.Zero(t, livePairCells(p), "both cells drain")
+}
+
+// CP2 finding A, abort paths: a pinned dispatch whose upstream dies
+// mid-stream unwinds the handler with panic(http.ErrAbortHandler) — the one
+// abort no in-process call can reach, because ReverseProxy only panics when
+// the server context says it may. The count must be live while the request is
+// genuinely in flight, and the release the handler's defer owns must clear it
+// immediately on the unwind: no sweep, no next-snapshot reseed, no phantom.
+// The reap and the snapshot reseed stay as the backstops of last resort,
+// unchanged.
+func TestHandleHTTP_AbortedPinnedRequestLeavesNoLedgerEntry(t *testing.T) {
+	// A raw listener rather than httptest, so the abrupt close is exact: a
+	// chunked response that stops without its terminating zero-length chunk,
+	// which is what the proxy sees when an engine is killed mid-generation.
+	upLn, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err, "listen upstream")
+	defer upLn.Close()
+	// arrived fires once the partial chunk is out; proceed releases the
+	// abrupt close. Holding between them is what lets the test read the
+	// ledger while the request is in flight.
+	arrived := make(chan struct{}, 1)
+	proceed := make(chan struct{})
+	go func() {
+		for {
+			conn, err := upLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				req, err := http.ReadRequest(bufio.NewReader(c))
+				if err != nil {
+					c.Close()
+					return
+				}
+				_, err = io.Copy(io.Discard, req.Body)
+				assert.NoError(t, err)
+				_, err = io.WriteString(c, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n")
+				assert.NoError(t, err)
+				chunk := `{"response":"partial tokens","done":false}`
+				_, err = fmt.Fprintf(c, "%x\r\n%s\r\n", len(chunk), chunk)
+				assert.NoError(t, err)
+				select {
+				case arrived <- struct{}{}:
+				default:
+				}
+				<-proceed
+				c.Close()
+			}(conn)
+		}
+	}()
+
+	tc := anyCase(t)
+	rec := &recRW{}
+	disc := NewDiscovery()
+	disc.AddManual(nodeForModel(t, "node-a", "http://"+upLn.Addr().String(), tc.advertisedModel))
+	p := newTestProxy(tc.profile, NewCodec(rec), disc, tc.profile.FacadePort)
+	// The hub's dominant shape: the facade's client is pinned to the node,
+	// with no scheduler baseline and no frame in play.
+	p.soleFacade().SetSelected("node-a")
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err, "listen proxy")
+	srv := &http.Server{Handler: http.HandlerFunc(p.soleFacade().handleHTTP)}
+	go func() { _ = srv.Serve(ln) }()
+	defer srv.Close()
+
+	conn, err := net.Dial("tcp", ln.Addr().String())
+	require.NoError(t, err, "dial proxy")
+	defer conn.Close()
+
+	body := tc.inferenceBody()
+	reqText := fmt.Sprintf("POST %s HTTP/1.1\r\n", tc.inferencePath) +
+		"Host: localhost\r\n" +
+		"Content-Type: application/json\r\n" +
+		fmt.Sprintf("Content-Length: %d\r\n", len(body)) +
+		"\r\n" + body
+	_, err = conn.Write([]byte(reqText))
+	require.NoError(t, err, "write request")
+
+	// Keep the client healthy: a failed write would cancel the context and
+	// cover the abort path this test is about.
+	go func() { _, _ = io.Copy(io.Discard, conn) }()
+
+	select {
+	case <-arrived:
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, "the request never reached the upstream")
+	}
+	// The request is in flight at the upstream and the handler has not
+	// unwound: the pinned dispatch must be counted right now, not merely
+	// after the abort.
+	assert.Equal(t, 1, livePairCells(p), "the pinned dispatch is counted while in flight")
+
+	close(proceed)
+
+	// The partial chunk closes without its terminating chunk: ReverseProxy
+	// unwinds the handler with panic(http.ErrAbortHandler), and the release
+	// the handler's defer owns runs on the way out.
+	waitForCond(t, 5*time.Second, "the aborted pinned request's ledger entry to clear", func() bool {
+		return livePairCells(p) == 0
+	})
+	// A truncated stream that had already committed a 2xx terminates as a
+	// completion — which is what proves the abort path ran, not a normal end.
+	require.Equal(t, 1, rec.count("workload:completed"), "the aborted request reported its terminal event")
 }

@@ -170,6 +170,55 @@ func TestExternalLoad_SingleSignalStaysUnknown(t *testing.T) {
 	})
 }
 
+// CP2 finding A, hazard 5 — the false-positive scenario measured on the hub:
+// the engine states three in-flight for a model, and all three are PAIR's own
+// pinned dispatches. Before the fix the pin counted nothing, the gap read 3,
+// and with PAIR's own TTFB rising at a vacuously low own count the detector
+// flagged likely-external on PAIR's own traffic. With the pinned dispatches
+// counted through the real reserveCandidate path, the gap is zero and the
+// verdict cannot rise.
+func TestExternalLoad_PinnedOwnTrafficReadsAsZeroGap(t *testing.T) {
+	tc := anyCase(t)
+	disc := NewDiscovery()
+	t0 := time.Now()
+	disc.AddManual(externalCapacityNode("ext-node", tc.profile.Name, "ext-model", t0, capacityInt(3)))
+	p := newTestProxy(tc.profile, NewCodec(&recRW{}), disc, tc.profile.FacadePort)
+	// The hub's shape: a facade-attached client pinned to the node, with no
+	// scheduler baseline and no frame in play. Three requests are in flight
+	// through the pin — the own count the detector must see.
+	p.soleFacade().SetSelected("ext-node")
+	held := make([]reservation, 0, 3)
+	for range 3 {
+		_, r := p.reserveCandidate(p.soleFacade(), "ext-model", reservationCandidates("ext-node"))
+		require.True(t, r.held, "the pin took no reservation")
+		held = append(held, r)
+	}
+	require.Equal(t, 3, pairLedgerCount(p, tc.profile.Name, "ext-node", "ext-model"),
+		"the pinned dispatches are counted in the ledger")
+
+	seedTtfbEma(t, p, tc.profile.Name, "ext-node", "ext-model", 100)
+	p.sweepExternalLoad(t0)
+
+	// The engine restates three 90 s later and PAIR's own TTFB has risen to
+	// 400 ms — the exact shape that flagged likely-external when the gap read
+	// 3 against an empty ledger.
+	disc.AddManual(externalCapacityNode("ext-node", tc.profile.Name, "ext-model", t0.Add(90*time.Second), capacityInt(3)))
+	seedTtfbEma(t, p, tc.profile.Name, "ext-node", "ext-model", 400)
+	p.sweepExternalLoad(t0.Add(90 * time.Second))
+
+	entry := externalLoadEntryOf(t, p, tc.profile.Name, "ext-node")
+	assert.Zero(t, entry.gapMean, "the engine's three in-flight are PAIR's own three")
+	assert.NotEqual(t, externalVerdictLikely, entry.verdict,
+		"PAIR's own pinned traffic must not read as external load")
+	assert.Equal(t, externalVerdictClean, entry.verdict,
+		"both inputs present and neither signal fires is clean")
+
+	for _, r := range held {
+		p.releaseReservation(r)
+	}
+	assert.Zero(t, livePairCells(p), "the pinned dispatches drain")
+}
+
 // TestExternalLoad_AbsentEngineCounterStaysUnknown pins absent ≠ zero through
 // the detector: a node whose engine states no in-flight counter — no record, a
 // row without the counter, or a record aged past freshness — keeps the verdict

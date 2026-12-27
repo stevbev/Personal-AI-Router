@@ -2988,6 +2988,15 @@ type reservation struct {
 	// axis).
 	modelKey        schedulerwire.ModelKey
 	modelGeneration uint64
+	// countedOnly marks the reservations the reserveCandidate paths that claim
+	// nothing take: the route pin, the frameless round, and the round whose
+	// candidates the scheduler does not list. They exist only to count the
+	// dispatch in the per-(engine, node, model) ledger for the duration it is
+	// in flight and to retire that count on release — release and move must
+	// leave priorityReservations and the per-key ledger untouched, because
+	// nothing was taken in either, and a counted release that decremented a
+	// node-total claim would retire a framed request's claim on the same node.
+	countedOnly bool
 	// held distinguishes "no reservation was taken" from "a reservation on the
 	// zero-value node", so release on the paths that never reserved is a no-op.
 	held bool
@@ -3003,8 +3012,17 @@ type reservation struct {
 // loop yet.
 //
 // Model eligibility was enforced before this function receives the list. An
-// explicit node/select pin bypasses reservations, and unlisted/manual owners
-// retain their existing fallback position.
+// explicit node/select pin bypasses the reservation machinery — no node claim,
+// no frame scoping, no reordering — and so does a round with no priority
+// applied or no listed candidate; but every one of those paths still
+// dispatches, and every dispatch this proxy makes is counted in the
+// per-(engine, node, model) in-flight ledger. Those paths return a
+// count-only reservation whose whole job is to retire the count when the
+// request ends (CP2 finding A: the uncounted paths made the hub's dominant
+// traffic invisible to every reader of the ledger — the estimator's
+// concurrency label, the bounded in-flight wait, the gap check, the
+// external-load detector, and /v1/capacity). Unlisted/manual owners retain
+// their existing fallback position.
 //
 // The reservation map is process-wide while the route pin is per facade, so
 // this stays a host method and takes the facade whose request it is serving.
@@ -3021,7 +3039,24 @@ func (p *Proxy) reserveCandidate(f *facade, model string, candidates []candidate
 	if selectedID := f.SelectedID(); selectedID != "" {
 		for _, cand := range candidates {
 			if cand.id == selectedID {
-				return candidates, reservation{}
+				// Counted, not claimed: the pin takes no node claim and
+				// reorders nothing, but the dispatch is real load on the
+				// node. The note and its generation stamp are one critical
+				// section — this branch runs before the priority lock below,
+				// and a snapshot landing between the two would stamp a count
+				// the snapshot never saw.
+				p.priorityMu.Lock()
+				p.notePairDispatchLocked(f.profile.Name, cand.id, model)
+				counted := reservation{
+					nodeID:      cand.id,
+					generation:  p.appliedPriorityGeneration,
+					engine:      f.profile.Name,
+					model:       model,
+					countedOnly: true,
+					held:        true,
+				}
+				p.priorityMu.Unlock()
+				return candidates, counted
 			}
 		}
 	}
@@ -3039,7 +3074,19 @@ func (p *Proxy) reserveCandidate(f *facade, model string, candidates []candidate
 	p.priorityMu.Lock()
 	defer p.priorityMu.Unlock()
 	if len(p.priority) == 0 {
-		return candidates, reservation{}
+		// Frameless: no baseline to reserve against, but the round still
+		// dispatches — to its head, the node the loop tries first. Count it
+		// there; a failover relocates the count through moveReservation,
+		// exactly as a framed claim moves.
+		p.notePairDispatchLocked(f.profile.Name, candidates[0].id, model)
+		return candidates, reservation{
+			nodeID:      candidates[0].id,
+			generation:  p.appliedPriorityGeneration,
+			engine:      f.profile.Name,
+			model:       model,
+			countedOnly: true,
+			held:        true,
+		}
 	}
 	if p.priorityReservations == nil {
 		p.priorityReservations = make(map[string]int)
@@ -3090,7 +3137,20 @@ func (p *Proxy) reserveCandidate(f *facade, model string, candidates []candidate
 		bestIndex = coolIndex
 	}
 	if bestIndex < 0 {
-		return candidates, reservation{}
+		// No candidate is scheduler-listed (manual owners only, say): there
+		// is nothing to reserve against, but the round still dispatches to
+		// its head. Count it there rather than leave the dispatch invisible —
+		// the same defect class as the frameless and pin paths, one cause
+		// over.
+		p.notePairDispatchLocked(f.profile.Name, candidates[0].id, model)
+		return candidates, reservation{
+			nodeID:      candidates[0].id,
+			generation:  p.appliedPriorityGeneration,
+			engine:      f.profile.Name,
+			model:       model,
+			countedOnly: true,
+			held:        true,
+		}
 	}
 
 	chosen := candidates[bestIndex]
@@ -3339,6 +3399,12 @@ func (p *Proxy) releaseReservation(r reservation) {
 	// guards both, so a release from before the current snapshot retires
 	// neither the reservation nor the per-(engine, node, model) count.
 	p.clearPairDispatchLocked(r.engine, r.nodeID, r.model)
+	if r.countedOnly {
+		// The counted paths never took a node-total claim, so there is
+		// nothing to decrement here — and decrementing would retire a framed
+		// request's claim sitting on the same node.
+		return
+	}
 	if p.priorityReservations[r.nodeID] <= 1 {
 		// Deleted rather than left at zero so the map does not accumulate an
 		// entry per node ever dispatched to.
@@ -3356,6 +3422,10 @@ func (p *Proxy) releaseReservation(r reservation) {
 // A move across a snapshot boundary takes a fresh reservation rather than
 // carrying the stale one forward, because the new snapshot has already
 // superseded it.
+//
+// Count-only reservations move too: the ledger count follows the node that
+// serves, while the node-total and per-key claims stay untouched, because the
+// counted paths never took either.
 func (p *Proxy) moveReservation(r reservation, nodeID string) reservation {
 	if !r.held || r.nodeID == nodeID {
 		return r
@@ -3385,17 +3455,21 @@ func (p *Proxy) moveReservation(r reservation, nodeID string) reservation {
 		}
 	}
 	if r.generation == p.appliedPriorityGeneration {
-		if p.priorityReservations[r.nodeID] <= 1 {
-			delete(p.priorityReservations, r.nodeID)
-		} else {
-			p.priorityReservations[r.nodeID]--
+		if !r.countedOnly {
+			if p.priorityReservations[r.nodeID] <= 1 {
+				delete(p.priorityReservations, r.nodeID)
+			} else {
+				p.priorityReservations[r.nodeID]--
+			}
 		}
 		p.clearPairDispatchLocked(r.engine, r.nodeID, r.model)
 	}
 	if p.priorityReservations == nil {
 		p.priorityReservations = make(map[string]int)
 	}
-	p.priorityReservations[nodeID]++
+	if !r.countedOnly {
+		p.priorityReservations[nodeID]++
+	}
 	p.notePairDispatchLocked(r.engine, nodeID, r.model)
 	return reservation{
 		nodeID:          nodeID,
@@ -3404,6 +3478,7 @@ func (p *Proxy) moveReservation(r reservation, nodeID string) reservation {
 		model:           r.model,
 		modelKey:        r.modelKey,
 		modelGeneration: modelGeneration,
+		countedOnly:     r.countedOnly,
 		held:            true,
 	}
 }
@@ -3419,12 +3494,13 @@ type dispatchPair struct {
 // model) and raises that pair's observed peak when the live count exceeds it.
 // Caller holds priorityMu.
 //
-// It is called at the exact sites where a reservation is incremented
-// (reserveCandidate and moveReservation) rather than from the dispatch loop
-// itself: the ledger measures what this proxy actually claimed to dispatch,
-// so a second counter elsewhere could drift from it — the same defect class
-// as reading a truth a sibling already records. The peak it maintains is a
-// measurement, not a ceiling.
+// It is called at the exact sites where a dispatch is claimed or counted —
+// the framed, stage-1, pin, frameless, and unlisted paths of reserveCandidate,
+// and moveReservation — rather than from the dispatch loop itself: the ledger
+// measures what this proxy actually claimed to dispatch, so a second counter
+// elsewhere could drift from it — the same defect class as reading a truth a
+// sibling already records. The peak it maintains is a measurement, not a
+// ceiling.
 func (p *Proxy) notePairDispatchLocked(engine, nodeID, model string) {
 	if p.pairInFlight == nil {
 		p.pairInFlight = make(map[dispatchPair]int)
