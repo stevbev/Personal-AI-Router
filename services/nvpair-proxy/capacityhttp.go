@@ -5,10 +5,16 @@
 // run right now, projected from state the proxy already holds — the capacity
 // records the discovery relay delivered and this proxy's own dispatch
 // ledgers. It fans out to nothing: no engine, no peer, no fetch, so a caller
-// can poll it safely. Loopback-only comes from its placement, not a check —
-// only handlePlain reaches handleHTTP, and handlePlain admits loopback alone;
-// the cluster mTLS ingress personality never consults the route table, so it
-// can neither classify nor answer this route.
+// can poll it safely. Loopback-only comes from its placement, not a check:
+// only handlePlain reaches handleHTTP, and handlePlain admits loopback
+// alone. The cluster mTLS ingress does classify this path —
+// handleClusterIngress consults the route table through
+// serveLocalAvailableModels — but its local answering is role-gated to the
+// OpenAI model list, and the ingress has no capacity branch, so a peer's
+// GET /v1/capacity is forwarded verbatim to the loopback engine, which does
+// not serve it. Anyone broadening serveLocalAvailableModels' role handling
+// is changing what this process answers locally for a peer: do not add
+// roleCapacityGET there.
 //
 // The document keeps the branch's absent≠zero rule end to end: pointers with
 // omitempty carry "the engine stated nothing", and cluster.freeSlotsAtLeast

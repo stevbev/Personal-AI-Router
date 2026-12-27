@@ -433,10 +433,15 @@ func TestRouteFor_CapacityGETIsClassifiedOnAllFourEngineProfiles(t *testing.T) {
 	// classifier, not an allowlist, so an unlisted path would be forwarded
 	// to the engine verbatim — and no engine owns PAIR's availability
 	// document. Loopback-only comes free from handlePlain (the plaintext
-	// personality is the only caller that reaches handleHTTP); the cluster
-	// mTLS ingress personality forwards without consulting this table at
-	// all (see handleClusterIngress), which is exactly why the route can
-	// never be answered — or leaked — to a peer through it.
+	// personality is the only caller that reaches handleHTTP). The cluster
+	// mTLS ingress does read this table — serveLocalAvailableModels runs
+	// routeFor over the peer's request — but it answers only
+	// roleModelListOpenAIGET and handleClusterIngress has no capacity
+	// branch, so a peer's GET /v1/capacity is forwarded verbatim to the
+	// loopback engine, which does not serve it. Broadening
+	// serveLocalAvailableModels' role handling is exactly what would widen
+	// what a peer can make this proxy answer locally: do not add
+	// roleCapacityGET there.
 	for _, name := range []string{"ollama", "lmstudio", "llamacpp", "vllm"} {
 		profile, ok := profileFor(name)
 		require.True(t, ok, "%s profile missing", name)
