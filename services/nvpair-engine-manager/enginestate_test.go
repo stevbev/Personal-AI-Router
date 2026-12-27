@@ -1753,6 +1753,61 @@ func TestReadOllamaCapacity_DerivedDefaultOnlyForStatedLlamaCppRunner(t *testing
 	require.Empty(t, never.SlotsSource, "a never-derived row carries no source tag")
 }
 
+// The precedence EDGE between rungs 2 and 3: both can speak for the same
+// cold row at once — the operator declared a figure AND the engine last
+// stated the model under llamacpp — and the declaration wins, tagged
+// launch-env, never the derived 1. The composition matters too: when the
+// declaration is unusable (treated as UNSET by rung 2's own semantics), the
+// same row falls through to the derived default, tagged derived-default. A
+// switch ladder that ordered these two rungs the other way would pass every
+// rung-2 and rung-3 test above; only the collision pins the order.
+func TestReadOllamaCapacity_DeclaredEnvOutranksDerivedDefault(t *testing.T) {
+	old := supervisedRunnerArgvs
+	t.Cleanup(func() { supervisedRunnerArgvs = old })
+	supervisedRunnerArgvs = func(_ *Executor, _ string) ([][]string, bool) {
+		return nil, false // rung 1 silent: the declaration and the derived rung are all that is in play
+	}
+
+	cases := []struct {
+		name       string
+		envValue   string
+		wantSlots  int
+		wantSource string
+	}{
+		{name: "a valid declaration outranks the derived default", envValue: "3",
+			wantSlots: 3, wantSource: noderec.SlotsSourceLaunchEnv},
+		{name: "an unusable declaration falls through to the derived default", envValue: "four",
+			wantSlots: 1, wantSource: noderec.SlotsSourceDerivedDefault},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ex := llamaTestExecutor(t, "ollama")
+			markRunningWithEnv(t, ex, "ollama", []string{"/opt/ollama", "serve"},
+				[]string{"OLLAMA_NUM_PARALLEL=" + tc.envValue})
+			// The runner memory the derived rung keys off: an earlier
+			// readable sweep stated this model under llamacpp while it was
+			// resident, so rung 3 would state 1 for it once it is cold.
+			ex.recordOllamaRunnerObservations(
+				[]ollamaPsRow{{Name: "qwen2.5-coder:0.5b", Runner: ollamaRunnerLlamaCpp}},
+				map[string]bool{"qwen2.5-coder:0.5b": true},
+			)
+			ex.client = capacityTransport(t, map[string]capacityRoute{
+				"/api/tags": ok(`{"models":[{"name":"qwen2.5-coder:0.5b","model":"qwen2.5-coder:0.5b","details":{"context_length":32768}}]}`),
+				"/api/ps":   ok(`{"models":[]}`),
+			}, nil)
+
+			sample, err := ex.readEngineCapacity(context.Background(), "ollama", 8123, false)
+			require.NoError(t, err)
+
+			row := sample.Models["qwen2.5-coder:0.5b"]
+			require.False(t, row.Loaded, "the model is cold, so rungs 2 and 3 are both eligible to state it")
+			requireReported(t, "Models[qwen2.5-coder:0.5b].SlotsShare", row.SlotsShare, tc.wantSlots)
+			require.Equal(t, tc.wantSource, row.SlotsSource,
+				"the published figure carries the tag of the rung that won")
+		})
+	}
+}
+
 // The runner cache is pruned to the current /api/tags listing every sweep:
 // the tags listing is the row list's only source, so a model the inventory no
 // longer lists has no row for its cached runner kind to state slots for. A

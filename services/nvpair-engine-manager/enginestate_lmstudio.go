@@ -30,9 +30,11 @@
 //     decode must not invent or default a queue figure (R64).
 //
 // So a row publishes: Loaded from the array's nonemptiness; SlotsShare
-// only under R64's single-instance rule — exactly one loaded instance
-// states config.parallel, else slots stay absent and engine facts are
-// never summed across instances; ContextPerSlot from the first instance
+// only under R64's single-instance rule — exactly one loaded entry, and
+// that entry decodes stating a positive config.parallel (entries decode
+// whole: one wrong-typed field drops that entry's facts, not just the
+// field), else slots stay absent and engine facts are never summed across
+// instances; ContextPerSlot from the first instance
 // that states a config.context_length, else the row's static
 // max_context_length, else nil. A wrong-typed or missing figure is that
 // FACT's absence — never a zero and never a failed row: the row still
@@ -141,9 +143,11 @@ func lmStudioRowCapacity(listed lmStudioModelRow) modelCapacity {
 	instances := lmStudioRawInstances(listed.LoadedInstances)
 	row := modelCapacity{Loaded: len(instances) > 0}
 	// R64's context rule: scan the instances in order and use the first one
-	// that states a positive config.context_length. A wrong-typed entry
-	// states nothing and the scan moves on; none stating one leaves the
-	// fact nil here for the row's static ceiling to answer below.
+	// that states a positive config.context_length — the positive-only rule
+	// is statedContext's, defined in enginestate_ollama.go (same package,
+	// cross-file). A wrong-typed entry states nothing and the scan moves on;
+	// none stating one leaves the fact nil here for the row's static ceiling
+	// to answer below.
 	for _, raw := range instances {
 		var instance lmStudioLoadedInstance
 		if err := json.Unmarshal(raw, &instance); err != nil {

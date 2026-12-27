@@ -48,7 +48,10 @@ const (
 // (slots derived from a vendor default of one) contradicts — so at that
 // peak the projection withholds the derived figure. Reading the peak from
 // this proxy's own ledger is the point: the contradiction is observed
-// traffic, never a model of the engine's behavior.
+// traffic, never a model of the engine's behavior. The demotion window is
+// bounded by the ledger's idle reaping (an hour without pair traffic, and a
+// restart resets the peaks), so a derived row re-appears after that quiet;
+// the scheduler floor is unaffected either way.
 const derivedDefaultFalsifierPeak = 2
 
 // The provenance classes of a node row's slot figure (ruling R63). These
@@ -209,10 +212,11 @@ func (f *facade) capacityPairLedger() (inFlight, peak map[capacityPairKey]int) {
 // the availability document. Pure read: it touches only this facade's
 // discovery overlay and the host's ledgers under their own lock, and mutates
 // nothing. The cursor names the last model of the previous page and resumes
-// strictly after it; a cursor no model carries restarts from the top,
-// because a page token is a convenience and a stale one must not be an
-// error. The model filter matches the way the routing path matches — the
-// engine's normalization is applied to both sides.
+// strictly after it — normalized the way the filter is, so a hand-written
+// short form names the row it means — and a cursor no model carries restarts
+// from the top, because a page token is a convenience and a stale one must
+// not be an error. The model filter matches the way the routing path matches
+// — the engine's normalization is applied to both sides.
 func (f *facade) capacitySnapshotDoc(now time.Time, limit int, cursor, model string) capacityDoc {
 	if limit < 1 {
 		limit = capacityDefaultLimit
@@ -220,6 +224,13 @@ func (f *facade) capacitySnapshotDoc(now time.Time, limit int, cursor, model str
 		limit = capacityMaxLimit
 	}
 	wanted := f.profile.normalizeModel(model)
+	// The walk pages over normalized names, so the cursor is normalized
+	// through the same rule as the filter: a client that hand-writes the
+	// short form of a model ("qwen3" for the page's "qwen3:latest")
+	// resumes where that model sits instead of missing the raw lookup and
+	// silently restarting from the top. A faithful client echoes the
+	// served token, which normalizes to itself, and sees no difference.
+	cursor = f.profile.normalizeModel(cursor)
 
 	type owners struct {
 		rows    []capacityNodeRow

@@ -70,7 +70,9 @@
 //
 // Rung 3, the derived default:
 //
-//  4. Unloaded rows only: a model whose last readable /api/ps sweep stated
+//  4. Unloaded rows only: a model whose LAST STATED runner — the kind the
+//     engine reported on some earlier readable /api/ps sweep, which a
+//     later sweep that says nothing about the model never retracts — was
 //     `runner: "llamacpp"` derives slots 1, tagged derived-default. A
 //     model that never appeared loaded, or whose last stated runner was
 //     anything else (mlx above all), states nothing. The runner memory is

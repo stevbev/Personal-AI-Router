@@ -296,6 +296,32 @@ func TestCapacitySnapshotDoc_PaginatesModelsWithExclusiveCursor(t *testing.T) {
 	assert.Nil(t, page3.NextCursor, "the end of the list is reported as a null cursor, not an empty string")
 }
 
+func TestCapacitySnapshotDoc_ShortFormCursorResumesAtTheNormalizedModel(t *testing.T) {
+	now := time.Now()
+	row := func(name string) noderec.ModelEntry {
+		return noderec.ModelEntry{Name: name, SlotsSource: noderec.SlotsSourceRunnerArgv}
+	}
+	_, f := capacityFixture(t, capacityNode("library", &noderec.EngineCapacity{
+		SlotsTotal: capacityInt(2), ObservedAtUnix: now.Unix(),
+		Models: []noderec.ModelEntry{
+			row("delta"), row("alpha"), row("echo"), row("bravo"), row("charlie"),
+		},
+	}))
+
+	// The document pages over normalized names, so a hand-written short
+	// form of a page token — the client's own spelling "bravo" for the row
+	// the page calls "bravo:latest" — is normalized through the same rule
+	// the model filter uses and resumes strictly after the model it names,
+	// instead of missing the raw lookup and silently restarting the walk
+	// from the top. A faithful client echoes the served token, normalizes
+	// to itself, and is unaffected.
+	doc := f.capacitySnapshotDoc(now, 2, "bravo", "")
+	assert.Equal(t, []string{"charlie:latest", "delta:latest"}, modelNames(doc),
+		"a short-form cursor resumes where the model it names sits in the page order")
+	require.NotNil(t, doc.NextCursor)
+	assert.Equal(t, "delta:latest", *doc.NextCursor)
+}
+
 func TestCapacitySnapshotDoc_UnknownCursorAndUnsetLimitFallBackSafely(t *testing.T) {
 	now := time.Now()
 	row := func(name string) noderec.ModelEntry {

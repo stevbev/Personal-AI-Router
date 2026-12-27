@@ -322,8 +322,11 @@ func (e *Executor) launchArgsIfOurs(engine string) ([]string, bool) {
 // record of a command PAIR itself wrote, which is exactly when an operator
 // declaration through the launch settings is honest evidence of what the
 // engine was launched with. The value comes back raw — parsing is the call
-// site's — and a duplicate key resolves last-wins, the way os/exec delivers
-// the environment to the child.
+// site's — and a duplicate key resolves last-wins WITHIN the recorded
+// block: the canonical settings path (setEnvironmentValue) dedupes, so a
+// recorded collision cannot arise there, and a shell-exported collision is
+// the accepted inherited-env case — this reader reports PAIR's recorded
+// value while the child's libc getenv may honor the shell's first match.
 func (e *Executor) launchEnvIfOurs(engine, key string) (string, bool) {
 	st, err := e.state(engine)
 	if err != nil {
