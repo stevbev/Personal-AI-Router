@@ -723,3 +723,172 @@ seed (log `pairInFlight` at `startObservation` and at each
 `shiftPairLocked` for a live burst) to find why the barrier test labels
 bucket ≥2 while live staggered arrival labels bucket 1 — the fix's own test
 is the map to that gap.
+
+## Checkpoint 2 re-run record (third drive)
+
+Task 13's R2A-15 ledger-ownership fix (`b849d69a`, review-clean with test round
+`4be67b00`) reached its final disposition stage: CP2 DRIVE 3 on the fixed build.
+Same arcturus hub, same ladders, same unforgiving R2A-14 bar — but now the
+pipeline can measure contention, because the fix stops priority snapshots from
+wiping the dispatch ledger and collapsing deep-bucket labels to bucket 1. This
+record is that drive, run 2026-12-27 ~17:30–18:07 UTC after a rebuild-and-reswap
+onto `4be67b00`. Full evidence — swap pids, raw ladder NDJSON
+(`cp2drive3-filler/fill2/graded.ndjson`), capacity rows, drop logs, TTFB table,
+the 18:07 UTC tick: `task-10-report.md` §11.
+
+**Verdict: PRIMARY fails again — this is the third data point and triggers the
+architecture-conversation per the debugging discipline, not a fourth guess. The
+block does not proceed to final review.** But the failure mode changed
+fundamentally: drives 1–2 were VOID (engagement unreachable — the fit never left
+bucket 1, contention stayed 0, nothing could be graded). Drive 3 proves
+engagement on every loaded engine (P-B2 cleared, contention active, multi-bucket
+surfaces at every capture point) — the R2A-15 fix achieved its goal. What still
+fails is prediction fidelity: the ±25% error bar is met by llama.cpp but missed
+by ollama (−0.526, its 2-slot ceiling's slot-wait is not in the model) and vLLM
+(+0.432 at c=8, contention extrapolated past the fit's "5+" bucket). The next
+architecture-conversation is about the prediction model, not the ledger.
+
+### Setup (evidence in the report)
+
+Rebuilt 13 binaries + manifest at `4be67b00` (sourceFingerprint `92e36e6b3299…`),
+`npm run build:modular-binaries`, clean tree. Old broker 33693 (the `e787a6b9`
+drive-2 build) stopped via SIGTERM; `broker-err6` shows the orderly shutdown
+(`shutdown complete` 10:30:47 MST, all ten workers, no survivors); the three
+supervised engines exited with it. New broker 50434 up on the established FIFO
+wiring, generation files `broker-out7`/`broker-err7`. Verified: exactly ONE
+broker; llama-server / ollama / vllm all children of the NEW engine-manager
+50438 (managed, not adopted); `/v1/models` ×4; `scheduler:get-status` over the
+FIFO (estimates `{}` — fresh scheduler); `/v1/capacity` ×4. Recorder plist
+`com.nvidia.pair.capacity-soak` repointed `broker-out6`→`broker-out7` (it had
+been reading the dead broker's RPC file), reloaded, `plutil -lint` OK. LM Studio
+preflighted not-loaded, never fired (rows UNKNOWN). llama.cpp's model slept
+(idle 300 s) during the pre-run wait and ollama's was keep-alive-evicted; both
+were re-warmed by the driver's warmup (disclosed; warmup excluded from all
+metrics).
+
+### The restated grading (R2A-14), applied
+
+Unchanged from drive 2. PRIMARY per loaded engine, c≥4: predicted-vs-actual error
+p50 within ±25%, zero unknown predictions, VOID without engagement evidence (at
+grade time buckets ≥2 populated, ≥8 samples across ≥2 buckets [P-B2], contention
+term active in midpoint pricing). SECONDARY: aggregate non-decreasing in
+concurrency. UNKNOWN rows recorded, never guessed.
+
+### Before → after, per engine (buckets + error p50 across all three drives)
+
+`samplesPerBucket` at end of run — drive 1 (orig) → drive 2 (`e787a6b9`) →
+drive 3 (`4be67b00`):
+
+| engine | drive 1 | drive 2 | drive 3 | contention (drive 3) |
+|---|---|---|---|---|
+| llama.cpp | [26,0,0,0,0] | [55,0,0,0,0] | [24,19,0,23,0] | 0 → 0 → **0.169** |
+| ollama | [30,0,0,0,0] | [90,0,0,0,0] | [24,30,0,24,12] | 0 → 0 → **0.062** |
+| vLLM | [10,0,0,0,0] | [36,0,0,0,0] | [24,18,0,13,9] | 0 → 0 → **0.242** |
+
+The headline: drives 1–2 put every sample in bucket 1 (contention 0 — the
+snapshot ledger-wipe collapsed deep labels). Drive 3 populates buckets 2, 4, 5
+and fits a non-zero contention term on every engine. The estimator surface is
+measuring contention for the first time.
+
+Predicted-vs-actual error ratio `(predicted−actual)/actual`, p50 (16 priced per
+engine, out-of-sample c4+c8):
+
+| engine | drive 1 p50 | drive 2 p50 | drive 3 p50 | drive 3 ±25% |
+|---|---|---|---|---|
+| llama.cpp | −0.308 | −0.285 | **−0.065** | PASS |
+| ollama | −0.528 | −0.522 | **−0.526** | FAIL |
+| vLLM | −0.361 | −0.365 | **+0.432** | FAIL |
+
+### The two graded metrics, with verdicts
+
+**PRIMARY — FAIL (third data point; architecture-conversation triggered).**
+Engagement is proven on all three engines — no engine is VOID:
+
+| engine | midpoint surface | samples | buckets ≥2 populated | contention (active?) | p50 | ±25% | verdict |
+|---|---|---|---|---|---|---|---|
+| llama.cpp | [24,19,0,13,0] | 56 | yes (2,4) | 0.167 ✓ | −0.065 | PASS | **PASS** |
+| ollama | [24,26,0,16,8] | 74 | yes (2,4,5) | 0.058 ✓ | −0.526 | FAIL | FAIL |
+| vLLM | [24,18,0,8,6] | 56 | yes (2,4,5) | 0.240 ✓ | +0.432 | FAIL | FAIL |
+
+Zero unknown predictions on every engine. llama.cpp clears the bar (−0.065);
+ollama (−0.526) and vLLM (+0.432) do not. The failure is no longer engagement —
+it is prediction fidelity, and the two misses have opposite, diagnosable causes
+(§11.6): ollama under-predicts because its 2-slot ceiling makes most c≥4 requests
+wait (TTFB p50 1049 ms at c4, 2085 ms at c8) and the linear contention model has
+no slot-wait term; vLLM over-predicts at c=8 because it never waits (32 slots,
+TTFB 60 ms) but the contention fit — pooled over buckets whose "5+" samples sit at
+x = c−1 = 4 — is extrapolated to x = 7, past the fitted range.
+
+**SECONDARY — aggregate non-decreasing: vLLM PASS, llama.cpp marginal, ollama
+FAIL.** Graded-pass aggregate tokens/s:
+
+| engine | c1 | c2 | c4 | c8 | verdict |
+|---|---|---|---|---|---|
+| llama.cpp | 265 | 492 | 693 | 690 | 693→690 marginal (0.4%, 4-slot plateau) |
+| ollama | 292 | 495 | 482 | 493 | c2→c4 dip (2-slot ceiling) |
+| vLLM | 121 | 144 | 274 | 521 | non-decreasing ✓ |
+
+llama.cpp's 693→690 is a 0.4 % drop at its 4-slot ceiling plateau (both c4 and
+c8 capped ~690) — within run-to-run noise, but strictly decreasing; recorded, not
+hidden. ollama's c2→c4 dip is its 2-slot ceiling (same as drive 2). vLLM's 32
+slots never plateau in this range.
+
+### New observation points (recorded honestly)
+
+1. **samplesPerBucket per engine** — the headline above: `[N,0,0,0,0]` (drives
+   1–2) → `[24,19,0,23,0]` / `[24,30,0,24,12]` / `[24,18,0,13,9]` (drive 3),
+   contention active on every engine.
+2. **Gap-check drops** — graded window: **14** (vllm 8, llamacpp 6), all P-B6
+   "engine and PAIR disagree about in-flight requests"; +5 vllm in the ~48 s
+   post-run finalize lag → ≈19 for the pass. Drive 2 had 83. The surviving
+   ledger now agrees with engine-stated counts, so the gap check stops firing on
+   deep samples. Per-bucket surviving counts are the end surfaces above; every
+   engine reached P-B2, so none is UNKNOWN-with-evidence.
+3. **Hourly estimates tick (18:07 UTC, first post-swap)** — populated:
+   ```json
+   {"capturedAt":"2026-12-27T18:07:01.193Z","estimates":{
+     "llamacpp":{…:"samplesPerBucket":[24,19,0,23,0],"contention":0.1694,"usable":true…},
+     "ollama":{…:"samplesPerBucket":[24,30,0,24,12],"contention":0.0625,"usable":true…},
+     "vllm":{…:"samplesPerBucket":[24,18,0,13,9],"contention":0.2419,"usable":true…}}}
+   ```
+   `state.json` advanced to 18:07:01; the surfaces match the driver's status-end
+   exactly (the cumulative surface persisted into the tick's freshness window).
+   Drives 1–2's post-run ticks were bucket-1-only.
+4. **Capacity rows under load** — 969 `/v1/capacity` samples (323/engine) across
+   filler2+graded: `slotsFree` descends smoothly to its floor and holds (llama
+   4→0, ollama 2→0, vLLM 32→20) with **zero oscillation transitions** — none of
+   the ~2x/s spiking the old ledger-wipe would produce. `in_flight_pair` survives
+   priority snapshots; the rows are trustworthy.
+
+### Honesty ledger
+
+1. llama.cpp's model slept (idle 300 s) during the pre-run wait; ollama's was
+   keep-alive-evicted; both re-warmed by warmup (disclosed; warmup excluded).
+   Solo rate varied 267–294 t/s (llama) across passes.
+2. LM Studio never force-loaded (preflight not-loaded; rows UNKNOWN).
+3. vLLM's filler1 over-prediction (+2.161) was a noisy two-bucket early-surface
+   artifact; the graded pass (full-ladder filler2 surface) gave contention 0.240
+   and +0.432 — still outside ±25 %, so the c=8 over-prediction is real, not just
+   fit noise.
+4. No prompt or response content appears in any record — counts, timings, ids
+   only.
+5. The capacity sampler, grader, and drop-counter are throwaway T9 tools, not
+   shipped.
+6. llama.cpp's SECONDARY 693→690 is a 0.4 % ceiling-plateau drop (strictly
+   decreasing but within run noise) — reported, not hidden.
+7. Five post-run drops (finalize lag, vLLM) are attributed to the graded pass.
+8. The first chain launch (17:37) was killed by the 600 s background-timeout cap
+   during its sleep; relaunched without an explicit timeout. No data lost.
+9. No 429s in the graded pass (drive 2 had intermittent llama.cpp c=8 all-429).
+
+### Disposition
+
+Checkpoint 2 is not passed. The R2A-15 ledger fix did its job — engagement is
+reachable and the estimator surface measures contention for the first time — but
+the ±25 % prediction bar is missed by ollama and vLLM. This is the third data
+point (drive 1 VOID, drive 2 VOID, drive 3 engaged-but-inaccurate), so per the
+debugging discipline it triggers the architecture-conversation, not a fourth
+guess. The conversation is about the prediction model: the linear single-
+coefficient contention term has no slot-wait component (ollama's under-prediction
+at its 2-slot ceiling) and is extrapolated past its fitted bucket range (vLLM's
+over-prediction at c=8). Block two stays stopped pending that conversation.
