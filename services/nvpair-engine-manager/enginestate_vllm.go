@@ -21,24 +21,35 @@
 // empty list that would claim "serves nothing" — while the counters, which
 // do not depend on the inventory, survive.
 //
-// vllm:gpu_cache_usage_perc is deliberately not read: VRAM occupancy never
-// ranks anything (spec), and a number nothing may use would be dead code.
+// vllm:kv_cache_usage_perc is read as the rows' KVCachePct — the gauge is a
+// fraction where 1 means 100 percent (the live V1 capture's own HELP text),
+// stated as whole percents. The pre-V1 spelling (vllm:gpu_cache_usage_perc) is
+// deliberately NOT read: PAIR runs V1, and one canonical path beats a
+// fallback. The figure carries nothing for ranking (resolution 4.3's KV
+// carriage): it exists for consumers that show engine state, and a percentage
+// that summed labelled series like a count would be a figure no worker stated.
 
 package main
 
 import (
+	"bytes"
 	"context"
 	"log/slog"
+	"math"
 	"strconv"
+	"strings"
 	"time"
 )
 
 // The recorded vLLM gauge names. num_requests_running becomes the in-use
 // count and num_requests_waiting the queue — the same two facts llama.cpp
 // expresses as busy rows and deferred, read from the only surface vLLM has.
+// kv_cache_usage_perc is the observed V1 spelling of the KV-cache gauge; the
+// pre-V1 gpu_cache_usage_perc is not read (file comment).
 const (
 	vllmMetricRequestsRunning = "vllm:num_requests_running"
 	vllmMetricRequestsWaiting = "vllm:num_requests_waiting"
+	vllmMetricKVCacheUsage    = "vllm:kv_cache_usage_perc"
 )
 
 // vllmModelsDoc is the served-model inventory, to the extent this reader
@@ -54,6 +65,13 @@ type vllmModelsDoc struct {
 
 func (e *Executor) readVLLMCapacity(ctx context.Context, engine string, port int) (engineCapacitySample, error) {
 	sample := engineCapacitySample{ObservedAt: time.Now()}
+
+	// The ON fact first: this reader only ever runs for installed, running,
+	// non-adopted engines — readEngineCapacity answers the adopted path with
+	// an empty sample, and the sweep samples a stopped engine without reading
+	// — so PAIR's managed state states ON for every sample this produces. It
+	// does not depend on the engine answering, like the ceiling below.
+	sample.Enabled = boolPtr(true)
 
 	// The ceiling and the per-slot context first: they do not depend on the
 	// engine answering. Both are PAIR's own claim, and only while st.proc !=
@@ -90,10 +108,18 @@ func (e *Executor) readVLLMCapacity(ctx context.Context, engine string, port int
 				// A nameless row is not a claim anything can route to.
 				continue
 			}
+			// The engine's own surface states the model it serves: the
+			// inventory id IS the served model, stamped on the row the id
+			// names. One model per process means today the stamp always
+			// equals the row's key; the stamp is the row's ownership claim
+			// stating itself, and the wire carries it for consumers that
+			// must not guess.
+			serving := row.ID
 			rows[row.ID] = modelCapacity{
 				Loaded:         true, // the process is serving it
 				SlotsShare:     sample.SlotsTotal,
 				ContextPerSlot: modelLen,
+				ServingModel:   &serving,
 			}
 		}
 		if len(rows) > 0 {
@@ -124,5 +150,55 @@ func (e *Executor) readVLLMCapacity(ctx context.Context, engine string, port int
 	if value, found := scanGauge(body, vllmMetricRequestsWaiting); found {
 		sample.QueueLength = intPtr(int(value))
 	}
+	if pct, found := scanKVCachePct(body); found {
+		// One model per process: the KV gauge is the row's figure, stated
+		// only when exactly one series answered with a real percentage.
+		for name, model := range sample.Models {
+			model.KVCachePct = intPtr(pct)
+			sample.Models[name] = model
+		}
+	}
 	return sample, nil
+}
+
+// scanKVCachePct reads vLLM's KV-cache-usage gauge out of a /metrics body and
+// returns it as a whole percent. The gauge is a fraction in [0, 1] where 1
+// means 100 percent — the live capture's own HELP text — and exactly one
+// series must match: vLLM is one model per process, and a percentage never
+// sums the way a count does, so scanGauge's every-series-counts rule would
+// invent a figure no single worker stated. No match, more than one match, or
+// a fraction outside [0, 1] states nothing: found=false, which keeps the
+// counter nil rather than zero — the same hostility to not-a-percentage
+// figures statedContext states for context lengths. A stated 0.0 is a fact
+// and reports found=true.
+func scanKVCachePct(body []byte) (pct int, found bool) {
+	var value float64
+	matches := 0
+	for line := range bytes.Lines(body) {
+		trimmed := strings.TrimSpace(string(line))
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		fields := strings.Fields(trimmed)
+		if len(fields) < 2 {
+			continue
+		}
+		metric := fields[0]
+		if brace := strings.IndexByte(metric, '{'); brace >= 0 {
+			metric = metric[:brace]
+		}
+		if metric != vllmMetricKVCacheUsage {
+			continue
+		}
+		parsed, err := strconv.ParseFloat(fields[len(fields)-1], 64)
+		if err != nil {
+			continue
+		}
+		matches++
+		value = parsed
+	}
+	if matches != 1 || value < 0 || value > 1 {
+		return 0, false
+	}
+	return int(math.Round(value * 100)), true
 }

@@ -343,8 +343,9 @@ func estimatePrefillRate(buckets [observationBucketCount]obsBucket) (tps float64
 //
 //	decode_rate(c) = soloRate/(1 + contention×(c − 1))
 //
-// The load penalty of §6.5 is zero here — its C1–C4 terms arrive with the
-// comparator's task and layer on top of this value. The result is degraded
+// The load penalty of §6.5 is zero here — its C1–C4 terms live in the
+// comparator (coldLoadPenaltySeconds and the C4 strict penalty in models.go)
+// and layer on top of this value. The result is degraded
 // but ordered toward the unknown band per P-B4, and never negative: every
 // term is non-negative by construction (cached work discounts at most to
 // zero, counts clamp at zero, and contention ≥ 0 only ever lengthens the
@@ -412,11 +413,23 @@ func (m *Manager) predictedSecondsLocked(engine, model string, host string, expe
 func (m *Manager) modelTokenPriors(engine, model string) (promptEMA, outputEMA float64, ok bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	return m.modelTokenPriorsLocked(engine, model, time.Now())
+}
+
+// modelTokenPriorsLocked is modelTokenPriors for a caller that already holds
+// m.mu — the §6.5 comparator's situation. R2A-9: the ranking used to carry an
+// inline copy of this gate, and one implementation now serves both callers.
+// The boundary rule stays the priors gate's own: a sample AT the freshness
+// window's edge still believes (<=), one instant earlier than the estimate
+// gate's cut — predictedSecondsLocked cuts at age >= observationFreshness
+// because a ranking decision must not price a sample whose whole window it
+// has consumed. The asymmetry is deliberate (P-B4) and the extraction
+// preserves it.
+func (m *Manager) modelTokenPriorsLocked(engine, model string, now time.Time) (promptEMA, outputEMA float64, ok bool) {
 	priors, folded := m.obsTokenPriors[schedulerwire.ModelKey{Engine: engine, Model: model}]
 	if !folded {
 		return 0, 0, false
 	}
-	now := time.Now()
 	for key, stored := range m.observations {
 		if key.engine == engine && key.model == model && now.Sub(stored.lastSeen) <= observationFreshness {
 			return priors.prompt, priors.output, true

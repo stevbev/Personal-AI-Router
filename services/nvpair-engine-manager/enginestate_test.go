@@ -853,6 +853,118 @@ func TestReadVLLMCapacity_ReportsServedModelRow(t *testing.T) {
 	requireReported(t, "Models[svc/llama-3.1-8b].InFlightEngine (the running gauge)", row.InFlightEngine, 2)
 }
 
+// The Class-B engine-state facts, vLLM's half: the reader states the ON fact
+// from PAIR's own managed state (it only ever runs for installed, running,
+// non-adopted engines), stamps the served-model id every inventory row
+// claims, and reads the KV-cache gauge from /metrics. The gauge is pinned to
+// the LIVE-CAPTURED V1 spelling — vllm:kv_cache_usage_perc, the 2026-12-26
+// hub capture, whose HELP reads "KV-cache usage. 1 means 100 percent usage" —
+// and the pre-V1 spelling (vllm:gpu_cache_usage_perc) is deliberately not
+// read: PAIR runs V1, and one canonical path beats a fallback. A stated zero
+// is a fact; a fraction outside [0, 1] is corruption, not a percentage, and
+// stays unknown — the same hostility to exclusion-shaped figures statedContext
+// states for context lengths.
+func TestReadVLLMCapacity_StatesEngineStateAndKVCachePct(t *testing.T) {
+	ex := llamaTestExecutor(t, "vllm")
+	markRunning(t, ex, "vllm", []string{"/opt/venv/bin/vllm", "serve", "--model", "/models/kjarni-ai/Qwen2.5-0.5B-Instruct", "--max-num-seqs", "8"})
+	ex.client = capacityTransport(t, map[string]capacityRoute{
+		"/v1/models": ok(`{"object":"list","data":[{"id":"kjarni-ai/Qwen2.5-0.5B-Instruct","object":"model"}]}`),
+		"/metrics": ok("# HELP vllm:kv_cache_usage_perc KV-cache usage. 1 means 100 percent usage.\n" +
+			"# TYPE vllm:kv_cache_usage_perc gauge\n" +
+			"vllm:kv_cache_usage_perc{engine=\"0\",model_name=\"kjarni-ai/Qwen2.5-0.5B-Instruct\"} 0.256\n" +
+			"# TYPE vllm:num_requests_running gauge\n" +
+			"vllm:num_requests_running{model_name=\"kjarni-ai/Qwen2.5-0.5B-Instruct\"} 1.0\n" +
+			// The pre-V1 spelling rides along in the body and must stay unread:
+			// a different value proves which series the reader took.
+			"# TYPE vllm:gpu_cache_usage_perc gauge\n" +
+			"vllm:gpu_cache_usage_perc{model_name=\"kjarni-ai/Qwen2.5-0.5B-Instruct\"} 0.73\n"),
+	}, nil)
+
+	sample, err := ex.readEngineCapacity(context.Background(), "vllm", 8000, false)
+	require.NoError(t, err)
+
+	require.NotNil(t, sample.Enabled, "the reader only runs for PAIR's own running engines, so the ON fact is stated")
+	assert.True(t, *sample.Enabled, "a running, non-adopted engine is ON")
+	require.Nil(t, sample.AwaitingModel,
+		"the capacity reader never observes an awaiting engine — it runs only for running ones, and awaiting means no serving process — so the field stays for carriage, never stated here")
+
+	require.Len(t, sample.Models, 1)
+	row := sample.Models["kjarni-ai/Qwen2.5-0.5B-Instruct"]
+	require.NotNil(t, row.ServingModel, "the engine's own surface states the model it serves; the row carries the inventory id")
+	assert.Equal(t, "kjarni-ai/Qwen2.5-0.5B-Instruct", *row.ServingModel)
+	requireReported(t, "KVCachePct (the observed V1 gauge, ×100 rounded)", row.KVCachePct, 26)
+}
+
+// The KV figure is the only fact that goes unknown when the gauge does not
+// state it honestly: a stated zero is a fact, a fraction outside [0, 1] is
+// corruption, several labelled series are ambiguous (a percentage never sums
+// the way a count does), and an unreadable /metrics states nothing. In every
+// case the row and the ON fact stand.
+func TestReadVLLMCapacity_KeepsKVCachePctUnknownUnlessTheGaugeStates(t *testing.T) {
+	const inventory = `{"object":"list","data":[{"id":"svc/qwen","object":"model"}]}`
+	metricsWith := func(value string) map[string]capacityRoute {
+		return map[string]capacityRoute{
+			"/v1/models": ok(inventory),
+			"/metrics": ok("# TYPE vllm:num_requests_running gauge\n" +
+				"vllm:num_requests_running{model_name=\"svc/qwen\"} 1.0\n" +
+				"vllm:kv_cache_usage_perc{engine=\"0\",model_name=\"svc/qwen\"} " + value + "\n"),
+		}
+	}
+
+	t.Run("a stated zero is a fact", func(t *testing.T) {
+		ex := llamaTestExecutor(t, "vllm")
+		markRunning(t, ex, "vllm", nil)
+		ex.client = capacityTransport(t, metricsWith("0.0"), nil)
+		sample, err := ex.readEngineCapacity(context.Background(), "vllm", 8000, false)
+		require.NoError(t, err)
+		requireReported(t, "KVCachePct (the gauge said the cache is empty)", sample.Models["svc/qwen"].KVCachePct, 0)
+	})
+
+	t.Run("a fraction above one is corruption", func(t *testing.T) {
+		ex := llamaTestExecutor(t, "vllm")
+		markRunning(t, ex, "vllm", nil)
+		ex.client = capacityTransport(t, metricsWith("1.5"), nil)
+		sample, err := ex.readEngineCapacity(context.Background(), "vllm", 8000, false)
+		require.NoError(t, err)
+		requireUnknown(t, "KVCachePct (1.5 is not a percentage of anything)", sample.Models["svc/qwen"].KVCachePct)
+	})
+
+	t.Run("a fraction below zero is corruption", func(t *testing.T) {
+		ex := llamaTestExecutor(t, "vllm")
+		markRunning(t, ex, "vllm", nil)
+		ex.client = capacityTransport(t, metricsWith("-0.2"), nil)
+		sample, err := ex.readEngineCapacity(context.Background(), "vllm", 8000, false)
+		require.NoError(t, err)
+		requireUnknown(t, "KVCachePct (-0.2 is not a percentage of anything)", sample.Models["svc/qwen"].KVCachePct)
+	})
+
+	t.Run("several labelled series are ambiguous, not summed", func(t *testing.T) {
+		ex := llamaTestExecutor(t, "vllm")
+		markRunning(t, ex, "vllm", nil)
+		ex.client = capacityTransport(t, map[string]capacityRoute{
+			"/v1/models": ok(inventory),
+			"/metrics": ok("vllm:kv_cache_usage_perc{engine=\"0\",model_name=\"svc/qwen\"} 0.25\n" +
+				"vllm:kv_cache_usage_perc{engine=\"1\",model_name=\"svc/qwen\"} 0.5\n"),
+		}, nil)
+		sample, err := ex.readEngineCapacity(context.Background(), "vllm", 8000, false)
+		require.NoError(t, err)
+		requireUnknown(t, "KVCachePct (no single worker stated 75%)", sample.Models["svc/qwen"].KVCachePct)
+	})
+
+	t.Run("an unreadable metrics surface states no KV figure", func(t *testing.T) {
+		ex := llamaTestExecutor(t, "vllm")
+		markRunning(t, ex, "vllm", nil)
+		ex.client = capacityTransport(t, map[string]capacityRoute{
+			"/v1/models": ok(inventory),
+		}, nil)
+		sample, err := ex.readEngineCapacity(context.Background(), "vllm", 8000, false)
+		require.NoError(t, err, "an unreadable /metrics is an unknown answer, not a failed sweep")
+		requireUnknown(t, "KVCachePct (the gauge never answered)", sample.Models["svc/qwen"].KVCachePct)
+		require.NotNil(t, sample.Enabled, "the ON fact comes from managed state, not the gauge")
+		require.NotNil(t, sample.Models["svc/qwen"].ServingModel, "the inventory row stands without /metrics")
+	})
+}
+
 // An unreadable inventory must never publish the empty list that means
 // "serves nothing" — the row list is the ownership claim, and a transport
 // blip has no right to make it. The counters do not depend on the inventory:
@@ -1230,6 +1342,33 @@ func TestReadOllamaCapacity_ListsModelsAsDownloadedNotLoaded(t *testing.T) {
 	requireUnknown(t, "ContextPool", sample.ContextPool)
 	requireUnknown(t, "ContextPerSlot", sample.ContextPerSlot)
 	requireUnknown(t, "SlotsTotalArgs", sample.SlotsTotalArgs)
+}
+
+// Ollama's captured surfaces state no engine-state facts: neither /api/tags
+// nor /api/ps carries an ON/awaiting/served-model/KV figure, so the reader
+// states NONE of the Class-B fields — every one stays nil, the honest "this
+// reader reports no such fact". Pinned so a future edit cannot invent a
+// statement the engine never made: absent is the reader's answer, not an
+// oversight to fill.
+func TestReadOllamaCapacity_StatesNoEngineStateFacts(t *testing.T) {
+	ex := llamaTestExecutor(t, "ollama")
+	ex.client = capacityTransport(t, map[string]capacityRoute{
+		"/api/tags": ok(`{"models":[{"name":"qwen2.5-coder:0.5b","details":{"context_length":32768}}]}`),
+		"/api/ps":   ok(`{"models":[{"name":"qwen2.5-coder:0.5b","context_length":32768,"runner":"llamacpp"}]}`),
+	}, nil)
+	markRunning(t, ex, "ollama", nil)
+
+	sample, err := ex.readEngineCapacity(context.Background(), "ollama", 8123, false)
+	require.NoError(t, err)
+
+	require.Nil(t, sample.Enabled, "the capture states no ON fact, so the reader states none")
+	require.Nil(t, sample.AwaitingModel, "the capture states no awaiting fact, so the reader states none")
+	require.Len(t, sample.Models, 1)
+	row := sample.Models["qwen2.5-coder:0.5b"]
+	require.True(t, row.Loaded, "the ps row still marks residency — the rest of the reader is untouched")
+	require.NotNil(t, row.Downloaded, "the tags listing still states the file is on disk")
+	require.Nil(t, row.ServingModel, "the capture states no served-model fact on any row")
+	require.Nil(t, row.KVCachePct, "the capture states no KV figure on any row")
 }
 
 // A loaded row's residency and context come from /api/ps: the ps row's

@@ -63,8 +63,11 @@ const defaultServiceTime = 30 * time.Second
 // to be loaded into memory before it can serve, and block one measured that
 // first-generation cold load at ≈35 s on the hub (sm_75 — the stage-3
 // coverage/availability design cites the same measured rows). It is a prior,
-// not a measurement: Task 7 replaces it with the observed rate.load_seconds
-// once the Class-B wire fields carry the facts to gate it on.
+// not a measurement: Task 7 gates it on the Class-B engine-state facts (the
+// engine stating the model is loadable here), and the observed
+// rate.load_seconds replaces it once the observation wire carries the
+// measured figure — that wire does not exist yet, so the gated prior is the
+// charge today.
 const loadSeconds = 35.0
 
 // defaultOutputEstimate is the P-B5 fallback output-token size the comparator
@@ -267,22 +270,73 @@ func (m *Manager) pendingByHostLocked() map[string]int {
 	return pending
 }
 
-// coldLoadPenaltySeconds is the load term's C1 shape on the facts the
-// capacity row carries today: 0 when the model is loaded; the loadSeconds
-// prior when the row states it is downloaded and not loaded; 0 otherwise. A
-// row that states nothing about download (Downloaded nil) earns no penalty —
-// absent ≠ zero: for this term it reads like a loaded row, and an owner with
-// no estimate at all is already ranked in the unknown band below every
-// estimated owner, so its cost is carried there, not invented here.
+// servingElsewhere reports whether the owner's engine states the C4 hazard:
+// ON (Enabled stated true) and serving a different model (ServingModel
+// stated and not this key's). Both statements must be present — a
+// ServingModel without the ON statement is a mixed-version row the gates must
+// not act on, and absent is never a statement (the rule the whole wire lives
+// by). Routing to such an owner would evict whatever it serves: vLLM never
+// self-evicts, and preparing a not-loaded model drains and replaces the
+// loaded one (spec §6.5.2 C4).
+func (o modelOwner) servingElsewhere(model string) bool {
+	return o.record.Enabled != nil && *o.record.Enabled &&
+		o.row.ServingModel != nil && *o.row.ServingModel != model
+}
+
+// servingElsewherePenaltyFactor is the C4 strict penalty's factor. Intent
+// (spec §6.5.2 C4: "a strict penalty, not a discount"): the penalty must
+// exceed any in-model term so the hard order ON-and-already-serving >
+// cold-and-empty > ON-but-serving-something-else survives ranking rather than
+// luck. An in-model owner's whole term is its own prediction — at most the
+// key's slowest — plus its own C1 cold-load prior; five times the slowest
+// term is more than the slowest itself, so no estimate or prior combination
+// an in-model owner can carry outranks the elsewhere owner, and halving any
+// term cannot save it either.
+const servingElsewherePenaltyFactor = 5
+
+// penaltyServingElsewhere is the C4 strict penalty charged to an owner whose
+// engine states it is ON and serving a different model: the factor times
+// slowest, the key's slowest estimated term — the largest predicted-plus-prior
+// any owner of this key produced before any C4 penalty. Keying to the key's
+// slowest term, not the owner's own estimate, is what makes the penalty
+// strict: speed cannot rescue an engine serving another model.
+func penaltyServingElsewhere(slowest float64) float64 {
+	return servingElsewherePenaltyFactor * slowest
+}
+
+// coldLoadPenaltySeconds is the load term's C1/C3 shape on the facts the
+// capacity row carries: 0 when the model is loaded; 0 when the engine states
+// it is awaiting the model (C3: starting is unpenalized-unknown — never
+// discounted, and never charged a cold-load prior for a load already in
+// progress); 0 when the row states a served model other than this key's
+// without the ON statement that would make it the C4 strict penalty (C1
+// requires ServingModel ∈ {nil, model} — a stated elsewhere is a stated
+// disqualification, and C4 requires both facts); 0 when the engine states it
+// is OFF (the eligibility gate owns OFF engines; the prior must not rank one
+// as a warm candidate); the loadSeconds prior when the row states the model
+// is downloaded and not loaded; 0 otherwise.
 //
-// Task 7 seam: the strict ON-but-serving-elsewhere penalty (ServingModel set
-// and ≠ this model) and the Enabled/AwaitingModel gates arrive with the
-// Class-B wire fields; this function is where the C1 shape extends to the
-// full C4 order (ON-and-already-serving > cold-and-empty >
-// ON-but-serving-something-else).
-func coldLoadPenaltySeconds(o modelOwner) float64 {
+// The Class-B gates fire only on stated facts: a row that states nothing
+// about ON/awaiting/served-model keeps Task 6's behavior exactly — absent is
+// no statement and never a disqualification (absent ≠ zero, end to end). An
+// owner with no estimate at all is already ranked in the unknown band below
+// every estimated owner, so its cost is carried there, not invented here.
+//
+// The C4 strict penalty is not charged here: it is keyed to the whole key's
+// slowest estimated term (penaltyServingElsewhere) and applied by the
+// ranking, which is where that context lives.
+func coldLoadPenaltySeconds(o modelOwner, model string) float64 {
 	if o.row.Loaded {
 		return 0
+	}
+	if o.record.AwaitingModel != nil && *o.record.AwaitingModel {
+		return 0 // C3: starting is unpenalized-unknown, never cheaply loadable
+	}
+	if o.row.ServingModel != nil && *o.row.ServingModel != model {
+		return 0 // stated busy with another model; the ranking charges the strict penalty when the ON statement is present
+	}
+	if o.record.Enabled != nil && !*o.record.Enabled {
+		return 0 // stated OFF: the eligibility gate owns it, the prior must not chase it
 	}
 	if o.row.Downloaded != nil && *o.row.Downloaded {
 		return loadSeconds
@@ -301,7 +355,9 @@ func coldLoadPenaltySeconds(o modelOwner) float64 {
 //     deterministic prior ranking survives there.
 //   - predictedSeconds + loadPenalty: the estimated band's primary. The
 //     request is priced with the model's observed token priors (P-B5) and the
-//     C1 cold-load penalty; the staleness curve is inside predictedSeconds.
+//     C1–C4 load penalty — the cold-load prior for a downloadable-not-loaded
+//     row, the C4 strict penalty for an engine stated ON and serving another
+//     model — and the staleness curve is inside predictedSeconds.
 //   - freeSlots-desc, pressure, host: the existing tie-break chain, kept for
 //     both bands. An unstated free-slot count never wins a position — it
 //     ranks after every owner stating one, mirroring the unknownGPUPressure
@@ -315,32 +371,34 @@ func (m *Manager) rankModelOwnersLocked(engine, model string, live []modelOwner,
 
 	// P-B5's frame-time request size: the model's observed token EMAs price
 	// the representative request, believed only while a sample for this
-	// (engine, model) is fresh — the gate modelTokenPriors applies. Read
-	// straight from the store because this caller holds m.mu (the accessor
-	// would re-lock it); the EMAs are float64 and the formula's inputs are
-	// ints, so they round to the nearest whole token. With no fresh prior the
-	// request size is unknown: output falls back to the global prior and no
-	// prompt term is invented (cache_est stays 0 this block).
+	// (engine, model) is fresh — the gate modelTokenPriorsLocked applies. Read
+	// through the locked accessor because this caller holds m.mu (the
+	// unlocking accessor would re-lock it); the EMAs are float64 and the
+	// formula's inputs are ints, so they round to the nearest whole token.
+	// With no fresh prior the request size is unknown: output falls back to
+	// the global prior and no prompt term is invented (cache_est stays 0 this
+	// block).
 	promptEst, outputEst := 0, defaultOutputEstimate
-	if priors, folded := m.obsTokenPriors[schedulerwire.ModelKey{Engine: engine, Model: model}]; folded {
-		for key, stored := range m.observations {
-			if key.engine == engine && key.model == model && now.Sub(stored.lastSeen) <= observationFreshness {
-				promptEst = int(math.Round(priors.prompt))
-				outputEst = int(math.Round(priors.output))
-				break
-			}
-		}
+	if prompt, output, folded := m.modelTokenPriorsLocked(engine, model, now); folded {
+		promptEst = int(math.Round(prompt))
+		outputEst = int(math.Round(output))
 	}
 
 	type scored struct {
-		host     string
-		known    bool    // predictedSeconds produced an estimate for this owner
-		secs     float64 // predictedSeconds + loadPenalty (estimated band only)
-		load     int     // pending + gpuPressure — the unknown band's lead
-		pressure int
-		free     int // free slots; -1 when the owner states none
+		host      string
+		known     bool    // predictedSeconds produced an estimate for this owner
+		secs      float64 // predictedSeconds + loadPenalty (estimated band only)
+		elsewhere bool    // the owner states the C4 hazard: ON, serving another model
+		load      int     // pending + gpuPressure — the unknown band's lead
+		pressure  int
+		free      int // free slots; -1 when the owner states none
 	}
 	scores := make([]scored, 0, len(live))
+	// slowest is the key's slowest pre-penalty term — the largest predicted-
+	// plus-C1-prior any estimated owner of this key needs before it can serve,
+	// never a C4 penalty (an elsewhere owner contributes its raw estimate).
+	// The C4 strict penalty is keyed to it, and only the whole list reveals it.
+	var slowest float64
 	for _, o := range live {
 		state, ok := m.telemetry[o.host]
 		pressure := effectiveGPUPressure(state, ok, now)
@@ -357,17 +415,32 @@ func (m *Manager) rankModelOwnersLocked(engine, model string, live []modelOwner,
 			expectedConcurrency = *o.row.InFlightEngine
 		}
 		secs, known := m.predictedSecondsLocked(engine, model, o.host, expectedConcurrency, promptEst, 0, outputEst, now)
+		elsewhere := o.servingElsewhere(model)
 		if known {
-			secs += coldLoadPenaltySeconds(o)
+			if !elsewhere {
+				secs += coldLoadPenaltySeconds(o, model)
+			}
+			slowest = max(slowest, secs)
 		}
 		scores = append(scores, scored{
-			host:     o.host,
-			known:    known,
-			secs:     secs,
-			load:     pending[o.host] + pressure,
-			pressure: pressure,
-			free:     free,
+			host:      o.host,
+			known:     known,
+			secs:      secs,
+			elsewhere: elsewhere && known,
+			load:      pending[o.host] + pressure,
+			pressure:  pressure,
+			free:      free,
 		})
+	}
+	// The C4 strict penalty lands after the sweep: every in-model owner's term
+	// is at most slowest, so the penalty puts an elsewhere owner behind all of
+	// them by construction (servingElsewherePenaltyFactor's intent comment).
+	if penalty := penaltyServingElsewhere(slowest); penalty > 0 {
+		for i := range scores {
+			if scores[i].elsewhere {
+				scores[i].secs += penalty
+			}
+		}
 	}
 	slices.SortFunc(scores, func(a, b scored) int {
 		if a.known != b.known {

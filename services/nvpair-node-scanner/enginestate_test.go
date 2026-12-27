@@ -204,6 +204,37 @@ func TestApplyCapacity_KeepsThePreviousSampleWhenAPeerFails(t *testing.T) {
 	assert.Equal(t, "llama3:8b", record.Models[0].Name)
 }
 
+// The Class-B engine-state facts ride the same typed channel as the counters:
+// the scanner decodes engine-manager's document straight into
+// map[string]noderec.EngineCapacity, so a fold that carries slotsTotal must
+// carry enabled, awaitingModel, servingModel and kvCachePct unchanged — the
+// fetch decodes, the proof recheck accepts, and the stored record is the
+// producer's document field for field. A mirror struct anywhere on this path
+// would drop them silently, which is why the pin is at the fold, not the
+// decoder.
+func TestApplyCapacity_CarriesEngineStateFactsThroughTheFold(t *testing.T) {
+	d := newRefreshTestDaemon()
+	_, port := startCapacityStub(t, http.StatusOK,
+		`{"engines":{"vllm":{"engine":"vllm","slotsTotal":8,"slotsInUse":2,"enabled":true,"awaitingModel":false,`+
+			`"models":[{"name":"svc/qwen","loaded":true,"servingModel":"svc/qwen","kvCachePct":26}]}}}`)
+	target := seedEMNode(d, "peer-B", "127.0.0.1", port)
+	require.True(t, d.refreshNodeCapacityOnce(t.Context(), target), "the fold of a Class-B document is a valid fetch")
+
+	got, present := d.dir.get("peer-B")
+	require.True(t, present)
+	record, ok := got.EngineCapacity("vllm")
+	require.True(t, ok)
+	require.NotNil(t, record.Enabled, "the stated ON fact survives the fold")
+	assert.True(t, *record.Enabled)
+	require.NotNil(t, record.AwaitingModel, "the stated awaiting fact survives the fold")
+	assert.False(t, *record.AwaitingModel)
+	require.Len(t, record.Models, 1)
+	require.NotNil(t, record.Models[0].ServingModel, "the row's served-model fact survives the fold")
+	assert.Equal(t, "svc/qwen", *record.Models[0].ServingModel)
+	require.NotNil(t, record.Models[0].KVCachePct, "the row's KV counter survives the fold")
+	assert.Equal(t, 26, *record.Models[0].KVCachePct)
+}
+
 // R36 pin: every valid sweep is stored, and the publication decision is made on
 // a comparison that includes the live counters and the receipt stamp. So queue
 // and slot drift with an unchanged ceiling both reaches the record and

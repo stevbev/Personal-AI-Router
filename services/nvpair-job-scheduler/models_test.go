@@ -323,6 +323,158 @@ func TestModelOrderAt_ColdLoadPenaltyOrdering(t *testing.T) {
 		"resident < cold-and-empty; a download-silent owner earns no penalty")
 }
 
+// The C4 order on stated Class-B facts: ON-and-already-serving beats
+// cold-and-empty beats ON-but-serving-something-else (spec §6.5.2's hard
+// rule). The elsewhere owner's strict penalty is keyed to the key's SLOWEST
+// estimated term — the largest predicted-plus-prior any owner of this key
+// produced — so it dominates every in-model term and no spread of estimates
+// flips the order.
+func TestLoadPenalty_ResidentBeatsColdBeatsServingElsewhere(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+
+	t.Run("the hard order holds with uniform slow estimates", func(t *testing.T) {
+		m := NewManager(NewCodec(nopRW{}), time.Second)
+		observeAt(t, m, now, `[
+			{"id":"node-a","hostUuid":"uuid-resident","capacityByEngine":{"llamacpp":{
+				"engine":"llamacpp","slotsTotal":4,"slotsInUse":2,"enabled":true,"awaitingModel":false,
+				"models":[{"name":"big.gguf","loaded":true,"servingModel":"big.gguf"}]}}},
+			{"id":"node-b","hostUuid":"uuid-cold","capacityByEngine":{"llamacpp":{
+				"engine":"llamacpp","slotsTotal":4,"slotsInUse":2,"enabled":true,"awaitingModel":false,
+				"models":[{"name":"big.gguf","loaded":false,"downloaded":true}]}}},
+			{"id":"node-c","hostUuid":"uuid-elsewhere","capacityByEngine":{"llamacpp":{
+				"engine":"llamacpp","slotsTotal":4,"slotsInUse":2,"enabled":true,"awaitingModel":false,
+				"models":[{"name":"big.gguf","loaded":false,"downloaded":true,"servingModel":"other-model"}]}}}
+		]`)
+		// The slow regime: 10 s estimates, where a cold load (≈35 s measured)
+		// dominates the request itself and the strict penalty must dominate both.
+		observeSoloSamples(t, m, "uuid-resident", "llamacpp", "big.gguf", 3, now, 10_000)
+		observeSoloSamples(t, m, "uuid-cold", "llamacpp", "big.gguf", 3, now, 10_000)
+		observeSoloSamples(t, m, "uuid-elsewhere", "llamacpp", "big.gguf", 3, now, 10_000)
+
+		order, _, _ := m.modelOrderAt("llamacpp", "big.gguf", now)
+
+		assert.Equal(t, []string{"uuid-resident", "uuid-cold", "uuid-elsewhere"}, order,
+			"serving-this-model < cold-and-empty < serving-something-else")
+	})
+
+	t.Run("the strictness: the elsewhere owner stays last even with the fastest estimate", func(t *testing.T) {
+		m := NewManager(NewCodec(nopRW{}), time.Second)
+		observeAt(t, m, now, `[
+			{"id":"node-a","hostUuid":"uuid-resident","capacityByEngine":{"llamacpp":{
+				"engine":"llamacpp","slotsTotal":4,"slotsInUse":2,"enabled":true,"awaitingModel":false,
+				"models":[{"name":"big.gguf","loaded":true,"servingModel":"big.gguf"}]}}},
+			{"id":"node-b","hostUuid":"uuid-cold","capacityByEngine":{"llamacpp":{
+				"engine":"llamacpp","slotsTotal":4,"slotsInUse":2,"enabled":true,"awaitingModel":false,
+				"models":[{"name":"big.gguf","loaded":false,"downloaded":true}]}}},
+			{"id":"node-c","hostUuid":"uuid-elsewhere","capacityByEngine":{"llamacpp":{
+				"engine":"llamacpp","slotsTotal":4,"slotsInUse":2,"enabled":true,"awaitingModel":false,
+				"models":[{"name":"big.gguf","loaded":false,"downloaded":true,"servingModel":"other-model"}]}}}
+		]`)
+		// Maximum spread: the elsewhere owner measures FASTEST. A penalty keyed
+		// to its own estimate would shrink with it and let the fast elsewhere
+		// owner overtake the cold one; keyed to the key's slowest term (the
+		// cold owner's 10 s + 35 s prior), it cannot.
+		observeSoloSamples(t, m, "uuid-resident", "llamacpp", "big.gguf", 3, now, 10_000)
+		observeSoloSamples(t, m, "uuid-cold", "llamacpp", "big.gguf", 3, now, 10_000)
+		observeSoloSamples(t, m, "uuid-elsewhere", "llamacpp", "big.gguf", 3, now, 2_000)
+
+		order, _, _ := m.modelOrderAt("llamacpp", "big.gguf", now)
+
+		assert.Equal(t, []string{"uuid-resident", "uuid-cold", "uuid-elsewhere"}, order,
+			"the penalty scales with the key's slowest term, so speed cannot rescue an engine serving another model")
+	})
+}
+
+// C3: a starting engine is unpenalized-unknown, never cheaply loadable. An
+// awaiting owner with no estimate lands in the unknown band behind every
+// estimated owner; an awaiting owner with a fresh estimate is priced by that
+// estimate alone — the cold-load prior is the cost of STARTING a cold load,
+// and an engine already mid-start would be charged it twice.
+func TestLoadPenalty_StartingIsUnknownNotCheap(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+
+	t.Run("an awaiting owner with no estimate ranks in the unknown band", func(t *testing.T) {
+		m := NewManager(NewCodec(nopRW{}), time.Second)
+		observeAt(t, m, now, `[
+			{"id":"node-a","hostUuid":"uuid-resident","capacityByEngine":{"llamacpp":{
+				"engine":"llamacpp","slotsTotal":4,"slotsInUse":2,"enabled":true,"awaitingModel":false,
+				"models":[{"name":"big.gguf","loaded":true,"servingModel":"big.gguf"}]}}},
+			{"id":"node-b","hostUuid":"uuid-cold-normal","capacityByEngine":{"llamacpp":{
+				"engine":"llamacpp","slotsTotal":4,"slotsInUse":2,"enabled":true,"awaitingModel":false,
+				"models":[{"name":"big.gguf","loaded":false,"downloaded":true}]}}},
+			{"id":"node-c","hostUuid":"uuid-awaiting","capacityByEngine":{"llamacpp":{
+				"engine":"llamacpp","slotsTotal":4,"slotsInUse":2,"enabled":true,"awaitingModel":true,
+				"models":[{"name":"big.gguf","loaded":false,"downloaded":true}]}}}
+		]`)
+		observeSoloSamples(t, m, "uuid-resident", "llamacpp", "big.gguf", 3, now, 3_000)
+		observeSoloSamples(t, m, "uuid-cold-normal", "llamacpp", "big.gguf", 3, now, 5_000)
+		// uuid-awaiting states no samples: it is starting, not serving.
+
+		order, _, _ := m.modelOrderAt("llamacpp", "big.gguf", now)
+
+		assert.Equal(t, []string{"uuid-resident", "uuid-cold-normal", "uuid-awaiting"}, order,
+			"starting is not cheaply loadable: the awaiting owner ranks after every estimated owner")
+	})
+
+	t.Run("an awaiting owner with an estimate is priced without the cold-load prior", func(t *testing.T) {
+		m := NewManager(NewCodec(nopRW{}), time.Second)
+		observeAt(t, m, now, `[
+			{"id":"node-a","hostUuid":"uuid-awaiting","capacityByEngine":{"llamacpp":{
+				"engine":"llamacpp","slotsTotal":4,"slotsInUse":2,"enabled":true,"awaitingModel":true,
+				"models":[{"name":"big.gguf","loaded":false,"downloaded":true}]}}},
+			{"id":"node-b","hostUuid":"uuid-cold-normal","capacityByEngine":{"llamacpp":{
+				"engine":"llamacpp","slotsTotal":4,"slotsInUse":2,"enabled":true,"awaitingModel":false,
+				"models":[{"name":"big.gguf","loaded":false,"downloaded":true}]}}}
+		]`)
+		observeSoloSamples(t, m, "uuid-awaiting", "llamacpp", "big.gguf", 3, now, 6_000)
+		observeSoloSamples(t, m, "uuid-cold-normal", "llamacpp", "big.gguf", 3, now, 4_000)
+
+		order, _, _ := m.modelOrderAt("llamacpp", "big.gguf", now)
+
+		assert.Equal(t, []string{"uuid-awaiting", "uuid-cold-normal"}, order,
+			"the awaiting engine's own 6 s estimate prices it; the cold owner's 4 s carries the 35 s prior — charging the awaiting owner it too would flip this")
+	})
+}
+
+// Absent ≠ zero through the gate: a row that states no Class-B facts keeps
+// Task 6's behavior exactly, and the gates fire only on stated facts. A
+// stated OFF engine earns no cold-load prior (the plan's C1 conjunct), a
+// stated ServingModel without the ON statement earns neither prior nor strict
+// penalty (C1 requires ServingModel ∈ {nil, model}; C4 requires both facts),
+// and a stated ServingModel equal to the key's model is no statement of
+// elsewhere at all.
+func TestLoadPenalty_NoPenaltyWithoutFacts(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	m := NewManager(NewCodec(nopRW{}), time.Second)
+	observeAt(t, m, now, `[
+		{"id":"node-a","hostUuid":"uuid-serving-without-enabled","capacityByEngine":{"llamacpp":{
+			"engine":"llamacpp","slotsTotal":4,"slotsInUse":2,
+			"models":[{"name":"big.gguf","loaded":false,"downloaded":true,"servingModel":"other-model"}]}}},
+		{"id":"node-b","hostUuid":"uuid-resident","capacityByEngine":{"llamacpp":{
+			"engine":"llamacpp","slotsTotal":4,"slotsInUse":2,"enabled":true,"awaitingModel":false,
+			"models":[{"name":"big.gguf","loaded":true,"servingModel":"big.gguf"}]}}},
+		{"id":"node-c","hostUuid":"uuid-off-stated","capacityByEngine":{"llamacpp":{
+			"engine":"llamacpp","slotsTotal":4,"slotsInUse":2,"enabled":false,
+			"models":[{"name":"big.gguf","loaded":false,"downloaded":true}]}}},
+		{"id":"node-d","hostUuid":"uuid-cold-download","capacityByEngine":{"llamacpp":{
+			"engine":"llamacpp","slotsTotal":4,"slotsInUse":2,
+			"models":[{"name":"big.gguf","loaded":false,"downloaded":true}]}}}
+	]`)
+	observeSoloSamples(t, m, "uuid-serving-without-enabled", "llamacpp", "big.gguf", 3, now, 2_000)
+	observeSoloSamples(t, m, "uuid-resident", "llamacpp", "big.gguf", 3, now, 3_000)
+	observeSoloSamples(t, m, "uuid-off-stated", "llamacpp", "big.gguf", 3, now, 5_000)
+	observeSoloSamples(t, m, "uuid-cold-download", "llamacpp", "big.gguf", 3, now, 5_000)
+
+	order, _, _ := m.modelOrderAt("llamacpp", "big.gguf", now)
+
+	assert.Equal(t, []string{
+		"uuid-serving-without-enabled", // 2 s + 0: a stated ServingModel without the ON statement fires neither gate
+		"uuid-resident",                // 3 s + 0: loaded, and its stated ServingModel IS this model
+		"uuid-off-stated",              // 5 s + 0: stated OFF earns no cold-load prior
+		"uuid-cold-download",           // 5 s + 35: Class-B absent — Task 6's behavior, unchanged
+	}, order, "the gates fire on stated facts only; absence keeps today's ordering")
+}
+
 // TestModelOrderAt_CollapsedTwinCountsOneOwner: a manual entry and the
 // discovered record of one machine share a host UUID, so the scheduler counts
 // one owner, not two. The verdict on that single owner is honestly saturated,

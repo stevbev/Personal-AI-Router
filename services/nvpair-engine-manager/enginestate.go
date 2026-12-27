@@ -53,6 +53,18 @@ type modelCapacity struct {
 	SlotsSource    string
 	ContextPerSlot *int
 	InFlightEngine *int
+	// ServingModel is the model the row's engine surface states it is
+	// serving. Only the vLLM reader states it today: its /v1/models
+	// inventory names the served id, and the row is the ownership claim for
+	// exactly that model. Readers whose surface states no served-model fact
+	// leave it nil — the llama.cpp router serves many models per process and
+	// states no per-row served model, Ollama's capture carries none.
+	ServingModel *string
+	// KVCachePct is the engine's KV-cache occupancy as a whole percent
+	// (0–100), stated only by the vLLM reader from its kv_cache_usage_perc
+	// gauge. A stated zero is a fact; an unreadable, ambiguous, or
+	// not-a-percentage answer leaves it nil, never zero.
+	KVCachePct *int
 }
 
 // engineCapacitySample is one engine process's capacity as that process
@@ -69,8 +81,18 @@ type engineCapacitySample struct {
 	ContextPool    *int
 	ContextPerSlot *int
 	SlotsTotalArgs *int
-	Models         map[string]modelCapacity
-	ObservedAt     time.Time
+	// Enabled and AwaitingModel are the engine's ON-state statements from
+	// PAIR's own managed state, not the engine's HTTP surface: the vLLM
+	// reader states Enabled=true because it only ever runs for installed,
+	// running, non-adopted engines. No reader states AwaitingModel today —
+	// the capacity sweep reads running engines only, and awaiting means no
+	// serving process runs — so it stays nil for carriage. Nil is "no
+	// statement", never a stated false: the adopted and no-surface paths
+	// return an empty sample and state nothing at all.
+	Enabled       *bool
+	AwaitingModel *bool
+	Models        map[string]modelCapacity
+	ObservedAt    time.Time
 }
 
 // capacityResponseBounds reads are cheap but bounded; capacity bodies are tiny,
@@ -213,11 +235,13 @@ func (e *Executor) capacitySnapshot() map[string]engineCapacitySample {
 // unanimous value of the rows' own contextPerSlot, so the rows carry it.
 func (s engineCapacitySample) toWire(engine string) noderec.EngineCapacity {
 	record := noderec.EngineCapacity{
-		Engine:      engine,
-		SlotsTotal:  s.SlotsTotal,
-		SlotsInUse:  s.SlotsInUse,
-		QueueLength: s.QueueLength,
-		ContextPool: s.ContextPool,
+		Engine:        engine,
+		SlotsTotal:    s.SlotsTotal,
+		SlotsInUse:    s.SlotsInUse,
+		QueueLength:   s.QueueLength,
+		ContextPool:   s.ContextPool,
+		Enabled:       s.Enabled,
+		AwaitingModel: s.AwaitingModel,
 	}
 	// Models keeps the three states the shared type exists to express: no key
 	// at all is set by the caller that omits an engine, an empty non-nil list
@@ -249,6 +273,8 @@ func (s engineCapacitySample) toWire(engine string) noderec.EngineCapacity {
 				SlotsSource:    model.SlotsSource,
 				ContextPerSlot: model.ContextPerSlot,
 				InFlightEngine: model.InFlightEngine,
+				ServingModel:   model.ServingModel,
+				KVCachePct:     model.KVCachePct,
 			})
 		}
 		// Rows come out of a map; sorting once keeps the document stable, so a
@@ -352,3 +378,7 @@ func intPtr(v int) *int { return &v }
 // boolPtr states a reported boolean fact. A nil *bool is never a reported false,
 // which is what lets a reader that did not look say nothing.
 func boolPtr(v bool) *bool { return &v }
+
+// stringPtr states a reported string fact — the served-model statement — with
+// the same rule: a nil *string is no statement, never an empty one.
+func stringPtr(v string) *string { return &v }

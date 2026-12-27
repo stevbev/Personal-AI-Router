@@ -39,6 +39,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"nvpair-shared/jsonrpc"
+	"nvpair-shared/noderec"
 )
 
 // xvModel is the model name every fixture node in these tests advertises.
@@ -540,4 +541,97 @@ func xvWaitForRepushedFrame(t *testing.T, stdin io.Writer, msgs <-chan jsonrpc.M
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
+}
+
+// legacyCapacityRecord restates the pre-Class-B capacity wire shape — what a
+// consumer build from before the engine-state facts existed decodes. The
+// proxy's own types live in its main package, so the wire shape is restated
+// here, the same way xvDiagnostics restates the proxy's result.
+type legacyCapacityRecord struct {
+	Engine         string                `json:"engine"`
+	SlotsTotal     *int                  `json:"slotsTotal,omitempty"`
+	SlotsInUse     *int                  `json:"slotsInUse,omitempty"`
+	QueueLength    *int                  `json:"queueLength,omitempty"`
+	ContextPool    *int                  `json:"contextPool,omitempty"`
+	ObservedAtUnix int64                 `json:"observedAtUnix,omitempty"`
+	Models         []legacyCapacityModel `json:"models"`
+}
+
+type legacyCapacityModel struct {
+	Name           string `json:"name"`
+	Loaded         bool   `json:"loaded"`
+	Downloaded     *bool  `json:"downloaded,omitempty"`
+	SlotsShare     *int   `json:"slotsShare,omitempty"`
+	SlotsSource    string `json:"slotsSource,omitempty"`
+	ContextPerSlot *int   `json:"contextPerSlot,omitempty"`
+	InFlightEngine *int   `json:"inFlightEngine,omitempty"`
+}
+
+// TestInterop_OldConsumersTolerateClassBFields pins the mixed-version
+// contract for the Class-B engine-state facts in both directions: a record a
+// pre-Class-B producer published (no new keys on the wire) decodes into
+// today's type with every Class-B field nil — absence is no statement, never
+// a stated false or zero — and a record today's producer publishes (new keys
+// present) decodes cleanly for the pre-Class-B consumer shape, which ignores
+// the added keys and keeps every legacy field. An old peer on the fleet must
+// neither break on the new fields nor mistake their absence for a fact.
+func TestInterop_OldConsumersTolerateClassBFields(t *testing.T) {
+	t.Run("an old producer's record decodes with the new fields absent", func(t *testing.T) {
+		// The exact wire shape a pre-Class-B engine-manager published: the
+		// capacity fixture document the scheduler interop pins drive, keys
+		// and all — no enabled, awaitingModel, servingModel or kvCachePct.
+		var record noderec.EngineCapacity
+		require.NoError(t, json.Unmarshal([]byte(`{"engine":"llamacpp","slotsTotal":2,"slotsInUse":1,"observedAtUnix":1700000000,"models":[`+
+			`{"name":"warm.gguf","loaded":true,"downloaded":true,"slotsShare":2,"inFlightEngine":0},`+
+			`{"name":"cold.gguf","loaded":false,"downloaded":false}]}`), &record))
+
+		assert.Nil(t, record.Enabled, "absence is no statement, never a stated false")
+		assert.Nil(t, record.AwaitingModel)
+		require.Len(t, record.Models, 2)
+		assert.Nil(t, record.Models[0].ServingModel, "an old row states no served model")
+		assert.Nil(t, record.Models[0].KVCachePct, "an old row states no KV figure")
+		assert.Nil(t, record.Models[1].ServingModel)
+		assert.Nil(t, record.Models[1].KVCachePct)
+
+		// The legacy fields still decode exactly as the old producer stated.
+		require.NotNil(t, record.SlotsTotal)
+		assert.Equal(t, 2, *record.SlotsTotal)
+		require.NotNil(t, record.SlotsInUse)
+		assert.Equal(t, 1, *record.SlotsInUse)
+		require.NotNil(t, record.Models[0].Downloaded)
+		assert.True(t, *record.Models[0].Downloaded)
+		require.NotNil(t, record.Models[1].Downloaded)
+		assert.False(t, *record.Models[1].Downloaded)
+	})
+
+	t.Run("a new producer's record decodes for an old consumer", func(t *testing.T) {
+		enabled, awaiting, serving := true, false, "svc/qwen"
+		ceiling, kv := 8, 26
+		produced := noderec.EngineCapacity{
+			Engine:        "vllm",
+			SlotsTotal:    &ceiling,
+			Enabled:       &enabled,
+			AwaitingModel: &awaiting,
+			Models: []noderec.ModelEntry{{
+				Name:         "svc/qwen",
+				Loaded:       true,
+				ServingModel: &serving,
+				KVCachePct:   &kv,
+			}},
+		}
+		body, err := json.Marshal(produced)
+		require.NoError(t, err)
+		assert.Contains(t, string(body), `"enabled":true`, "the new producer states the fact on the wire")
+		assert.Contains(t, string(body), `"servingModel":"svc/qwen"`)
+		assert.Contains(t, string(body), `"kvCachePct":26`)
+
+		var legacy legacyCapacityRecord
+		require.NoError(t, json.Unmarshal(body, &legacy), "an old consumer must not break on the added keys")
+		assert.Equal(t, "vllm", legacy.Engine)
+		require.NotNil(t, legacy.SlotsTotal)
+		assert.Equal(t, 8, *legacy.SlotsTotal)
+		require.Len(t, legacy.Models, 1)
+		assert.Equal(t, "svc/qwen", legacy.Models[0].Name)
+		assert.True(t, legacy.Models[0].Loaded, "the legacy fields survive an old consumer's decode")
+	})
 }

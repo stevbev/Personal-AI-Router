@@ -18,6 +18,10 @@ func capacityPtr(v int) *int { return &v }
 // (nil) apart from a reported false.
 func capacityBool(v bool) *bool { return &v }
 
+// capacityString builds a reported string fact, so a test can keep "not
+// reported" (nil) apart from a reported value.
+func capacityString(v string) *string { return &v }
+
 func TestEngineCapacity_DecodesAnAbsentCounterAsUnknownRatherThanZero(t *testing.T) {
 	// A record whose counters the engine never reported must decode to nil
 	// pointers. Nil means unknown; a decoded {} must never read as
@@ -217,4 +221,94 @@ func TestEngineCapacity_SlotsSourceIsAConfigFact(t *testing.T) {
 	assert.True(t, runnerArgv.Equal(runnerArgv))
 	assert.False(t, unstated.Equal(runnerArgv), "Equal compares every field, the tag included")
 	assert.False(t, runnerArgv.Equal(unstated))
+}
+
+func TestEngineCapacity_EngineStateFactsRoundTripWithoutInvention(t *testing.T) {
+	// The Class-B engine-state facts travel as pointers with omitempty, so a
+	// reader that states nothing leaves the keys off the wire and a peer
+	// decodes nil — never false, never zero. A stated fact, including a
+	// stated false, survives the round trip verbatim.
+	stated := EngineCapacity{
+		Engine:        "vllm",
+		Enabled:       capacityBool(true),
+		AwaitingModel: capacityBool(false),
+		Models: []ModelEntry{{
+			Name:         "svc/qwen",
+			Loaded:       true,
+			ServingModel: capacityString("svc/qwen"),
+			KVCachePct:   capacityPtr(0),
+		}},
+	}
+	body, err := json.Marshal(stated)
+	require.NoError(t, err)
+
+	var decoded map[string]any
+	require.NoError(t, json.Unmarshal(body, &decoded))
+	assert.Equal(t, true, decoded["enabled"], "the wire key is enabled and a stated true travels")
+	assert.Equal(t, false, decoded["awaitingModel"], "a stated false is a fact and travels as false")
+	assert.Len(t, decoded["models"], 1)
+	row := decoded["models"].([]any)[0].(map[string]any)
+	assert.Equal(t, "svc/qwen", row["servingModel"], "the wire key is servingModel")
+	assert.Equal(t, float64(0), row["kvCachePct"], "a stated zero percent is a fact, not an absence")
+
+	var roundTripped EngineCapacity
+	require.NoError(t, json.Unmarshal(body, &roundTripped))
+	assert.Equal(t, stated, roundTripped, "every stated engine-state fact survives the round trip")
+
+	// A record that states none of them keeps the keys off the wire: an old
+	// peer sees the same "no statement" the producer had.
+	var unstated EngineCapacity
+	require.NoError(t, json.Unmarshal([]byte(`{"engine":"ollama","models":[{"name":"llama3:8b","loaded":true}]}`), &unstated))
+	body, err = json.Marshal(unstated)
+	require.NoError(t, err)
+	decoded = nil // a fresh map: Unmarshal merges into an existing one
+	require.NoError(t, json.Unmarshal(body, &decoded))
+	assert.NotContains(t, decoded, "enabled", "an unstated Enabled must not appear on the wire")
+	assert.NotContains(t, decoded, "awaitingModel", "an unstated AwaitingModel must not appear on the wire")
+	row = decoded["models"].([]any)[0].(map[string]any)
+	assert.NotContains(t, row, "servingModel", "an unstated ServingModel must not appear on the wire")
+	assert.NotContains(t, row, "kvCachePct", "an unstated KVCachePct must not appear on the wire")
+	assert.Nil(t, unstated.Enabled)
+	assert.Nil(t, unstated.AwaitingModel)
+	assert.Nil(t, unstated.Models[0].ServingModel)
+	assert.Nil(t, unstated.Models[0].KVCachePct)
+}
+
+func TestEngineCapacity_EngineStateFactsFollowTheConfigAndCounterDoctrine(t *testing.T) {
+	// Enabled, AwaitingModel and ServingModel are config facts: EqualConfig —
+	// which drives DirectoryNode.Equals — sees them, and a reader that starts
+	// (or stops) stating one is a config change. KVCachePct is a live counter
+	// like InFlightEngine: EqualConfig ignores it so a KV wobble never
+	// republishes the directory through Equals, while Equal counts it so the
+	// scanner's fetch republish decision sees it.
+	base := EngineCapacity{Engine: "vllm", Models: []ModelEntry{{Name: "svc/qwen", Loaded: true}}}
+
+	enabled := base
+	enabled.Enabled = capacityBool(true)
+	assert.False(t, base.EqualConfig(enabled), "an engine starting to state its ON state is a config change")
+	assert.False(t, base.Equal(enabled))
+
+	off := base
+	off.Enabled = capacityBool(false)
+	assert.False(t, enabled.EqualConfig(off), "stated ON and stated OFF are two different statements")
+
+	awaiting := base
+	awaiting.AwaitingModel = capacityBool(true)
+	assert.False(t, base.EqualConfig(awaiting), "an engine starting to state awaiting-model is a config change")
+	assert.False(t, base.Equal(awaiting))
+
+	serving := base
+	serving.Models = []ModelEntry{{Name: "svc/qwen", Loaded: true, ServingModel: capacityString("other-model")}}
+	assert.False(t, base.EqualConfig(serving), "a row starting to state a served model is a config change")
+	assert.False(t, base.Equal(serving))
+
+	kvUnstated := base
+	kvZero := base
+	kvZero.Models = []ModelEntry{{Name: "svc/qwen", Loaded: true, KVCachePct: capacityPtr(0)}}
+	kvHalf := base
+	kvHalf.Models = []ModelEntry{{Name: "svc/qwen", Loaded: true, KVCachePct: capacityPtr(50)}}
+	assert.True(t, kvUnstated.EqualConfig(kvZero), "a KV counter is not config: EqualConfig ignores it")
+	assert.True(t, kvUnstated.EqualConfig(kvHalf))
+	assert.False(t, kvUnstated.Equal(kvZero), "Equal counts the live counter: unstated differs from stated zero")
+	assert.False(t, kvZero.Equal(kvHalf), "a KV movement republishes: Equal sees it")
 }

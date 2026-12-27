@@ -426,6 +426,19 @@ that actually answered.
 | `"models": null` | the inventory was **not** read (Ollama, LM Studio, an adopted process, a stopped engine, or a running engine whose inventory read just failed) |
 | counter absent | the engine did not report it — never 0, and never this node's guess |
 | `downloaded` absent | **this reader does not report download state.** It is not evidence the model is off disk: `downloadedByEngine` on `engine:models` is the disk inventory. llama.cpp rows carry the key, because that engine's own model list states each model's status: `true` for a model on disk, `false` for one whose download is still running |
+| `enabled` / `awaitingModel` absent | **this reader does not report the ON/awaiting state** — never a stated `false`. vLLM states `enabled: true` from PAIR's managed state (its reader only runs for installed, running, non-adopted engines); no reader states `awaitingModel` today — the sweep reads running engines only, and awaiting means no serving process runs — the fields exist for carriage |
+| `servingModel` / `kvCachePct` absent | **the row's engine surface states no served-model / KV fact.** vLLM states both: the `/v1/models` id as the served model, and the observed `kv_cache_usage_perc` gauge × 100 — exactly one series, a fraction in [0, 1]; anything else stays unreported, and a stated `0` is a fact |
+
+The engine-state facts — `enabled` and `awaitingModel` on the record,
+`servingModel` and `kvCachePct` on the rows — are stated only where a surface
+or PAIR's managed state states them, and never derived: vLLM states
+`enabled: true` and stamps each row with the served id and the KV gauge;
+every other reader states none of them (the Ollama capture carries no such
+fact, and the llama.cpp router and LM Studio surfaces state no per-row served
+model or KV figure). The scheduler's load terms consume them — a strict
+penalty on an engine stated ON and serving another model, an unpenalized
+unknown on one stated awaiting — and a row that states nothing keeps the
+pre-Class-B behavior exactly.
 
 A present `slotsTotal` is not always the engine's own answer. For llama.cpp it is
 read from the engine — the `/slots` row count of an awake model's child, or that

@@ -75,6 +75,24 @@ type ModelEntry struct {
 	// decides publication with Equal, which counts it, so a model that gains a
 	// request does reach subscribers.
 	InFlightEngine *int `json:"inFlightEngine,omitempty"`
+	// ServingModel is the model this row's engine surface states it is
+	// serving — the row's ownership claim on engines whose own surface states
+	// it (the vLLM reader stamps the /v1/models id on every row it lists). It
+	// is a config fact like Loaded: EqualConfig compares it, so a row starting
+	// or changing its served-model statement is a config change. Nil means the
+	// reader states no served-model fact at all — never an empty string, which
+	// would be a statement.
+	ServingModel *string `json:"servingModel,omitempty"`
+	// KVCachePct is the engine's KV-cache occupancy as a whole percent
+	// (0–100): vLLM's kv_cache_usage_perc gauge × 100 where stated, nil where
+	// the engine reports nothing or reports a figure that is not a percentage.
+	// A stated zero is a fact — the cache is empty — not an absence. It is a
+	// live counter like InFlightEngine: EqualConfig ignores it so a KV wobble
+	// never republishes the directory through DirectoryNode.Equals, while
+	// Equal counts it so the scanner's fetch republish decision sees it. It
+	// carries nothing for ranking (resolution 4.3's KV carriage): the number
+	// exists for consumers that show engine state, not for the comparator.
+	KVCachePct *int `json:"kvCachePct,omitempty"`
 }
 
 // EngineCapacity is one engine's capacity as engine-manager reports it and the
@@ -104,25 +122,43 @@ type ModelEntry struct {
 // on a list inside a record. The pointer counters keep omitempty because for a
 // pointer it drops only nil, which is exactly "not reported".
 type EngineCapacity struct {
-	Engine         string       `json:"engine"`
-	SlotsTotal     *int         `json:"slotsTotal,omitempty"`
-	SlotsInUse     *int         `json:"slotsInUse,omitempty"`
-	QueueLength    *int         `json:"queueLength,omitempty"`
-	ContextPool    *int         `json:"contextPool,omitempty"`
+	Engine      string `json:"engine"`
+	SlotsTotal  *int   `json:"slotsTotal,omitempty"`
+	SlotsInUse  *int   `json:"slotsInUse,omitempty"`
+	QueueLength *int   `json:"queueLength,omitempty"`
+	ContextPool *int   `json:"contextPool,omitempty"`
+	// Enabled is the engine's ON state as engine-manager's managed state
+	// states it: a running, non-adopted engine is ON, and the readers that run
+	// only for those engines state it. A stated false is a statement — the
+	// engine is off — and nil means the reader states no ON fact (an adopted
+	// engine, an engine with no capacity surface, a reader whose capture
+	// states none). Absent is never false: the scheduler's gates fire only on
+	// stated facts, so a row that says nothing keeps the behavior it had
+	// before this field existed.
+	Enabled *bool `json:"enabled,omitempty"`
+	// AwaitingModel is the engine's ON-intent-without-a-serving-process state
+	// (the status wire's awaiting_model): enabled user intent while no serving
+	// process runs. Like Enabled it is a stated fact or no statement, never a
+	// guess — and no reader states it today, because the capacity sweep only
+	// reads running engines and awaiting means none is running. The field
+	// exists for carriage: the scheduler's C3 gate (a starting engine is
+	// unpenalized-unknown, never cheaply loadable) consumes it the moment a
+	// producer can state it.
+	AwaitingModel  *bool        `json:"awaitingModel,omitempty"`
 	ObservedAtUnix int64        `json:"observedAtUnix,omitempty"`
 	Models         []ModelEntry `json:"models"`
 }
 
 // EqualConfig reports whether two records state the same configuration: which
-// engine, the slot ceiling, the context pool, and per model its name,
-// residency, download, slot share, per-slot context, and slots-source tag. It
-// ignores the live counters — SlotsInUse, QueueLength, InFlightEngine — and
-// ObservedAtUnix, because DirectoryNode.Equals drives a change decision that
-// travels over the network and a queue-depth wobble on a 2 s fetch must never
-// cause one. Loaded counts as config, not as a counter: residency already
-// republishes today through LoadedByEngine and routing reads it. Model rows
-// are compared by name in a stable order, so a peer that reorders its list is
-// not a change.
+// engine, the slot ceiling, the context pool, the ON/awaiting statements, and
+// per model its name, residency, download, served model, slot share, per-slot
+// context, and slots-source tag. It ignores the live counters — SlotsInUse,
+// QueueLength, InFlightEngine, KVCachePct — and ObservedAtUnix, because
+// DirectoryNode.Equals drives a change decision that travels over the network
+// and a queue-depth or KV-cache wobble on a 2 s fetch must never cause one.
+// Loaded counts as config, not as a counter: residency already republishes
+// today through LoadedByEngine and routing reads it. Model rows are compared
+// by name in a stable order, so a peer that reorders its list is not a change.
 //
 // This ignores the live numbers; it does not make them invisible. The
 // node-scanner's capacity fetch republishes on them using Equal, below. The
@@ -133,6 +169,8 @@ func (a EngineCapacity) EqualConfig(b EngineCapacity) bool {
 	if a.Engine != b.Engine ||
 		!equalIntPtr(a.SlotsTotal, b.SlotsTotal) ||
 		!equalIntPtr(a.ContextPool, b.ContextPool) ||
+		!equalBoolPtr(a.Enabled, b.Enabled) ||
+		!equalBoolPtr(a.AwaitingModel, b.AwaitingModel) ||
 		!equalModelEntrySlice(a.Models, b.Models, equalModelEntryConfig) {
 		return false
 	}
@@ -153,8 +191,12 @@ func (a EngineCapacity) Equal(b EngineCapacity) bool {
 		!equalIntPtr(a.SlotsInUse, b.SlotsInUse) ||
 		!equalIntPtr(a.QueueLength, b.QueueLength) ||
 		!equalIntPtr(a.ContextPool, b.ContextPool) ||
+		!equalBoolPtr(a.Enabled, b.Enabled) ||
+		!equalBoolPtr(a.AwaitingModel, b.AwaitingModel) ||
 		!equalModelEntrySlice(a.Models, b.Models, func(x, y ModelEntry) bool {
-			return equalModelEntryConfig(x, y) && equalIntPtr(x.InFlightEngine, y.InFlightEngine)
+			return equalModelEntryConfig(x, y) &&
+				equalIntPtr(x.InFlightEngine, y.InFlightEngine) &&
+				equalIntPtr(x.KVCachePct, y.KVCachePct)
 		}) {
 		return false
 	}
@@ -185,13 +227,23 @@ func equalBoolPtr(a, b *bool) bool {
 	return (a == nil) == (b == nil) && (a == nil || *a == *b)
 }
 
+// equalStringPtr compares a reported string fact, keeping "not reported" (nil)
+// distinct from a reported value — the same rule equalBoolPtr states for
+// booleans, which is what lets a row that says nothing about a served model sit
+// apart from one that names one.
+func equalStringPtr(a, b *string) bool {
+	return (a == nil) == (b == nil) && (a == nil || *a == *b)
+}
+
 // equalModelEntryConfig compares the config facts of two model rows, the
-// slots-source tag included (ruling R61); InFlightEngine is a live counter and
-// deliberately absent here.
+// slots-source tag and the served-model statement included (ruling R61);
+// InFlightEngine and KVCachePct are live counters and deliberately absent
+// here.
 func equalModelEntryConfig(a, b ModelEntry) bool {
 	return a.Name == b.Name &&
 		a.Loaded == b.Loaded &&
 		equalBoolPtr(a.Downloaded, b.Downloaded) &&
+		equalStringPtr(a.ServingModel, b.ServingModel) &&
 		equalIntPtr(a.SlotsShare, b.SlotsShare) &&
 		equalIntPtr(a.ContextPerSlot, b.ContextPerSlot) &&
 		a.SlotsSource == b.SlotsSource

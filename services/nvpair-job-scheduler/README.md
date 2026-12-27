@@ -123,9 +123,20 @@ A key's frame is emitted only when all of these hold:
 
 On the free list, owners are ordered by predicted seconds: every owner with a
 fresh, usable observation fit is priced for a representative request — the
-model's observed token priors, else a 256-token output prior — plus a
-cold-load penalty when its row states the model downloaded but not loaded, and
-the cheapest first. Owners without a usable estimate rank after every
+model's observed token priors, else a 256-token output prior — plus the load
+penalty its row's stated engine-state facts earn, and the cheapest first. The
+load penalty follows the design spec's §6.5.2 C1–C4: a cold-load prior (the
+35 s measured first-generation figure) when the row states the model
+downloaded but not loaded and nothing the engine states disqualifies it;
+nothing when the engine states it is awaiting the model (a starting engine is
+unpenalized-unknown, never cheaply loadable) or states it is OFF (the
+eligibility gate owns OFF engines); and a strict penalty — five times the
+key's slowest estimated term, so it exceeds any in-model term by
+construction — when the engine states it is ON and serving a different model,
+because routing there would evict whatever it serves (vLLM never self-evicts).
+The gates fire only on stated facts: a row that states no engine-state facts
+keeps the download-only behavior exactly, and absence is never a statement.
+Owners without a usable estimate rank after every
 estimated owner (never ahead, never absent), ordered by the node-wide load
 term (`pending + gpuPressure`) so a deterministic order always survives; ties
 break by free slots descending, then GPU pressure, then stable node ID. The
