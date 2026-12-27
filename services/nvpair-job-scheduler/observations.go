@@ -121,7 +121,7 @@ type obsTokenPriors struct {
 // must never be read as "zero rate". fitted records whether the P-B2 gate
 // let the contention fit run at all: a zero contention with fitted false is
 // "fit off, every concurrency prices at the solo rate", not a measured
-// zero-penalty curve, and R2A-16/R2A-17 read the difference.
+// zero-penalty curve, and R2A-17/R2A-20 read the difference.
 type modelEstimate struct {
 	rateTps      float64
 	soloRate     float64
@@ -292,7 +292,7 @@ func estimateSoloRate(buckets [observationBucketCount]obsBucket) (tps float64, o
 // estimateContentionMinSamples samples total are spread across at least two
 // such buckets. Below the gates it returns 0 with fitted false: the solo
 // rate serves every concurrency, so thin data never predicts better than
-// solo — and R2A-16/R2A-17 must not read the gated zero as a measured
+// solo — and R2A-17/R2A-20 must not read the gated zero as a measured
 // curve. A fitted slope below zero — deeper concurrency measured faster
 // than solo, which is noise rather than physics — clamps up to the ruled
 // c_fit ≥ 0 for the same reason. The anchor bucket sits at x = 0 and
@@ -374,6 +374,45 @@ func contentionMultiplier(buckets [observationBucketCount]obsBucket, soloRate fl
 	return running // clamped above the last populated bucket
 }
 
+// expectedJoinerWaitFactor is R2A-20's expected-joiner admission wait. When
+// the in-flight load overflows the stated free slots, a joining request does
+// not pay the deepest position's worst case (R2A-16's k·τ); it pays the
+// EXPECTED wait of a competitor whose queue position the wire never states.
+//
+// The ladder fires I+1 competitors at once — expectedConcurrency I is the
+// peers in flight, the joining request is the +1 (checkpoint2.mjs:
+// "expected_concurrency = level − 1, the peers in flight"). The engine
+// releases them in waves of F = freeSlots parallel servers, one wave per
+// request-execution τ: a competitor at position p is released in wave
+// ⌈p/F⌉ and waits (⌈p/F⌉−1)·τ. Drive 4 measured exactly this — llama c8 waits
+// 0/1τ at F=4, ollama c8 waits 0/1/2/3τ at F=2 (task-10-report §12.5/§12.7) —
+// and with no position statement the joiner's position is uniform over the
+// I+1 competitors, so the expected wait is the mean of (⌈p/F⌉−1)·τ. That mean
+// matches drive 4's measured wave waits exactly on both c8 levels (0.5τ and
+// 1.5τ), which is the derivation R2A-20 ships.
+//
+// The factor is bounded [1, 1+k], k = in-flight − freeSlots: never below the
+// no-wait price, and never above R2A-16's old k·τ worst case, which survives
+// here ONLY as the ceiling pin — the N-uniform mean is provably below it (the
+// last position's ⌈(I+1)/F⌉−1 already is), so the bound pins, it does not
+// correct, and TestExpectedJoinerWaitFactor_HoldsTheRuledEnvelopeAndMonotonicity
+// holds it across the reachable state space. Monotone: non-decreasing in I,
+// non-increasing in F, strictly increasing in I once F is exceeded, so ranking
+// never sees a deeper queue price cheaper. It returns 1 unless the load
+// overflows the stated slots — the nil-guard and the P-B2 fitted gate upstream
+// are untouched, and the wait still only rides a known, fitted estimate.
+func expectedJoinerWaitFactor(inFlight, freeSlots int) float64 {
+	if inFlight <= freeSlots {
+		return 1
+	}
+	competitors := inFlight + 1
+	waitQuanta := 0
+	for position := 1; position <= competitors; position++ {
+		waitQuanta += (position+freeSlots-1)/freeSlots - 1 // ⌈p/F⌉ − 1, integer ceil division
+	}
+	return 1 + float64(waitQuanta)/float64(competitors)
+}
+
 // estimatePrefillRate derives the key's prompt-processing rate from the
 // solo bucket's paired sums: prompt tokens per time-to-first-token. An
 // engine emits the first token only after processing the prompt, so ttfb is
@@ -391,23 +430,25 @@ func estimatePrefillRate(buckets [observationBucketCount]obsBucket) (tps float64
 }
 
 // predictedSeconds prices one request at (engine, model) on one host with
-// §6.5's decode math over the fit, plus R2A-16's admission wait:
+// §6.5's decode math over the fit, plus the R2A-20 expected-joiner admission
+// wait:
 //
 //	execution = max(prompt_est − cache_est, 0)/prefill
 //	           + output_est/decode_rate(expected_concurrency + 1)
 //
 //	decode_rate(c) = soloRate/contention_multiplier(c)
 //
-//	predicted = execution × (1 + k), k = max(in-flight − free_slots, 0)
+//	predicted = execution × expected_joiner_wait_factor(in-flight, free_slots)
 //
 // The multiplier is R2A-17's clamped curve — the populated buckets' measured
 // multipliers joined piecewise-linearly, clamped outside the populated range
-// — not the linear line extrapolated off the end. The wait factor is
-// R2A-16: when a fitted surface states free slots and the in-flight load
-// exceeds them, the request queues for k = in-flight − free_slots slot
-// releases before its own execution window can start, so it waits k quanta
-// of that window on top (drive 3's ollama actuals rose in waves one full
-// execution long while the flat price missed them by up to −71.7%). A nil
+// — not the linear line extrapolated off the end. The wait factor is R2A-20:
+// when a fitted surface states free slots and the in-flight load exceeds them,
+// the joining request pays the EXPECTED wait of an unknown-position competitor
+// in the FIFO wave release (the mean of ⌈p/F⌉−1 wave quanta over the I+1
+// simultaneous competitors), not the deepest position's k·τ — drive 4 priced
+// every overflow row at k and missed the zero-wait wave-1 rows by up to +513%,
+// while this expectation matches the measured wave waits exactly. A nil
 // freeSlots is no statement — the factor stays 1, never a guessed wait from
 // assumed capacity — and a surface that never cleared the P-B2 fit gate also
 // keeps the factor at 1: the wait term only rides a known, fitted estimate.
@@ -469,17 +510,18 @@ func (m *Manager) predictedSecondsLocked(engine, model string, host string, expe
 	// from the linear term extrapolated past the fit's range.
 	decodeRate := estimate.soloRate / contentionMultiplier(stored.buckets, estimate.soloRate, estimate.fitted, decodeConcurrency)
 	secs += float64(max(outputEst, 0)) / decodeRate
-	// R2A-16: the admission wait. The execution priced above is the request's
-	// own window; when it queues behind in-flight work it waits k =
-	// in-flight − free_slots wave quanta of that same window on top of it,
-	// one slot release per quantum (the conservative envelope of the
-	// observed batched-release waves — see the task report). The term
-	// fires only on a fitted surface with stated slots in overflow: a nil
-	// freeSlots is no statement, never zero-slots-full, and an unfitted
-	// surface has no curve for the wait to ride — both stay at today's
-	// execution alone. Staleness stays last and scales the whole.
+	// R2A-20: the admission wait, expected-value priced. The execution priced
+	// above is the request's own window; when it joins a queue whose in-flight
+	// load overflows the stated free slots, it pays the EXPECTED wait of a
+	// competitor at an unknown position — the mean of the FIFO wave waits the
+	// ladder's batched release actually produces (drive 4's measured means),
+	// not the deepest position's k·τ worst case. The term fires only on a
+	// fitted surface with stated slots in overflow: a nil freeSlots is no
+	// statement, never zero-slots-full, and an unfitted surface has no curve
+	// for the wait to ride — both stay at today's execution alone. Staleness
+	// stays last and scales the whole.
 	if estimate.fitted && freeSlots != nil && expectedConcurrency > *freeSlots {
-		secs *= 1 + float64(expectedConcurrency-*freeSlots)
+		secs *= expectedJoinerWaitFactor(expectedConcurrency, *freeSlots)
 	}
 	if age > estimateStalenessGrowthStart {
 		secs *= 1 + estimateStalenessPenaltyCap*float64(age-estimateStalenessGrowthStart)/float64(estimateStalenessGrowthStart)

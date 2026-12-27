@@ -14,7 +14,7 @@ import (
 	"nvpair-shared/schedulerwire"
 )
 
-// Drive-4 replay fixture (task 15, ruling R2A-19).
+// Drive-4 replay fixture (task 15, ruling R2A-19; re-specced for R2A-20).
 //
 // Checkpoint 2 drive 4 graded the R2A-16 admission wait and localized its
 // failure to one term at one load state: every overflow row was priced at
@@ -24,6 +24,12 @@ import (
 // replays drive 4's measured record: synthetic intake reproducing each
 // engine's drive-4 fitted surface, priced against the recorded request
 // rows' walls under the drive-4 grading convention.
+//
+// R2A-20 re-specced the oracle: the shipped model prices the EXPECTED
+// joiner's wait, and task 15 proved no expected-value shape can reproduce
+// the wave arms' per-row p50 errors — so the acceptance gate is now the
+// per-engine MEAN relative error within ±25%, with p50 and per-level
+// statistics recorded as documented spread, never gates.
 //
 // Reconstruction disclosures — the drive's raw NDJSON is a throwaway and is
 // not in the repository, so the fixture is rebuilt from the report's stated
@@ -54,10 +60,9 @@ import (
 // error = (predicted−actual)/actual; p50 = sorted[floor(0.5n)], 0-indexed.
 
 const (
-	drive4PromptEst   = 100  // engine-stated prompt tokens, per sample and per graded row
-	drive4OutputEst   = 256  // every drive-4 actual generated 256 tokens (§12.9)
-	drive4ArmBar      = 0.25 // the ±25% p50 acceptance bar, as a fraction
-	drive4ReplaySlack = 0.25 // pp of p50 slack the integer-ms surface allows on ollama c8
+	drive4PromptEst = 100  // engine-stated prompt tokens, per sample and per graded row
+	drive4OutputEst = 256  // every drive-4 actual generated 256 tokens (§12.9)
+	drive4ArmBar    = 0.25 // the ±25% mean relative error acceptance bar (R2A-20), as a fraction
 )
 
 // drive4Surface is one engine's reconstructed drive-4 fitted surface: the
@@ -143,13 +148,29 @@ func execOnlySeconds(t *testing.T, m *Manager, spec drive4Surface, inFlight int,
 	return secs
 }
 
-// p50Error is the driver's grading convention verbatim: per-row error
-// (predicted−actual)/actual, sorted, indexed at floor(0.5n) 0-based.
-func p50Error(prices, walls []float64) float64 {
+// rowErrors is the drive-4 grading convention verbatim: the per-row relative
+// error (predicted−actual)/actual (task-10-report §12.2).
+func rowErrors(prices, walls []float64) []float64 {
 	errs := make([]float64, len(walls))
 	for i := range walls {
 		errs[i] = (prices[i] - walls[i]) / walls[i]
 	}
+	return errs
+}
+
+// meanError is the mean relative error — R2A-20's PRIMARY grading statistic.
+func meanError(errs []float64) float64 {
+	sum := 0.0
+	for _, e := range errs {
+		sum += e
+	}
+	return sum / float64(len(errs))
+}
+
+// p50Error is the median per-row error, sorted, indexed at floor(0.5n) 0-based.
+// R2A-20 RECORDS it as documented spread; it never gates an expected-value model.
+func p50Error(prices, walls []float64) float64 {
+	errs := rowErrors(prices, walls)
 	slices.Sort(errs)
 	return errs[len(errs)/2]
 }
@@ -194,40 +215,23 @@ var (
 	}
 )
 
-// Drive-4's reported grades (task-10-report §12.5) — the oracle this replay
-// is built against.
-const (
-	drive4OllamaC4P50 = 3.18   // % at k=1, price 2.100
-	drive4OllamaC8P50 = 205.92 // % at k=5, price 6.363
-	drive4LlamaC4P50  = -0.74  // % at k=0
-	drive4LlamaC8P50  = 298.68 // % at k=3, price 5.771
-	drive4VLLMC4P50   = 0.86   // % at k=0
-	drive4VLLMC8P50   = -0.38  // % at k=0
-	drive4VLLMAllP50  = 0.58   // % combined, 16 rows
-)
+// Drive-4's reported grades under the OLD model (task-10-report §12.5):
+// ollama c4 +3.18% and c8 +205.92%, llamacpp c4 −0.74% and c8 +298.68%,
+// vLLM c4 +0.86%, c8 −0.38%, combined +0.58% — all per-row p50s. The two
+// c8 grades are the impossible bar: task 15 proved no expected-value shape
+// reproduces the wave arms' p50 errors (STOP-AND-REPORT record), so R2A-20
+// retired the p50 gate. The acceptance oracle now grades each engine's
+// combined c≥4 MEAN relative error within ±25% and records the p50s as
+// spread (TestPredictedSeconds_Drive4ReplayGradesOnMeanError).
+//
+// The k=0 llama c4 grade is the one arm the shipped shape still reproduces
+// exactly — the evidence test pins it — so it survives as a constant.
+const drive4LlamaC4P50 = -0.74 // % p50 at k=0, the unchanged arm's grade
 
-// expectedJoinerWaitFactor is the R2A-19 shape derived in the task report:
-// the joining request's EXPECTED wait under FIFO batched release, with its
-// queue position unknown. The ladder fires c = I+1 competitors
-// simultaneously (checkpoint2.mjs: "expected_concurrency = level − 1 (the
-// peers in flight)"); the engine releases them in waves of F, wave w waiting
-// (w−1)·τ — drive 4 measured exactly that (llama c8 waits 0/1τ at W=2;
-// ollama c8 waits 0/1/2/3τ at W=4; the means match the measured wave waits
-// exactly). With no position statement on the wire, the joiner's position p
-// is uniform over the N = I+1 competitors, and the expected wait is the mean
-// of (⌈p/F⌉−1)·τ. The factor stays 1 unless the in-flight load overflows
-// the stated slots — the R2A-16 trigger, unchanged.
-func expectedJoinerWaitFactor(inFlight, freeSlots int) float64 {
-	if inFlight <= freeSlots {
-		return 1
-	}
-	competitors := inFlight + 1
-	waitQuanta := 0
-	for p := 1; p <= competitors; p++ {
-		waitQuanta += (p+freeSlots-1)/freeSlots - 1
-	}
-	return 1 + float64(waitQuanta)/float64(competitors)
-}
+// expectedJoinerWaitFactor is no longer a test-local helper: R2A-20 ships the
+// shape this fixture derived into observations.go, and the replay and evidence
+// tests below call the production function directly — single-sourced, with no
+// test-local copy left to drift from it.
 
 // queuedJoinerWaitFactor is the queue-relative alternative: the joiner
 // arrives after the I peers and queues behind the q = I−F already queued,
@@ -311,94 +315,135 @@ func TestPredictedSeconds_Drive4ReplaySurfaceReadsBackTheGradedFit(t *testing.T)
 	}
 }
 
-// TestPredictedSeconds_Drive4ReplayPricesMatchTheDrive4Grades replays the
-// drive-4 record under the CURRENT (R2A-16) model and reproduces its grades:
-// the flat per-level price, the per-row k the wait charged, and the p50
-// error the drive reported. This is the fixture's validation against the
-// oracle — a mismatch here would void every arm below.
-func TestPredictedSeconds_Drive4ReplayPricesMatchTheDrive4Grades(t *testing.T) {
+// TestPredictedSeconds_Drive4ReplayGradesOnMeanError is R2A-20's acceptance
+// oracle for the drive-4 replay fixture. The per-row p50 bar is retired for
+// expected-value models: the PRIMARY grading statistic is the MEAN relative
+// error, mean((predicted−actual)/actual), within ±25%, and p50/median and
+// per-wave quantiles are RECORDED as documented spread — never gates.
+//
+// Grading scope is R2A-20's "per engine ... at c≥4": the engine's combined
+// c≥4 rows, which is also drive 4's own PRIMARY (it graded the 16-row
+// combined, task-10-report §12.5). The level arms below record their mean AND
+// p50 as that spread. The recorded per-level ollama c8 numbers are exactly why
+// the bar moved: its p50 row waited 1τ against the 1.5τ expectation (p50
+// +27.4%) and its per-level mean sits at +32.9% — a high-variance level's
+// per-row and per-level statistics swing outside the bar, while the engine's
+// combined mean (+12.8%), the statistic R2A-20 gates, does not.
+func TestPredictedSeconds_Drive4ReplayGradesOnMeanError(t *testing.T) {
 	base := time.Unix(1_700_000_000, 0)
+	const bar = drive4ArmBar
 
-	// slack in fraction-of-1 units: the integer-ms surface moves ollama c8's
-	// p50 by 0.15 pp; every other arm reproduces its reported p50 to <0.01 pp.
-	const slack = drive4ReplaySlack / 100
-
-	t.Run("ollama c4 reproduces +3.18% at k=1", func(t *testing.T) {
+	// levelErrors prices one replayed level through the production estimator
+	// at the level's dispatch state (expectedConcurrency I, stated free slots
+	// F) and returns the per-row relative errors under the drive-4 convention.
+	levelErrors := func(t *testing.T, spec drive4Surface, inFlight, freeSlots int, walls []float64) []float64 {
+		t.Helper()
 		m := NewManager(NewCodec(nopRW{}), time.Second)
-		storeDrive4Surface(t, m, drive4Ollama, base)
-		prices := priceRows(t, m, drive4Ollama, 3, 2, base)
-		exec := execOnlySeconds(t, m, drive4Ollama, 3, base)
+		storeDrive4Surface(t, m, spec, base)
+		prices := priceRows(t, m, spec, inFlight, freeSlots, base)
+		require.Len(t, prices, len(walls), "the replay surface prices every row")
+		return rowErrors(prices, walls)
+	}
 
-		assert.InDelta(t, 1.050, exec, 1e-9, "the replay execution is drive-4's τ")
-		for _, p := range prices {
-			assert.InDelta(t, 2.0*exec, p, 1e-9, "k=1 prices the wait as one wave quantum on top")
+	ollamaC4 := levelErrors(t, drive4Ollama, 3, 2, drive4OllamaC4Walls)
+	ollamaC8 := levelErrors(t, drive4Ollama, 7, 2, drive4OllamaC8Walls)
+	llamaC4 := levelErrors(t, drive4Llama, 3, 4, drive4LlamaC4Walls)
+	llamaC8 := levelErrors(t, drive4Llama, 7, 4, drive4LlamaC8Walls)
+	vllmC4 := levelErrors(t, drive4VLLM, 3, 32, drive4VLLMC4Walls)
+	vllmC8 := levelErrors(t, drive4VLLM, 7, 32, drive4VLLMC8Walls)
+
+	// R2A-20 PRIMARY gate: per engine, the combined c≥4 mean relative error
+	// within ±25%. The combined p50 is recorded alongside as spread.
+	for _, test := range []struct {
+		engine string
+		errs   []float64
+	}{
+		{"ollama", append(slices.Clone(ollamaC4), ollamaC8...)},
+		{"llamacpp", append(slices.Clone(llamaC4), llamaC8...)},
+		{"vllm", append(slices.Clone(vllmC4), vllmC8...)},
+	} {
+		mean := meanError(test.errs)
+		sorted := slices.Clone(test.errs)
+		slices.Sort(sorted)
+		p50 := sorted[len(sorted)/2]
+		t.Logf("%-9s combined c≥4 (n=%2d): mean %+7.3f%% GATES ±25%%, p50 %+7.3f%% recorded",
+			test.engine, len(test.errs), mean*100, p50*100)
+		assert.InDelta(t, 0.0, mean, bar, "%s combined mean relative error within ±25%%", test.engine)
+	}
+
+	// Per-arm (per-level) spread: both statistics recorded, never gated. The
+	// p50 column is the retired bar — ollama c8 (+27.4%) and llama c8 (+49.5%)
+	// are the REDs the old per-row expectation pinned (task-15 STOP evidence,
+	// kept green by the tests below); the mean column is the statistic R2A-20
+	// keeps, at engine scope.
+	for _, test := range []struct {
+		arm  string
+		errs []float64
+	}{
+		{"ollama c4", ollamaC4},
+		{"ollama c8", ollamaC8},
+		{"llamacpp c4", llamaC4},
+		{"llamacpp c8", llamaC8},
+		{"vllm c4", vllmC4},
+		{"vllm c8", vllmC8},
+	} {
+		sorted := slices.Clone(test.errs)
+		slices.Sort(sorted)
+		t.Logf("%-12s (n=%d): mean %+7.3f%%, p50 %+7.3f%% (recorded spread)",
+			test.arm, len(test.errs), meanError(test.errs)*100, sorted[len(sorted)/2]*100)
+	}
+
+	// Fixture execution fidelity: the no-wait price is drive-4's dispatch-time
+	// execution (the anchor-independent identity exec = (ttfb + deepest decode)
+	// / 1000). This is what ties the replay surface to the drive's record — the
+	// mean gate above only means anything if the execution under it is drive-4's.
+	t.Run("replay execution reproduces drive-4's dispatch-time prices", func(t *testing.T) {
+		for _, test := range []struct {
+			spec     drive4Surface
+			inFlight int
+			wantExec float64
+		}{
+			{drive4Ollama, 3, 1.050},
+			{drive4Ollama, 7, 1.060}, // 6.360 replayed vs the reported 6.363 flat price
+			{drive4Llama, 7, 1.443},  // 5.772 replayed vs the reported 5.771 wave-1 price
+			{drive4VLLM, 7, 3.880},
+		} {
+			m := NewManager(NewCodec(nopRW{}), time.Second)
+			storeDrive4Surface(t, m, test.spec, base)
+			exec := execOnlySeconds(t, m, test.spec, test.inFlight, base)
+			assert.InDelta(t, test.wantExec, exec, 1e-9, "%s c%d execution is drive-4's", test.spec.engine, test.inFlight+1)
 		}
-		assert.InDelta(t, drive4OllamaC4P50/100, p50Error(prices, drive4OllamaC4Walls), slack,
-			"the replay reproduces drive-4's ollama c4 p50")
 	})
 
-	t.Run("ollama c8 reproduces +205.92% at k=5", func(t *testing.T) {
-		m := NewManager(NewCodec(nopRW{}), time.Second)
-		storeDrive4Surface(t, m, drive4Ollama, base)
-		prices := priceRows(t, m, drive4Ollama, 7, 2, base)
-		exec := execOnlySeconds(t, m, drive4Ollama, 7, base)
-
-		assert.InDelta(t, 1.060, exec, 1e-9, "the replay execution is drive-4's τ (6.360 vs the reported 6.363 flat price)")
-		for _, p := range prices {
-			assert.InDelta(t, 6.0*exec, p, 1e-9, "k=5 prices every overflow row at the deepest position — drive 4's failure")
-		}
-		assert.InDelta(t, drive4OllamaC8P50/100, p50Error(prices, drive4OllamaC8Walls), slack,
-			"the replay reproduces drive-4's ollama c8 p50")
-	})
-
-	t.Run("llama c4 reproduces −0.74% at k=0", func(t *testing.T) {
+	// Structural arms R2A-20 keeps unchanged in spirit.
+	//
+	// llama c4 (I=3 within F=4): k=0 — every row prices the execution alone,
+	// byte-identical to the no-wait price.
+	t.Run("llama c4 k=0 rows stay byte-identical", func(t *testing.T) {
 		m := NewManager(NewCodec(nopRW{}), time.Second)
 		storeDrive4Surface(t, m, drive4Llama, base)
-		prices := priceRows(t, m, drive4Llama, 3, 4, base)
 		exec := execOnlySeconds(t, m, drive4Llama, 3, base)
-
-		for _, p := range prices {
-			assert.InDelta(t, exec, p, 1e-12, "I=3 within F=4 earns no wait — the k=0 rows price the execution alone")
+		prices := priceRows(t, m, drive4Llama, 3, 4, base)
+		for i, p := range prices {
+			assert.InDelta(t, exec, p, 1e-12, "row %d: I=3 within F=4 earns no wait", i)
 		}
-		assert.InDelta(t, drive4LlamaC4P50/100, p50Error(prices, drive4LlamaC4Walls), slack,
-			"the replay reproduces drive-4's llama c4 p50")
 	})
 
-	t.Run("llama c8 reproduces +298.68% at k=3", func(t *testing.T) {
-		m := NewManager(NewCodec(nopRW{}), time.Second)
-		storeDrive4Surface(t, m, drive4Llama, base)
-		prices := priceRows(t, m, drive4Llama, 7, 4, base)
-		exec := execOnlySeconds(t, m, drive4Llama, 7, base)
-
-		assert.InDelta(t, 1.443, exec, 1e-9, "the replay execution is drive-4's τ (5.772 vs the reported 5.771 wave-1 price)")
-		for _, p := range prices {
-			assert.InDelta(t, 4.0*exec, p, 1e-9, "k=3 prices wave 1 — which waited zero — at the deepest position")
-		}
-		assert.InDelta(t, drive4LlamaC8P50/100, p50Error(prices, drive4LlamaC8Walls), slack,
-			"the replay reproduces drive-4's llama c8 p50")
-	})
-
-	t.Run("vllm never waits at 32 slots", func(t *testing.T) {
+	// vLLM (32 stated slots): the wait never fires at c4 or c8 — the price is
+	// the execution alone, so the clamped multiplier (R2A-17, validated live at
+	// vLLM +0.58%) is untouched by the wait term.
+	t.Run("vllm wait never fires at 32 slots", func(t *testing.T) {
 		m := NewManager(NewCodec(nopRW{}), time.Second)
 		storeDrive4Surface(t, m, drive4VLLM, base)
-		c4 := priceRows(t, m, drive4VLLM, 3, 32, base)
-		c8 := priceRows(t, m, drive4VLLM, 7, 32, base)
-		execC4 := execOnlySeconds(t, m, drive4VLLM, 3, base)
-		execC8 := execOnlySeconds(t, m, drive4VLLM, 7, base)
-
-		for _, p := range c4 {
-			assert.InDelta(t, execC4, p, 1e-12, "32 stated slots never overflow at c4")
+		assert.Equal(t, 1.0, expectedJoinerWaitFactor(3, 32), "I=3 within 32 slots: no wait")
+		assert.Equal(t, 1.0, expectedJoinerWaitFactor(7, 32), "I=7 within 32 slots: no wait")
+		for _, inFlight := range []int{3, 7} {
+			exec := execOnlySeconds(t, m, drive4VLLM, inFlight, base)
+			prices := priceRows(t, m, drive4VLLM, inFlight, 32, base)
+			for i, p := range prices {
+				assert.InDelta(t, exec, p, 1e-12, "c%d row %d: 32 stated slots never overflow", inFlight+1, i)
+			}
 		}
-		for _, p := range c8 {
-			assert.InDelta(t, execC8, p, 1e-12, "32 stated slots never overflow at c8")
-		}
-		assert.InDelta(t, 3.880, execC8, 1e-9, "the replay execution is drive-4's reported 3.88 s c8 price")
-		assert.InDelta(t, drive4VLLMC4P50/100, p50Error(c4, drive4VLLMC4Walls), slack,
-			"the replay reproduces drive-4's vLLM c4 p50")
-		assert.InDelta(t, drive4VLLMC8P50/100, p50Error(c8, drive4VLLMC8Walls), slack,
-			"the replay reproduces drive-4's vLLM c8 p50")
-		assert.InDelta(t, drive4VLLMAllP50/100, p50Error(append(c4, c8...), append(drive4VLLMC4Walls, drive4VLLMC8Walls...)), slack,
-			"the replay reproduces drive-4's combined vLLM p50")
 	})
 }
 

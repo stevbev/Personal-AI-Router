@@ -418,14 +418,14 @@ func (m *Manager) rankModelOwnersLocked(engine, model string, live []modelOwner,
 		// adds the new request's own +1); the proxy layers its reservations on
 		// top at dispatch. Unstated reads as no known contention.
 		//
-		// R2A-10/R2A-16: expectedConcurrency is InFlightEngine alone — proxy
+		// R2A-10/R2A-20: expectedConcurrency is InFlightEngine alone — proxy
 		// state never crosses the wire — and the admission wait rides this same
 		// value. When the owner states free slots and this in-flight load
-		// overflows them, the priced seconds come back as execution × (1 + k),
-		// k = in-flight − free slots: the wait for a slot release priced in
-		// wave quanta of the request's own execution and added on top of it,
-		// never folded into the execution term. Unstated slots or no overflow
-		// price exactly the execution.
+		// overflows them, the priced seconds come back as execution × the
+		// expected-joiner wait factor — the mean FIFO wave wait over the I+1
+		// competitors, bounded above by the old k·τ worst case — added on top
+		// of the execution term, never folded into it. Unstated slots or no
+		// overflow price exactly the execution.
 		expectedConcurrency := 0
 		if o.row.InFlightEngine != nil {
 			expectedConcurrency = *o.row.InFlightEngine

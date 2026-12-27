@@ -527,26 +527,23 @@ func storeOllamaShapeSurface(t *testing.T, manager *Manager, seenAt time.Time) {
 	add(3, schedulerwire.Observation{Bucket: 5, WallMs: 30_400, TTFBMs: 24_800, PromptTokens: 400, OutputTokens: 400})
 }
 
-// TestPredictedSeconds_PricesAdmissionWaitInWaveQuanta is ruling R2A-16 on
+// TestPredictedSeconds_PricesAdmissionWaitInWaveQuanta is ruling R2A-20 on
 // the ollama-shaped surface: when the in-flight load exceeds the stated free
-// capacity, PAIR's own admission control makes the request wait for a slot
-// release, and the wait is priced in the drive's measured quantum — one full
-// execution (prefill + decode at the request's own concurrency) per position
-// past free capacity. Drive 3's actuals rose in ~1.04 s waves whose period
-// was exactly the request's own priced time; the flat 1.18 s prediction
-// missed them by up to −71.7%.
+// capacity, the joining request pays the EXPECTED wait of a competitor at an
+// unknown queue position — the mean of the FIFO wave waits the engine's
+// batched release produces — not the deepest position's k·τ worst case. The
+// wait is still priced in the drive's measured quantum (one full execution per
+// wave past the first): drive 4's actuals rose in ~1.04 s waves whose period
+// was exactly the request's own priced time, and this fixture's N-uniform
+// expectation matches those measured wave waits exactly.
 //
 // The fixture: 2 free slots, expectedConcurrency 3–7, fit from the real
-// intake. The "actual" analog is the deterministic admission drain R2A-16
-// states — the conservative envelope of the observed wave physics: a request
-// at position k past free capacity waits k unit-prices, one slot release per
-// quantum rather than the engine's batched releases. The fixture's samples
-// lie exactly on the curve, so predicted and actual agree exactly (the
-// fixture's stated tolerance is exact); the live-wave comparison — batched
-// releases drain faster — is derived in the task report. What the fixture
-// pins is the shape: the wait is an exact integer multiple of the execution
-// quantum, grows strictly with the overflow, and vanishes to exactly today's
-// estimate when the slots are unstated.
+// intake. The factor at each level is 1 + mean(⌈p/F⌉−1) over the I+1
+// simultaneous competitors — drive 4's wave physics read as FIFO, the
+// expectation that matches the measured means. What the fixture pins is the
+// shape: the wait grows strictly with the overflow, stays inside the old k·τ
+// ceiling, and vanishes to exactly today's estimate at the boundary and when
+// the slots are unstated.
 func TestPredictedSeconds_PricesAdmissionWaitInWaveQuanta(t *testing.T) {
 	manager := NewManager(NewCodec(nopRW{}), time.Second)
 	base := time.Unix(1_700_000_000, 0)
@@ -559,22 +556,24 @@ func TestPredictedSeconds_PricesAdmissionWaitInWaveQuanta(t *testing.T) {
 	twoFree := 2
 	// Hand-computed per concurrency (prefill 400/200 = 2.000 s; decode
 	// 400/(100/multiplier); the curve anchors are (x=0, 1.0), (1, 1.1),
-	// (3, 1.25), (4, 1.4) at x = c − 1, clamped past x = 4; k = I − 2):
+	// (3, 1.25), (4, 1.4) at x = c − 1, clamped past x = 4; F=2 stated, so
+	// the wait is R2A-20's expected-joiner factor 1 + mean(⌈p/2⌉−1) over the
+	// I+1 simultaneous competitors — NOT R2A-16's k = I−2:
 	//
-	//	c=4 (I=3): m=1.25 ⇒ exec  7.000; k=1 ⇒ wait  7.000 ⇒ 14.000
-	//	c=5 (I=4): m=1.40 ⇒ exec  7.600; k=2 ⇒ wait 15.200 ⇒ 22.800
-	//	c=6 (I=5): m=1.40 (clamped) ⇒ exec 7.600; k=3 ⇒ wait 22.800 ⇒ 30.400
-	//	c=7 (I=6): clamped ⇒ exec 7.600; k=4 ⇒ wait 30.400 ⇒ 38.000
-	//	c=8 (I=7): clamped ⇒ exec 7.600; k=5 ⇒ wait 38.000 ⇒ 45.600
+	//	c=4 (I=3): m=1.25 ⇒ exec  7.000; factor 1.5  ⇒ 10.500
+	//	c=5 (I=4): m=1.40 ⇒ exec  7.600; factor 1.8  ⇒ 13.680
+	//	c=6 (I=5): m=1.40 (clamped) ⇒ exec 7.600; factor 2.0   ⇒ 15.200
+	//	c=7 (I=6): clamped ⇒ exec 7.600; factor 16/7 ⇒ 17.371428…
+	//	c=8 (I=7): clamped ⇒ exec 7.600; factor 2.5  ⇒ 19.000
 	for _, test := range []struct {
 		expectedConcurrency int
 		want                float64
 	}{
-		{3, 14.000}, {4, 22.800}, {5, 30.400}, {6, 38.000}, {7, 45.600},
+		{3, 10.500}, {4, 13.680}, {5, 15.200}, {6, 7.600 * 16.0 / 7.0}, {7, 19.000},
 	} {
 		secs, ok := manager.predictedSecondsAt("llamacpp", "big.gguf", "uuid-a", test.expectedConcurrency, &twoFree, 400, 0, 400, base)
 		require.True(t, ok)
-		assert.InDelta(t, test.want, secs, 1e-9, "c=%d prices the admission wait in wave quanta", test.expectedConcurrency+1)
+		assert.InDelta(t, test.want, secs, 1e-9, "c=%d prices the expected-joiner admission wait", test.expectedConcurrency+1)
 	}
 
 	// The trigger boundary: at I=2 the in-flight load equals the free
@@ -593,19 +592,19 @@ func TestPredictedSeconds_PricesAdmissionWaitInWaveQuanta(t *testing.T) {
 }
 
 // TestPredictedSeconds_AddsWaitOnTopOfExecutionWithoutReInflating pins
-// R2A-16's no-double-count boundary: the decode term prices the request's
+// R2A-20's no-double-count boundary: the decode term prices the request's
 // execution window; the wait is charged BEFORE that window, on top of it.
 // The fixture's deep samples have walls of wait + prefill + decode (their
 // TTFB carries the slot wait, so the intake's decode fold stays pure
-// generation); priced back, they produce wait + execution — never wait +
-// (execution inflated again by the concurrency the wait queues behind).
+// generation); priced back, they produce factor × execution — never execution
+// inflated again by the concurrency the wait queues behind.
 func TestPredictedSeconds_AddsWaitOnTopOfExecutionWithoutReInflating(t *testing.T) {
 	manager := NewManager(NewCodec(nopRW{}), time.Second)
 	base := time.Unix(1_700_000_000, 0)
 	storeOllamaShapeSurface(t, manager, base)
 
 	// The same request priced twice at c=6: once joining five in-flight
-	// requests with one free slot (k=4 overflow), once with capacity for
+	// requests with one free slot (overflow), once with capacity for
 	// all of them (no wait).
 	oneFree, fiveFree := 1, 5
 	waited, ok := manager.predictedSecondsAt("llamacpp", "big.gguf", "uuid-a", 5, &oneFree, 400, 0, 400, base)
@@ -614,12 +613,13 @@ func TestPredictedSeconds_AddsWaitOnTopOfExecutionWithoutReInflating(t *testing.
 	require.True(t, ok)
 
 	// The roomy price is the execution alone: c=6 clamps to the bucket-5
-	// multiplier 1.4 ⇒ 2.000 + 5.600 = 7.600 s. The waited price adds
-	// exactly k=4 execution quanta on top — 7.600 + 4×7.600 = 38.000 —
-	// the decomposition (k+1) × execution, exact.
+	// multiplier 1.4 ⇒ 2.000 + 5.600 = 7.600 s. The waited price adds the
+	// expected-joiner factor on top: F=1 over the I+1=6 competitors waits
+	// {0,1,2,3,4,5}τ, mean 2.5τ, factor 3.5 ⇒ 7.600 × 3.5 = 26.600 — the
+	// decomposition factor × execution, exact.
 	assert.InDelta(t, 7.600, roomy, 1e-9, "the roomy price is the execution alone")
-	assert.InDelta(t, 38.000, waited, 1e-9, "the wait is k quanta of the execution, added on top")
-	assert.InDelta(t, 5.0*roomy, waited, 1e-9, "waited = (k+1) × execution: the split, never a re-inflated execution")
+	assert.InDelta(t, 26.600, waited, 1e-9, "the wait is the expected-joiner factor of the execution, added on top")
+	assert.InDelta(t, 3.5*roomy, waited, 1e-9, "waited = factor × execution: the split, never a re-inflated execution")
 }
 
 // TestPredictedSeconds_DegradesToTodayWithoutFitOrFacts pins the degradation
