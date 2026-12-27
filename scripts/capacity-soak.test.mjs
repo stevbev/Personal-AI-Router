@@ -267,7 +267,13 @@ test('a second run with unchanged state writes nothing new to the baseline and s
             ['baseline', 'capacity', 'snapshot'].map(kind => readKind(dir, kind).files).flat()
         ).sort()
     )
-    assert.deepEqual(readKind(dir, 'capacity').files.length, 1, 'one capacity day file')
+    // One capacity day file per UTC day the two runs actually touched: the
+    // runs themselves can straddle midnight (a 23:59:59 run followed by a
+    // 00:00:01 rerun), and deriving the expectation from the recorded rows
+    // is what makes that a passing day change rather than a flake.
+    const capacityDays = new Set(second.capacity.rows.map(row => isoDay(row.capturedAt)))
+    assert.equal(readKind(dir, 'capacity').files.length, capacityDays.size,
+        'one capacity day file per UTC day the runs wrote one')
 })
 
 test('advancing the state re-reads the window', async t => {
