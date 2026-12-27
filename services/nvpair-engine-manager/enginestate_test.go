@@ -875,10 +875,10 @@ func TestReadVLLMCapacity_UnreadableInventoryLeavesRowsNil(t *testing.T) {
 
 // LM Studio is managed in command mode: st.proc stays nil and argv is off
 // the table, so every fact comes from the engine's own HTTP surface. The
-// recorded shape (the manifest's key field + the loaded_instances residency
-// filter — see enginestate_lmstudio.go's provenance record) states a
-// model's name and residency and nothing else, so the rows carry Name and
-// Loaded while every capacity fact stays unknown, never zero. Name+loaded
+// live-captured shape (see enginestate_lmstudio.go's provenance record) can
+// state a row's capacity facts, but a row that states none keeps them
+// unknown, never zero: this fixture's instance config is empty and no row
+// carries a max_context_length, so every capacity fact stays nil. Name+loaded
 // rows are the full R-B coverage: a row is the ownership claim.
 func TestReadLMStudioCapacity_BuildsRowsFromNativeAPI(t *testing.T) {
 	ex := llamaTestExecutor(t, "lmstudio")
@@ -892,20 +892,20 @@ func TestReadLMStudioCapacity_BuildsRowsFromNativeAPI(t *testing.T) {
 
 	sample, err := ex.readEngineCapacity(context.Background(), "lmstudio", 1235, false)
 	require.NoError(t, err)
-	// The recorded shape states no capacity fact, so no counter is reported.
-	requireUnknown(t, "SlotsTotal (the recorded shape states no parallel)", sample.SlotsTotal)
-	requireUnknown(t, "SlotsInUse (the recorded shape states no usage)", sample.SlotsInUse)
-	requireUnknown(t, "QueueLength (the recorded shape states no queue)", sample.QueueLength)
+	// This fixture states no capacity fact, so no counter is reported.
+	requireUnknown(t, "SlotsTotal (the fixture states no parallel)", sample.SlotsTotal)
+	requireUnknown(t, "SlotsInUse (the fixture states no usage)", sample.SlotsInUse)
+	requireUnknown(t, "QueueLength (the fixture states no queue)", sample.QueueLength)
 	requireUnknown(t, "ContextPool", sample.ContextPool)
 	requireUnknown(t, "ContextPerSlot", sample.ContextPerSlot)
 
 	require.Len(t, sample.Models, 2, "every listed model carries a row: the row is the ownership claim")
 	warm := sample.Models["qwen3-4b"]
-	require.True(t, warm.Loaded, "a nonempty loaded_instances is the recorded residency fact")
+	require.True(t, warm.Loaded, "a nonempty loaded_instances is the residency fact")
 	require.Nil(t, warm.Downloaded, "the LM Studio reader never sees a download state")
-	requireUnknown(t, "Models[qwen3-4b].SlotsShare (the recorded shape states none)", warm.SlotsShare)
-	requireUnknown(t, "Models[qwen3-4b].ContextPerSlot (the recorded shape states none)", warm.ContextPerSlot)
-	requireUnknown(t, "Models[qwen3-4b].InFlightEngine (the recorded shape states none)", warm.InFlightEngine)
+	requireUnknown(t, "Models[qwen3-4b].SlotsShare (the fixture states none)", warm.SlotsShare)
+	requireUnknown(t, "Models[qwen3-4b].ContextPerSlot (the fixture states none)", warm.ContextPerSlot)
+	requireUnknown(t, "Models[qwen3-4b].InFlightEngine (the fixture states none)", warm.InFlightEngine)
 
 	cold := sample.Models["llama3.2-1b"]
 	require.False(t, cold.Loaded, "an empty loaded_instances is not resident")
@@ -968,6 +968,151 @@ func TestReadLMStudioCapacity_UnnameableRowsLeaveModelsNil(t *testing.T) {
 			sample, err := ex.readEngineCapacity(context.Background(), "lmstudio", 1235, false)
 			require.NoError(t, err)
 			require.Nil(t, sample.Models, "zero nameable rows stay nil, never the serves-nothing []")
+		})
+	}
+}
+
+// The captured MLX row (the 2026-12-25 hub live capture): a loaded instance
+// states the config it loaded the model with, and the row states its static
+// ceiling. The instance's figures are the row's — slots 4 from the single
+// instance's config.parallel, context 8192 from its config.context_length,
+// which wins over the row's own max_context_length ceiling.
+func TestReadLMStudioCapacity_LoadedInstanceStatesSlotsAndContext(t *testing.T) {
+	ex := llamaTestExecutor(t, "lmstudio")
+	markRunning(t, ex, "lmstudio", nil) // command mode: no process handle, no argv
+	ex.client = capacityTransport(t, map[string]capacityRoute{
+		"/api/v1/models": ok(`{"models":[` +
+			`{"key":"qwen3-4b","type":"llm","max_context_length":32768,` +
+			`"loaded_instances":[{"id":"qwen3-4b","engine":"mlx-llm",` +
+			`"config":{"context_length":8192,"parallel":4}}]}` +
+			`]}`),
+	}, nil)
+
+	sample, err := ex.readEngineCapacity(context.Background(), "lmstudio", 1235, false)
+	require.NoError(t, err)
+	require.Len(t, sample.Models, 1, "the listed model carries its row")
+	row := sample.Models["qwen3-4b"]
+	require.True(t, row.Loaded, "a nonempty loaded_instances is the residency fact")
+	requireReported(t, "Models[qwen3-4b].SlotsShare (the single instance's config.parallel)", row.SlotsShare, 4)
+	requireReported(t, "Models[qwen3-4b].ContextPerSlot (the instance's config.context_length over the row ceiling)", row.ContextPerSlot, 8192)
+	require.Nil(t, row.Downloaded, "the LM Studio reader never sees a download state")
+	require.Empty(t, row.SlotsSource, "LM Studio states no slot-source tag: its only slot source is the engine")
+	// The captured surface states no process-wide fact, and the real build
+	// states no queue field: every engine-level counter stays unknown.
+	requireUnknown(t, "SlotsTotal", sample.SlotsTotal)
+	requireUnknown(t, "SlotsInUse", sample.SlotsInUse)
+	requireUnknown(t, "QueueLength (the real build states no queue field)", sample.QueueLength)
+	requireUnknown(t, "ContextPool", sample.ContextPool)
+	requireUnknown(t, "ContextPerSlot", sample.ContextPerSlot)
+}
+
+// An unloaded row still publishes the context the row itself states: its
+// max_context_length is the static ceiling, while slots stay absent — a
+// model nothing loaded has no instance config to state them from.
+func TestReadLMStudioCapacity_UnloadedRowCarriesStaticContext(t *testing.T) {
+	ex := llamaTestExecutor(t, "lmstudio")
+	markRunning(t, ex, "lmstudio", nil)
+	ex.client = capacityTransport(t, map[string]capacityRoute{
+		"/api/v1/models": ok(`{"models":[` +
+			`{"key":"llama3.2-1b","type":"llm","max_context_length":2048,"loaded_instances":[]}` +
+			`]}`),
+	}, nil)
+
+	sample, err := ex.readEngineCapacity(context.Background(), "lmstudio", 1235, false)
+	require.NoError(t, err)
+	require.Len(t, sample.Models, 1, "the listed model carries its row")
+	row := sample.Models["llama3.2-1b"]
+	require.False(t, row.Loaded, "an empty loaded_instances is not resident")
+	requireReported(t, "Models[llama3.2-1b].ContextPerSlot (the row's static ceiling)", row.ContextPerSlot, 2048)
+	requireUnknown(t, "Models[llama3.2-1b].SlotsShare (no instance states them)", row.SlotsShare)
+	require.Empty(t, row.SlotsSource, "an unstated row carries no source tag")
+}
+
+// R64's multi-instance rule: with more than one loaded instance the slots
+// stay absent — PAIR never sums engine facts across instances — while the
+// row stays loaded and the context comes from the FIRST instance.
+func TestReadLMStudioCapacity_MultipleInstancesStateNoSlots(t *testing.T) {
+	ex := llamaTestExecutor(t, "lmstudio")
+	markRunning(t, ex, "lmstudio", nil)
+	ex.client = capacityTransport(t, map[string]capacityRoute{
+		"/api/v1/models": ok(`{"models":[` +
+			`{"key":"qwen3-4b","type":"llm","max_context_length":32768,"loaded_instances":[` +
+			`{"id":"qwen3-4b","engine":"mlx-llm","config":{"context_length":4096,"parallel":2}},` +
+			`{"id":"qwen3-4b","engine":"mlx-llm","config":{"context_length":8192,"parallel":4}}` +
+			`]}` +
+			`]}`),
+	}, nil)
+
+	sample, err := ex.readEngineCapacity(context.Background(), "lmstudio", 1235, false)
+	require.NoError(t, err)
+	require.Len(t, sample.Models, 1)
+	row := sample.Models["qwen3-4b"]
+	require.True(t, row.Loaded, "loaded instances keep the row loaded")
+	requireUnknown(t, "Models[qwen3-4b].SlotsShare (instances != 1 states no slots)", row.SlotsShare)
+	requireReported(t, "Models[qwen3-4b].ContextPerSlot (the first instance's config)", row.ContextPerSlot, 4096)
+	require.Empty(t, row.SlotsSource, "an unstated row carries no source tag")
+}
+
+// The per-row hostility doctrine on the captured fields: a missing or
+// wrong-typed config drops just that fact — the row still publishes, loaded,
+// with whatever it does state — and a row that states no context anywhere
+// stays nil rather than zero.
+func TestReadLMStudioCapacity_MissingOrWrongTypedConfigDropsJustTheFacts(t *testing.T) {
+	cases := []struct {
+		name        string
+		body        string
+		loaded      bool
+		wantContext *int
+	}{
+		{
+			name: "an instance without config drops only its facts",
+			body: `{"models":[{"key":"qwen3-4b","type":"llm","max_context_length":32768,` +
+				`"loaded_instances":[{"id":"qwen3-4b","engine":"mlx-llm"}]}]}`,
+			loaded:      true,
+			wantContext: intPtr(32768), // the row's stated ceiling still publishes
+		},
+		{
+			name: "a wrong-typed config drops only its facts",
+			body: `{"models":[{"key":"qwen3-4b","type":"llm","max_context_length":32768,` +
+				`"loaded_instances":[{"id":"qwen3-4b","engine":"mlx-llm","config":"parallel-4"}]}]}`,
+			loaded:      true,
+			wantContext: intPtr(32768),
+		},
+		{
+			name: "a row that states no context anywhere stays nil",
+			body: `{"models":[{"key":"qwen3-4b","type":"llm",` +
+				`"loaded_instances":[{"id":"qwen3-4b","engine":"mlx-llm"}]}]}`,
+			loaded:      true,
+			wantContext: nil,
+		},
+		{
+			name: "a wrong-typed max_context_length states no context",
+			body: `{"models":[{"key":"qwen3-4b","type":"llm","max_context_length":"big",` +
+				`"loaded_instances":[]}]}`,
+			loaded:      false,
+			wantContext: nil,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ex := llamaTestExecutor(t, "lmstudio")
+			markRunning(t, ex, "lmstudio", nil)
+			ex.client = capacityTransport(t, map[string]capacityRoute{
+				"/api/v1/models": ok(tc.body),
+			}, nil)
+
+			sample, err := ex.readEngineCapacity(context.Background(), "lmstudio", 1235, false)
+			require.NoError(t, err, "a dropped fact never fails the row or the sweep")
+			require.Len(t, sample.Models, 1, "the row still publishes: a bad field drops the fact, not the row")
+			row := sample.Models["qwen3-4b"]
+			require.Equal(t, tc.loaded, row.Loaded, "residency still comes from the array's nonemptiness")
+			if tc.wantContext == nil {
+				requireUnknown(t, "Models[qwen3-4b].ContextPerSlot (nothing stated a usable context)", row.ContextPerSlot)
+			} else {
+				requireReported(t, "Models[qwen3-4b].ContextPerSlot", row.ContextPerSlot, *tc.wantContext)
+			}
+			requireUnknown(t, "Models[qwen3-4b].SlotsShare (no single instance states them)", row.SlotsShare)
+			require.Empty(t, row.SlotsSource, "an unstated row carries no source tag")
 		})
 	}
 }
@@ -1733,11 +1878,12 @@ func TestReadEngineCapacity_ReadsTheFakeEngineServingItsRecordedRouterShape(t *t
 // same end-to-end proof the llama.cpp reader has: reader and fake must agree
 // over real HTTP and the real readEngineCapacity dispatch, not merely with
 // each other through a route table. The fake's DEFAULT /api/v1/models
-// handler renders the repo's recorded shape (key + loaded_instances) from
-// its model registry, so the test paints that registry through the same
-// test-control routes the model-listing tests use — no invented capacity
-// fields — and the reader must see exactly what the registry knowledge
-// records: rows named and loaded-or-not, every capacity fact unknown.
+// handler renders the LIVE-CAPTURED shape (key, type, max_context_length,
+// and loaded_instances entries with the engine kind and its config) from
+// its model registry — see testdata/fakeengine/main.go — so the test pins
+// that the capture's spellings survive the trip and the reader decodes
+// slots from the single instance's config and context from the instance
+// first, then the row's static ceiling.
 func TestReadEngineCapacity_ReadsTheFakeEngineServingItsLMStudioCapacityShape(t *testing.T) {
 	m := testEngineManifest(fakeEngineBin)
 	m.Engine = "lmstudio"
@@ -1749,11 +1895,15 @@ func TestReadEngineCapacity_ReadsTheFakeEngineServingItsLMStudioCapacityShape(t 
 	paintFakeModelRegistry(t, ex, "lmstudio", []string{"gemma-3-4b"}, []string{"llama3.2:1b"})
 	st := engineStatusPort(t, ex, "lmstudio")
 
-	// The fake's answer, verbatim: the recorded shape and nothing else.
+	// The fake's answer, verbatim: the captured shape and nothing the
+	// capture never stated — no queue field anywhere.
 	code, body := getFromFake(t, ex, "lmstudio", "/api/v1/models")
 	require.Equal(t, http.StatusOK, code, "GET /api/v1/models")
-	require.Contains(t, body, `"key"`, "the recorded shape names rows by key: %s", body)
-	require.Contains(t, body, `"loaded_instances"`, "the recorded shape states residency by loaded_instances: %s", body)
+	require.Contains(t, body, `"key"`, "the captured shape names rows by key: %s", body)
+	require.Contains(t, body, `"loaded_instances"`, "the captured shape states residency by loaded_instances: %s", body)
+	require.Contains(t, body, `"max_context_length"`, "the captured rows state the static ceiling: %s", body)
+	require.Contains(t, body, `"mlx-llm"`, "the captured instances state the engine kind: %s", body)
+	require.NotContains(t, body, "queue", "the real build states no queue field: %s", body)
 
 	sample, err := ex.readEngineCapacity(context.Background(), "lmstudio", st.Port, false)
 	require.NoError(t, err)
@@ -1761,16 +1911,20 @@ func TestReadEngineCapacity_ReadsTheFakeEngineServingItsLMStudioCapacityShape(t 
 	warm := sample.Models["llama3.2:1b"]
 	require.True(t, warm.Loaded, "the resident model's loaded_instances is nonempty")
 	require.Nil(t, warm.Downloaded, "the reader never sees a download state")
+	requireReported(t, "Models[llama3.2:1b].SlotsShare (the single instance's config.parallel)", warm.SlotsShare, 4)
+	requireReported(t, "Models[llama3.2:1b].ContextPerSlot (the instance's config.context_length)", warm.ContextPerSlot, 8192)
 	cold := sample.Models["gemma-3-4b"]
 	require.False(t, cold.Loaded, "a registered model with no instance is not resident")
-	// The recorded shape states no capacity fact: every figure stays unknown.
+	requireReported(t, "Models[gemma-3-4b].ContextPerSlot (the row's static ceiling)", cold.ContextPerSlot, 32768)
+	requireUnknown(t, "Models[gemma-3-4b].SlotsShare (no instance states them)", cold.SlotsShare)
+	// The captured surface states no process-wide fact, and this reader tags
+	// no slot source: LM Studio's only slot source is the engine.
 	requireUnknown(t, "SlotsTotal", sample.SlotsTotal)
 	requireUnknown(t, "SlotsInUse", sample.SlotsInUse)
-	requireUnknown(t, "QueueLength", sample.QueueLength)
+	requireUnknown(t, "QueueLength (the real build states no queue field)", sample.QueueLength)
 	for name, row := range sample.Models {
-		requireUnknown(t, "Models["+name+"].SlotsShare", row.SlotsShare)
-		requireUnknown(t, "Models["+name+"].ContextPerSlot", row.ContextPerSlot)
-		requireUnknown(t, "Models["+name+"].InFlightEngine", row.InFlightEngine)
+		requireUnknown(t, "Models["+name+"].InFlightEngine (no usage surface is read)", row.InFlightEngine)
+		require.Empty(t, row.SlotsSource, "this reader states no slot source: LM Studio's only slot source is the engine")
 	}
 }
 

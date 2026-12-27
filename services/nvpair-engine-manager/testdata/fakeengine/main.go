@@ -77,6 +77,21 @@ const (
 	ollamaFakeDigest        = "4ff64a7f502a08b7616edb8ca0a79eb1853fc363d842b7df4b46915d11a3fb09"
 )
 
+// The fake's LM Studio surface renders the shape live-captured from LM
+// Studio on the hub (2026-12-25): rows carry key, type, max_context_length,
+// and a loaded_instances array whose entries state the engine kind that
+// loaded the model and the config it loaded it with — context_length and
+// parallel on the running MLX model in the capture. The real build states
+// no queue field anywhere, and the fake states none either. The capacity
+// reader's decode is pinned to this capture (enginestate_lmstudio.go). The
+// values are stand-ins; the shape is the captured fact.
+const (
+	lmStudioFakeMaxContextLength = 32768 // the captured rows' max_context_length
+	lmStudioFakeInstanceContext  = 8192  // the captured instance's config.context_length
+	lmStudioFakeParallel         = 4     // the captured instance's config.parallel
+	lmStudioFakeEngineKind       = "mlx-llm"
+)
+
 // ollamaFakeDetails is the details object the capture carries on both
 // surfaces. The /api/ps variant leaves out context_length, embedding_length
 // and runner: the ps row states context_length and runner at its top level
@@ -754,16 +769,29 @@ func main() {
 	// LM Studio native REST v1 models API: /api/v1/models lists every model with
 	// a loaded_instances array, so the loaded_models nonempty-array row filter
 	// has something to match on. This is also the LM Studio capacity reader's
-	// surface: the recorded shape (key + loaded_instances) is all it decodes.
+	// surface: the fake renders the LIVE-CAPTURED shape (the lmStudioFake*
+	// constants above), and the reader's decode is pinned to that capture.
 	mux.HandleFunc("/api/v1/models", func(w http.ResponseWriter, r *http.Request) {
 		modelsMu.Lock()
 		data := make([]map[string]any, 0, len(models))
 		for n := range models {
 			instances := []any{}
 			if loaded[n] {
-				instances = []any{map[string]any{"id": n, "config": map[string]any{}}}
+				instances = []any{map[string]any{
+					"id":     n,
+					"engine": lmStudioFakeEngineKind,
+					"config": map[string]any{
+						"context_length": lmStudioFakeInstanceContext,
+						"parallel":       lmStudioFakeParallel,
+					},
+				}}
 			}
-			data = append(data, map[string]any{"key": n, "type": "llm", "loaded_instances": instances})
+			data = append(data, map[string]any{
+				"key":                n,
+				"type":               "llm",
+				"max_context_length": lmStudioFakeMaxContextLength,
+				"loaded_instances":   instances,
+			})
 		}
 		modelsMu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
