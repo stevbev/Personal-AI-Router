@@ -451,6 +451,13 @@ type Proxy struct {
 	// input.
 	ttfbEmas map[dispatchPair]ttfbEma
 
+	// externalLoads is §6.7's external-load detector state, keyed by
+	// (engine, node) — aggregates only, never per-request data (see
+	// externalload.go). The sweep that writes it rides the ledger reap tick,
+	// and the only reader is the routing/diagnostics dump: the verdict feeds
+	// no dispatch decision in this block.
+	externalLoads map[externalNodeKey]*externalLoadEntry
+
 	// pairTouch stamps the last time each dispatch key's ledgers were
 	// written — a dispatch counted against it (notePairDispatchLocked) or a
 	// TTFB sample recorded for it (notePairTtfb). reapLedgers reads it to
@@ -3484,9 +3491,14 @@ var ledgerIdleTTL = time.Hour
 // rotates out — and neither modelReservations nor priorityReservations is
 // touched: the reaper owns the measurement ledgers only.
 //
-// It is pure map surgery under priorityMu and never dials an engine, so
-// reaping can never wake a sleeping one.
+// §6.7's external-load sweep rides this tick too (externalload.go): it reads
+// discovery before priorityMu is taken, because the ledger lock is never held
+// across a read of another component's state.
+//
+// It is map surgery under priorityMu and never dials an engine, so reaping
+// can never wake a sleeping one.
 func (p *Proxy) reapLedgers(now time.Time) {
+	p.sweepExternalLoad(now)
 	p.priorityMu.Lock()
 	defer p.priorityMu.Unlock()
 	for key, count := range p.pairInFlight {

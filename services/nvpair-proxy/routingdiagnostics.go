@@ -66,6 +66,25 @@ type routingDiagnosticsResult struct {
 	Generation uint64                  `json:"generation"`
 	AppliedAt  time.Time               `json:"appliedAt"`
 	Engines    []engineRoutingSnapshot `json:"engines"`
+
+	// ExternalLoad is §6.7's operator-visible aggregate: per "<engine>/<node>",
+	// the external-load detector's last-swept verdict and figures (see
+	// externalload.go). Aggregates only — the keying tuple and two numbers; no
+	// model, no request identity, no content. Advisory: it feeds no dispatch
+	// decision, and the dump is its only reader.
+	ExternalLoad map[string]externalLoadRow `json:"externalLoad"`
+}
+
+// externalLoadRow is one "<engine>/<node>" cell of the externalLoad section:
+// the two figures the detector measured and the verdict they earned. Both
+// numbers are zero when their input was absent — the verdict is the honesty
+// carrier for them, "unknown" meaning the figures are not backed by both
+// inputs. The field set is the privacy pin's shape: anything else joining it
+// fails TestExternalLoad_AggregatesNeverCarryRequestIdentity.
+type externalLoadRow struct {
+	DivergenceTtfbPct float64 `json:"divergenceTtfbPct"`
+	InFlightGapMean   float64 `json:"inFlightGapMean"`
+	Verdict           string  `json:"verdict"`
 }
 
 // engineRoutingSnapshot is one facade's view: the order it will dispatch in,
@@ -173,6 +192,16 @@ func (p *Proxy) routingDiagnostics(now time.Time) routingDiagnosticsResult {
 		modelResByEngine[res.key.Engine] = append(modelResByEngine[res.key.Engine],
 			nodeModelCount{NodeID: res.nodeID, Model: res.key.Model, Count: count})
 	}
+	// §6.7's verdicts, copied out as the dump's only read of the store: the
+	// sweep owns the numbers, this only renders them, keyed "<engine>/<node>".
+	externalLoad := make(map[string]externalLoadRow, len(p.externalLoads))
+	for key, entry := range p.externalLoads {
+		externalLoad[key.engine+"/"+key.nodeID] = externalLoadRow{
+			DivergenceTtfbPct: entry.divergencePct,
+			InFlightGapMean:   entry.gapMean,
+			Verdict:           entry.verdict,
+		}
+	}
 	p.priorityMu.RUnlock()
 	for _, rows := range peaksByEngine {
 		slices.SortFunc(rows, func(a, b observedPeakRow) int {
@@ -230,6 +259,7 @@ func (p *Proxy) routingDiagnostics(now time.Time) routingDiagnosticsResult {
 			ObservedPeak:      peaksByEngine[f.profile.Name],
 		})
 	}
+	result.ExternalLoad = externalLoad
 	return result
 }
 
