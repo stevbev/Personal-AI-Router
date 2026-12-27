@@ -892,3 +892,233 @@ guess. The conversation is about the prediction model: the linear single-
 coefficient contention term has no slot-wait component (ollama's under-prediction
 at its 2-slot ceiling) and is extrapolated past its fitted bucket range (vLLM's
 over-prediction at c=8). Block two stays stopped pending that conversation.
+
+## Checkpoint 2 re-run record (drive 4)
+
+Task 14's R2A-16 admission-wait term and R2A-17 no-extrapolation clamped bucket
+pricing (`90d1f3bf`) reached the acceptance stage: CP2 DRIVE 4, run 2026-12-27
+~19:15–20:07 UTC after a rebuild-and-reswap onto `90d1f3bf`. Same arcturus hub,
+same ladders, same R2A-14 bar — but the model changed on both failure axes
+drive 3 exposed: waits are now priced (R2A-16) and contention is no longer
+extrapolated past the fitted range (R2A-17). This record is that drive. Full
+evidence — swap pids, the grader mirror and its fixture verification, the
+surface reconstruction and its 42/42 gates, raw ladder NDJSON
+(`cp2drive4-filler/fill2/graded.ndjson`), capacity rows, drop logs, per-row
+traces, the 20:07 UTC tick: `task-10-report.md` §12.
+
+**Verdict: PRIMARY fails on llama.cpp (+0.662) and ollama (+0.907); vLLM passes
+(+0.006). Fourth data point — STOP; requester re-disposition required; no drive
+5 exists until they rule.** The failure mode changed again, and this time it is
+precisely localized: engagement is proven (the wait term fires on every overflow
+row — ollama's error flipped sign from drive 3's −0.526 to +0.907) and the clamp
+works (vLLM c8 went from +0.432 to −0.004 purely from the clamped multiplier).
+What fails is R2A-16's wait-MAGNITUDE envelope under batched release: the model
+prices every overflow request at k = I − F quanta, but the engine releases the
+ladder's simultaneous burst in waves — wave 1 waits ZERO quanta and is priced
+at k. The next architecture-conversation target is the wait envelope, not the
+decode curve.
+
+### Setup (evidence in the report)
+
+Rebuilt 13 binaries + manifest at `90d1f3bf` (sourceFingerprint `075716d9cb9c…`),
+`npm run build:modular-binaries`, exit 0, clean tree; backup
+`cli-bin-pre-cp2drive4` taken before the build. Old broker 50434 (the
+`4be67b00` drive-3 build) stopped via SIGTERM; `broker-err7` shows the orderly
+shutdown (12:13:07 MST, all workers, no survivors). New broker 66486 up on the
+established FIFO wiring; RPC-out kept at `broker-out7` (pre-swap contents backed
+up to `broker-out7.pre-drive4`), stderr → `broker-err8`. Verified: exactly ONE
+broker; 10/10 workers; `/v1/models` ×4 → 200; llama-server / ollama / vllm all
+children of the NEW engine-manager 66490; `scheduler:get-status` over the FIFO.
+Recorder plist needed no repoint (it reads `broker-out7`, which the new broker
+keeps). LM Studio preflighted not-loaded, never fired (rows UNKNOWN). llama.cpp's
+model slept (idle 300 s) during the ~40-min pre-run wait and ollama's may have
+been keep-alive-evicted; both re-warmed by the driver's warmup (disclosed).
+
+### The grader: mirror, reconstruction, validation (the top hazard)
+
+The driver's embedded mirror grades the OLD linear model, so a stale grader
+would have voided the drive. Before any grading: `mirror4.mjs` — an exact port
+of `observations.go` @ `90d1f3bf` (`fitObservationEstimate`, `estimateSoloRate`,
+`estimateContention`, `contentionMultiplier` with the R2A-17 clamp,
+`predictedSecondsLocked` with the R2A-16 wait and staleness-last composition) —
+was verified against the Go fixtures to 1e-9: **34/34 arms pass** (clamp 6.600
+strictly below the linear 7.400; wave quanta 14.0/22.8/30.4/38.0/45.6; no-wait
+boundaries 6.7/7.6; gate-off 6.0; spec formula 6.2; staleness 6.200/6.975/7.750/
+unknown; both degradation arms). The status surface's `contention` field was
+read only as the diagnostic slope, never as the price. The driver itself ran
+unchanged for data collection; its old `predicted` column is ignored (disclosed);
+grading is post-hoc.
+
+The scheduler's surface was then reconstructed from the raw records, mirroring
+`observation.go` (ledger claims at admission, releases at completion; per-record
+window [commit, completion); overlap-integral bucketing; intake exclusions in
+dropReason order; the non-reconstructible in-flight-disagreement exclusion taken
+from the broker's own drop log — 48 drops, all one reason, matched one-to-one,
+0 unmatched). Model A's admission-time claims reproduce the recorded surfaces
+exactly for ollama and vLLM; for llama.cpp c8 wave 1 they mislabel 2 records per
+pass (the true ledger did not count engine-queued wave-2 requests during wave 1's
+decode windows — the claim timing for engine-queued requests is not derivable
+from client records; disclosed as a mechanism gap). Labels were resolved against
+the scheduler's OWN recorded surfaces: unique minimal moves only (4 record moves
+across filler+graded; ambiguity = fatal), with the fitted slope as independent
+confirmation (resolved llama slope 0.201685 vs recorded 0.201694 — 4.5e-5 rel;
+model A's disagreed by 3.25e-3). **42/42 status gates passed**: counts exact,
+soloRate within 1.3e-4 rel (client/proxy clock asymmetry), lastSeen ≤1 ms.
+Grading convention: dispatch-time surfaces (the live model's own timing),
+I = c−1, freeSlots = capacity at rest {4, 2, 32} — live ranking under sustained
+load states fewer free slots, making k larger, so the deployed model is MORE
+conservative than the price graded here (disclosed).
+
+### The restated grading (R2A-14), applied
+
+Unchanged from drives 2–3. PRIMARY per loaded engine, c≥4: predicted-vs-actual
+error p50 within ±25%, zero unknown predictions, VOID without engagement
+evidence. SECONDARY: aggregate non-decreasing in concurrency. UNKNOWN rows
+recorded, never guessed. New this drive (the named empirical question): per-level
+(c4 vs c8) p50 and per-request sign distribution per engine — the deep-row
+envelope, answered with numbers below.
+
+### Before → after, per engine (buckets + error p50 across all four drives)
+
+`samplesPerBucket` at end of run — drive 1 (orig) → drive 2 (`e787a6b9`) →
+drive 3 (`4be67b00`) → drive 4 (`90d1f3bf`):
+
+| engine | drive 1 | drive 2 | drive 3 | drive 4 | contention (drive 4) |
+|---|---|---|---|---|---|
+| llama.cpp | [26,0,0,0,0] | [55,0,0,0,0] | [24,19,0,23,0] | [26,16,0,18,0] | 0 → 0 → 0.169 → **0.161** |
+| ollama | [30,0,0,0,0] | [90,0,0,0,0] | [24,30,0,24,12] | [24,30,0,24,12] | 0 → 0 → 0.062 → **0.063** |
+| vLLM | [10,0,0,0,0] | [36,0,0,0,0] | [24,18,0,13,9] | [24,18,0,14,8] | 0 → 0 → 0.242 → **0.243** |
+
+Predicted-vs-actual error ratio `(predicted−actual)/actual`, p50 (16 priced per
+engine, out-of-sample c4+c8):
+
+| engine | drive 1 p50 | drive 2 p50 | drive 3 p50 | drive 4 p50 | drive 4 ±25% |
+|---|---|---|---|---|---|
+| llama.cpp | −0.308 | −0.285 | −0.065 | **+0.662** | FAIL |
+| ollama | −0.528 | −0.522 | −0.526 | **+0.907** | FAIL |
+| vLLM | −0.361 | −0.365 | +0.432 | **+0.006** | PASS |
+
+Convention note (disclosed): drives 1–3 graded the old linear model at the
+driver's frozen-midpoint fit; drive 4 grades the new model at dispatch-time
+surfaces (the live scheduler's own timing). The p50 comparison crosses that
+convention change; the per-level table below is the cleaner read.
+
+### The two graded metrics, with verdicts
+
+**PRIMARY — FAIL on llama.cpp and ollama (fourth data point; STOP).** Engagement
+is proven on every engine — no engine is VOID, zero unknowns anywhere:
+
+| engine | c4 p50 | c4 signs | c8 p50 | c8 signs | combined p50 | unknowns | verdict |
+|---|---|---|---|---|---|---|---|
+| llama.cpp | −0.74% | 0+/8− | +298.68% | 8+/0− | **+66.18%** | 0 | **FAIL** |
+| ollama | +3.18% | 6+/2− | +205.92% | 8+/0− | **+90.72%** | 0 | **FAIL** |
+| vLLM | +0.86% | 8+/0− | −0.38% | 0+/8− | **+0.58%** | 0 | **PASS** |
+
+Per-row ranges — the deep-row envelope, answered: where the wait does not fire
+(llama c4 k=0; vLLM both levels k=0) errors stay tight (−1.96% to +1.02%).
+Where it fires, the error is BIMODAL BY WAVE POSITION, not smooth in c: llama c8
+wave 1 (waited 0) +299%, wave 2 (waited ~1τ) +66 to +95%; ollama c8's four waves
+(waited 0/1/2/3τ) +513/+206/+104/+53% against one flat 5τ price; ollama c4's six
+waited rows land within ±3.2% (the ×2 price is right for them) while its two
+immediate-slot rows land at +90.9%. The envelope spans 0 to +513% within a single
+level.
+
+Engagement proofs, all three required: (1) per-row wait traces — k=1 on every
+ollama c4 row, k=5 on every ollama c8 row, k=3 on every llama c8 row, wait=true
+on all of them, k=0 exactly where capacity covers the load (llama c4, vLLM);
+(2) sign flip vs drive 3 — ollama −0.526 → +0.907, llama −0.065 → +0.662 (the
+wait term moved prices the predicted direction and crossed zero); (3) clamp
+effect vs drive-3 prices — vLLM c8 5.63 s (linear, divisor 2.693) → 3.88 s
+(clamped multiplier 1.8432), error +43.2% → −0.38%, with no wait term involved.
+
+**SECONDARY — aggregate non-decreasing: vLLM PASS, ollama marginal, llama.cpp
+DIP.** Graded-pass aggregate tokens/s:
+
+| engine | c1 | c2 | c4 | c8 | verdict |
+|---|---|---|---|---|---|
+| llama.cpp | 264.2 | 403.0 | 699.9 | 590.2 | c8 dip (−15.7%) |
+| ollama | 293.0 | 492.9 | 489.8 | 493.5 | c4 marginal dip (−0.6%) |
+| vLLM | 122.2 | 144.9 | 279.1 | 525.7 | non-decreasing ✓ |
+
+llama's c8 dip is worse than drive 3's 0.4% plateau: wave-2 walls ran 2.96–3.47 s
+this drive (drive 3: ~2.97 s) — engine-side wave-scheduling variance at the
+4-slot ceiling, reported not hidden. ollama's −0.6% c4 dip is its 2-slot ceiling
+(drive 3: −2.6%, same shape).
+
+### Diagnosis: the wave-release envelope (for re-disposition)
+
+R2A-16 prices every overflow request at k = I − F quanta of its own execution.
+Under batched release the engine releases the burst in waves of F: wave w waits
+(w−1)·τ — wave 1 waits zero but is priced at k·τ; the last wave waits
+(waves−1)·τ < k·τ. This is exactly the risk task-14 §3.1 disclosed ("outside a
+±25% wall bar on fully synchronized drains"); drive 4 confirms it and quantifies
+it (priced wait exceeds actual by up to 5τ; per-row error spans 0 to +513%
+within one level). The decode-side model is NOT the failure: the clamped
+interpolation tracks the deep buckets wherever the wait does not fire (vLLM
+±1%, llama c4 −0.74%, ollama's waited rows within ±3.2%). Candidate directions
+for the requester's ruling (NOT decisions): a position/wave-aware wait (a
+queue-depth term instead of I−F), a cap on k (e.g. min(k, waves−1)), or
+measuring the wait as a TTFB-side observation quantity instead of deriving it
+from I−F.
+
+### New observation points (recorded honestly)
+
+1. **Per-level p50 + sign distribution** — the named empirical question, above:
+   the deep-row envelope is bimodal by wave position wherever the wait fires,
+   tight wherever it does not.
+2. **Gap-check drops** — filler1 16 (llama 8, vllm 8), filler2 14 (vllm 9,
+   llama 5), graded 18 (llama 9, vllm 9), post-run 0; total 48, every one
+   "engine and PAIR disagree about in-flight requests"; ollama zero in every
+   window (it states no in-flight counter). Drive 3 had 47 — same rate, same
+   reason.
+3. **Hourly estimates tick (20:07 UTC)** — the deployed scheduler holds the
+   multi-bucket surfaces inside the freshness window, matching the driver's
+   status-end exactly: llama [26,16,0,18,0] cont 0.1611, ollama [24,30,0,24,12]
+   cont 0.0634, vLLM [24,18,0,14,8] cont 0.2429, all usable. The 19:07 tick was
+   `{}` — expected (new broker started 19:13; drive-3 keys past the 1 h idle
+   TTL).
+4. **Capacity rows under load** — 996 samples (332/engine): llama free 0–4 mean
+   3.37, 0 oscillation transitions; ollama 0–2 mean 1.66, 1 transient; vLLM
+   16–32 mean 29.65, 0 transitions. The ledger survives priority snapshots on
+   this build (R2A-15 holds).
+
+### Honesty ledger
+
+1. The grader was rebuilt and fixture-verified BEFORE grading (34/34 arms to
+   1e-9); the driver's old-linear `predicted` column ignored and disclosed.
+2. The reconstruction required 4 surface-forced label moves (llama c8 wave 1,
+   filler+graded seq 31,32): unique, minimal, contention-confirmed (4.5e-5
+   rel); the true claim timing for engine-queued requests is not derived —
+   disclosed as a mechanism gap, bounded by 42/42 gates.
+3. freeSlots = capacity at rest {4,2,32}; live ranking states fewer free slots
+   under load → k larger → the deployed model would over-predict MORE than
+   graded here. Disclosed.
+4. Grading uses dispatch-time surfaces (live convention), not the driver's
+   frozen-midpoint fit (drives 1–3 convention) — the four-drive p50 comparison
+   crosses that change.
+5. llama solo varied 297.6 → 245.8 → 266.8 across passes; the c8 aggregate dip
+   (−15.7%) traces to wave-2 walls 2.96–3.47 s this run — engine-side variance,
+   reported not hidden. One graded row (seq 36) finished ~500 ms early; noted,
+   not excluded.
+6. LM Studio never force-loaded (preflight not-loaded; rows UNKNOWN).
+7. No prompt or response content appears in any record — counts, timings, ids
+   only.
+8. The capacity sampler, grader, mirror, and drop-counter are throwaway T9
+   tools, not shipped.
+9. The first full grading run was truncated by a pipe (`head`) before writing
+   its outputs; re-ran clean (exit 0). Grading is deterministic off the NDJSON
+   files; no data lost.
+
+### Disposition
+
+Checkpoint 2 is not passed. R2A-16/17 moved both failure axes drive 3 exposed —
+the wait term fires on every overflow row (ollama's sign flipped from −0.526 to
++0.907) and the clamp removed vLLM's entire over-prediction (+0.432 → −0.004,
+vLLM now passes at +0.006) — but the wait's magnitude envelope is wrong under
+batched release: pricing every overflow request at k = I − F quanta over-charges
+wave-1 requests (which wait zero) by up to +513%, failing llama.cpp (+0.662) and
+ollama (+0.907) against the ±25% bar. This is the fourth data point (drive 1
+VOID, drive 2 VOID, drive 3 engaged-but-inaccurate, drive 4 engaged-and-clamped-
+but-wait-envelope-wrong), so per the debugging discipline: STOP. The requester's
+re-disposition is required before any further drive; the conversation target is
+now precise — the wait envelope, not the decode curve. Block two stays stopped.
