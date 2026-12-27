@@ -1404,6 +1404,68 @@ func TestReadOllamaCapacity_MalformedRowsAreDroppedNotFatal(t *testing.T) {
 		require.Len(t, sample.Models, 1, "the unnamed ps row invents no row")
 		require.Contains(t, sample.Models, "qwen2.5-coder:0.5b")
 	})
+
+	t.Run("a wrong-typed parallel leaves the whole residency surface unknown", func(t *testing.T) {
+		// Type errors are the other half of malformed input: the document
+		// cannot be decoded row-by-row, so the sweep loses the residency
+		// surface entirely — and the doctrine says what is lost stays lost.
+		// The reader must publish nothing rather than publish the tags rows
+		// without the residency grounding Loaded comes only from (nor guess
+		// a type-tolerant read of the one field that disagreed).
+		ex.client = capacityTransport(t, map[string]capacityRoute{
+			"/api/tags": ok(`{"models":[{"name":"qwen2.5-coder:0.5b","model":"qwen2.5-coder:0.5b","details":{"context_length":32768}}]}`),
+			"/api/ps":   ok(`{"models":[{"name":"qwen2.5-coder:0.5b","parallel":"two"}]}`),
+		}, nil)
+
+		sample, err := ex.readEngineCapacity(context.Background(), "ollama", 8123, false)
+		require.NoError(t, err)
+		assert.Nil(t, sample.Models, "unknown, not the tags half of a grounded answer")
+	})
+}
+
+// A name that appears twice — on either surface, which is what a mid-rename
+// engine or a hand-educed fixture can state — merges into one row with the
+// LAST listing winning each fact, never into two rows and never a merge of
+// the two statements. Last-wins is the same resolution the launch-environment
+// reader pins for duplicate keys: the later statement is the newer fact.
+func TestReadOllamaCapacity_DuplicateNamesMergeLastWinsNotDoubleRows(t *testing.T) {
+	ex := llamaTestExecutor(t, "ollama")
+	markRunning(t, ex, "ollama", nil)
+
+	t.Run("a name listed twice on the inventory states one row from the later listing", func(t *testing.T) {
+		ex.client = capacityTransport(t, map[string]capacityRoute{
+			"/api/tags": ok(`{"models":[` +
+				`{"name":"qwen2.5-coder:0.5b","model":"qwen2.5-coder:0.5b","details":{"context_length":8192}},` +
+				`{"name":"qwen2.5-coder:0.5b","model":"qwen2.5-coder:0.5b","details":{"context_length":32768}}` +
+				`]}`),
+			"/api/ps": ok(`{"models":[]}`),
+		}, nil)
+
+		sample, err := ex.readEngineCapacity(context.Background(), "ollama", 8123, false)
+		require.NoError(t, err)
+		require.Len(t, sample.Models, 1, "the duplicate is the same model, not a second row")
+		requireReported(t, "Models[qwen2.5-coder:0.5b].ContextPerSlot (the later listing wins)",
+			sample.Models["qwen2.5-coder:0.5b"].ContextPerSlot, 32768)
+	})
+
+	t.Run("a resident name listed twice states one row with the later parallel", func(t *testing.T) {
+		ex.client = capacityTransport(t, map[string]capacityRoute{
+			"/api/tags": ok(`{"models":[{"name":"qwen2.5-coder:0.5b","model":"qwen2.5-coder:0.5b","details":{"context_length":32768}}]}`),
+			"/api/ps": ok(`{"models":[` +
+				`{"name":"qwen2.5-coder:0.5b","context_length":8192,"parallel":2,"runner":"llamacpp"},` +
+				`{"name":"qwen2.5-coder:0.5b","context_length":16384,"parallel":3,"runner":"llamacpp"}` +
+				`]}`),
+		}, nil)
+
+		sample, err := ex.readEngineCapacity(context.Background(), "ollama", 8123, false)
+		require.NoError(t, err)
+		require.Len(t, sample.Models, 1, "the duplicate stays one model")
+		row := sample.Models["qwen2.5-coder:0.5b"]
+		requireReported(t, "Models[qwen2.5-coder:0.5b].ContextPerSlot (the later ps row wins)",
+			row.ContextPerSlot, 16384)
+		requireReported(t, "Models[qwen2.5-coder:0.5b].SlotsShare (the later parallel wins)",
+			row.SlotsShare, 3)
+	})
 }
 
 // The supervised ollama serve's runner children state the engine's effective

@@ -48,9 +48,11 @@ func setEngineState(t *testing.T, ex *Executor, engine string, body map[string]a
 
 // paintFakeModelRegistry widens the fake engine's model registry (one
 // /api/pull per name) and replaces its resident set (one /testctl/loaded),
-// so a test can shape what the fake's DEFAULT /api/v1/models handler renders
-// — the repo's recorded LM Studio shape (key + loaded_instances) — without
-// inventing capacity fields the recording does not have.
+// so a test can shape what the fake's DEFAULT inventory and residency
+// handlers render for the engine under test — the LM Studio recording's
+// /api/v1/models shape (key + loaded_instances), or the Ollama recording's
+// /api/tags + /api/ps pair — without inventing capacity fields the
+// recordings do not have.
 func paintFakeModelRegistry(t *testing.T, ex *Executor, engine string, models, loaded []string) {
 	t.Helper()
 	st, err := ex.Status(engine)
