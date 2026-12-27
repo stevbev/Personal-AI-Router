@@ -133,7 +133,7 @@ func TestEngineManager_PreservesDesiredStateAcrossShutdown(t *testing.T) {
 	notify(t, second.stdin, restoreEnabledMethod, nil)
 	// The restore pushes a state when the start begins (starting) and when the
 	// engine is up (running).
-	waitRunning(t, second.frames, 20*time.Second)
+	waitRunning(t, second.frames, "fake", 20*time.Second)
 	send(t, second.stdin, 1, "engine:status", map[string]any{"engine": "fake"})
 	require.Contains(t, string(waitResult(t, second.frames, "1", 5*time.Second)), `"running":true`, "saved ON state was not restored")
 	send(t, second.stdin, 2, "engine:stop", map[string]any{"engine": "fake"})
@@ -364,15 +364,21 @@ func waitNotify(t *testing.T, frames <-chan frame, method string, timeout time.D
 	}
 }
 
-// waitRunning waits for an engine:state-changed that reports the engine running.
-func waitRunning(t *testing.T, frames <-chan frame, timeout time.Duration) {
+// waitRunning waits for an engine:state-changed that reports the NAMED
+// engine running. The engine filter is not cosmetic: a manager discovers and
+// adopts inference engines already running on the host, and their
+// state-changed pushes arrive during startup — a wait that matched any
+// engine's running:true would return while the engine under test is still
+// starting, and the test would race a fact about somebody else's engine.
+func waitRunning(t *testing.T, frames <-chan frame, engine string, timeout time.Duration) {
 	t.Helper()
 	deadline := time.After(timeout)
 	for {
 		select {
 		case f := <-frames:
 			var status EngineStatus
-			if f.Method == "engine:state-changed" && json.Unmarshal(f.Params, &status) == nil && status.Running {
+			if f.Method == "engine:state-changed" &&
+				json.Unmarshal(f.Params, &status) == nil && status.Engine == engine && status.Running {
 				return
 			}
 		case <-deadline:
