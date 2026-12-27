@@ -387,12 +387,17 @@ type Broker struct {
 	priorityApplyMu    sync.Mutex
 
 	// modelFrames caches one constrained order per (engine, model) key beside
-	// the node-wide ranking, each carrying its own broker-minted generation.
-	// Guarded by schedMu. The cache is per key because the dedupe is: two keys
-	// may legitimately carry the same Nodes order, and a process-wide
-	// comparison would drop the second as a duplicate. Entries idle past
-	// modelFrameIdleTTL are evicted by the cache's own maintenance pass
-	// (ruling P-B8), bounding growth to the keys the scheduler emits.
+	// the node-wide ranking, each carrying a broker-minted generation from the
+	// process-wide modelFrameGeneration counter. Guarded by schedMu. The cache
+	// is per key because the dedupe is: two keys may legitimately carry the
+	// same Nodes order, and a process-wide comparison would drop the second as
+	// a duplicate. Entries idle past modelFrameIdleTTL are evicted by the
+	// cache's own maintenance pass (ruling P-B8), bounding growth to the keys
+	// the scheduler emits. The counter is not evicted with them: a key's
+	// generations keep ascending across evictions, so a proxy that never
+	// restarted — it still holds the pre-idle frame and its gate ignores a
+	// frame that does not ascend — accepts the reissued order instead of
+	// pinning itself to the stale one. Mirrors priorityGeneration above.
 	//
 	// modelPriorityApplyMu serializes asynchronous model/set-priority
 	// deliveries — the per-key counterpart of priorityApplyMu, so a stale
@@ -400,6 +405,7 @@ type Broker struct {
 	// key. Kept separate from priorityApplyMu so the two fan-outs cannot queue
 	// behind each other.
 	modelFrames          map[schedulerwire.ModelKey]cachedModelFrame
+	modelFrameGeneration uint64
 	modelPriorityApplyMu sync.Mutex
 
 	// schedulerFeedMu serializes scheduler initialization with live discovery
@@ -2178,10 +2184,17 @@ type cachedModelFrame struct {
 // carry the same Nodes order — a process-wide comparison would drop a real
 // frame for a different model as a duplicate.
 //
-// Each key's generation is minted from its own counter, derived from the
-// cached frame: a repush re-sends cached frames without mutating the cache, so
-// the counter survives it. The first frame for a key gets generation 1 — never
-// zero, which the proxy rejects.
+// Generations are minted from one process-wide counter (the same pattern as
+// the node-wide ranking's priorityGeneration), not from each key's cached
+// frame: eviction removes the frame, and a counter derived from it would
+// restart at 1 while a proxy that never restarted still holds the pre-idle
+// generation — its gate ignores frames that do not ascend, pinning it to a
+// stale order until the counter climbs back past it. A shared counter keeps
+// every key's generations strictly ascending across evictions with O(1)
+// memory — no tombstones, no proxy change. A broker restart resets the
+// counter, and that is safe: the broker supervises the proxy lifecycle, so a
+// restarted broker means freshly spawned proxies that hold nothing. The first
+// frame ever minted gets generation 1 — never zero, which the proxy rejects.
 func (b *Broker) cacheModelFrame(frame schedulerwire.ModelPriority) (generation uint64, fresh bool) {
 	b.schedMu.Lock()
 	defer b.schedMu.Unlock()
@@ -2208,7 +2221,8 @@ func (b *Broker) cacheModelFrame(frame schedulerwire.ModelPriority) (generation 
 		b.modelFrames = make(map[schedulerwire.ModelKey]cachedModelFrame)
 	}
 	frame = frame.Clone()
-	frame.Generation = b.modelFrames[key].priority.Generation + 1
+	b.modelFrameGeneration++
+	frame.Generation = b.modelFrameGeneration
 	b.modelFrames[key] = cachedModelFrame{priority: frame, cachedAt: now}
 	return frame.Generation, true
 }
@@ -2225,12 +2239,12 @@ func (b *Broker) cacheModelFrame(frame schedulerwire.ModelPriority) (generation 
 //     an eviction simply holds no frame for that model: it routes stage-1
 //     style until the scheduler emits again — a data-plane no-op, not a
 //     failure.
-//   - A key's generation counter is minted from its cached frame, so a frame
-//     evicted while quiescent restarts at generation 1. A proxy that never
-//     restarted keeps its last applied frame — its generation gate ignores
-//     the restarted counter until it climbs past the proxy's — and routes
-//     with the pre-idle order. Bounded by the idle window and healed by any
-//     proxy respawn.
+//   - Eviction drops the frame, never the generation counter: minting comes
+//     from the process-wide modelFrameGeneration counter, so re-emitting an
+//     evicted key mints a generation above any that key had before. A proxy
+//     that never restarted still holds its pre-idle frame, and the corrected
+//     order arrives at a generation its gate accepts rather than one it would
+//     silently ignore as stale.
 //
 // Caller holds schedMu.
 func (b *Broker) evictIdleModelFramesLocked(now time.Time) {

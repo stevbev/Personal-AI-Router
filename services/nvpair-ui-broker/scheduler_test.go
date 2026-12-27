@@ -374,15 +374,20 @@ func TestBroker_ModelFramesDedupePerKey(t *testing.T) {
 	cachedB, ok := b.modelFrames[frameB.Key()]
 	b.schedMu.Unlock()
 	require.True(t, ok, "the frame for model %q was treated as a duplicate of model %q", frameB.Model, frameA.Model)
-	require.Equal(t, uint64(1), cachedB.priority.Generation, "a new key's first frame did not start its own generation counter at 1")
+	require.NotEqual(t, uint64(0), cachedB.priority.Generation, "a new key's frame was cached unversioned; the proxy rejects zero")
+	require.NotEqual(t, cachedA.priority.Generation, cachedB.priority.Generation, "two keys' fresh frames shared a generation; each fresh frame must mint its own")
 	require.True(t, cachedB.priority.SameFrame(frameB), "the cached frame for model %q is not the one the scheduler sent", frameB.Model)
 }
 
-// Each key's generation is minted from its own counter: successive changes to
-// one key advance only that key's number, and a second key counts from 1
-// independently. The counter is minted from the cached frame, so a repush —
-// which re-sends cached frames without mutating the cache — cannot rewind it.
-func TestBroker_ModelGenerationMonotonicPerKey(t *testing.T) {
+// Model-frame generations are minted from one process-wide counter (the same
+// pattern as the node-wide ranking's priorityGeneration): every fresh frame
+// advances the number, whatever key it belongs to, so each key's generations
+// strictly ascend no matter what the other keys emit — and an unchanged frame
+// re-emitted by the scheduler replays the cached number without minting one.
+// A per-key counter restarted at 1 when eviction dropped the frame, which is
+// what let a reissued frame look stale to a proxy still holding a higher
+// generation (see TestModelFramesEviction_GenerationDoesNotRestartAfterEviction).
+func TestBroker_ModelGenerationsAscendAcrossKeys(t *testing.T) {
 	b := &Broker{}
 	frame := func(engine, model, node string) schedulerwire.ModelPriority {
 		return schedulerwire.ModelPriority{Engine: engine, Model: model, Nodes: []string{node}}
@@ -390,34 +395,36 @@ func TestBroker_ModelGenerationMonotonicPerKey(t *testing.T) {
 
 	first, fresh := b.cacheModelFrame(frame("ollama", "a", "n1"))
 	require.True(t, fresh, "the first frame for a key was treated as a duplicate")
-	require.Equal(t, uint64(1), first, "a key's first frame was not minted generation 1; the proxy rejects zero")
+	require.Equal(t, uint64(1), first, "the first frame ever minted was not generation 1; the proxy rejects zero")
 
 	second, fresh := b.cacheModelFrame(frame("ollama", "a", "n2"))
 	require.True(t, fresh, "a changed frame was treated as a duplicate")
-	require.Equal(t, uint64(2), second, "a changed frame did not advance its key's counter")
+	require.Equal(t, uint64(2), second, "a changed frame did not advance the counter")
 
 	third, fresh := b.cacheModelFrame(frame("ollama", "a", "n3"))
 	require.True(t, fresh, "a changed frame was treated as a duplicate")
-	require.Equal(t, uint64(3), third, "a changed frame did not advance its key's counter")
+	require.Equal(t, uint64(3), third, "a changed frame did not advance the counter")
 
 	// Re-emitting the latest unchanged frame is still a duplicate.
 	again, fresh := b.cacheModelFrame(frame("ollama", "a", "n3"))
 	require.False(t, fresh, "an unchanged frame minted a new generation")
 	require.Equal(t, third, again, "the duplicate moved the generation")
 
-	// Key B counts from 1 on its own, no matter how far A has advanced.
+	// A second key continues the same counter instead of restarting at 1:
+	// its frames must not collide with generations key A already minted.
 	bFirst, fresh := b.cacheModelFrame(frame("ollama", "b", "n1"))
 	require.True(t, fresh, "key B's first frame was treated as a duplicate of key A's")
-	require.Equal(t, uint64(1), bFirst, "key B did not start its own counter at 1")
+	require.Equal(t, uint64(4), bFirst, "a new key's fresh frame did not continue the shared counter")
 
 	bSecond, fresh := b.cacheModelFrame(frame("ollama", "b", "n2"))
 	require.True(t, fresh, "a changed frame for key B was treated as a duplicate")
-	require.Equal(t, uint64(2), bSecond, "key B's counter did not advance independently")
+	require.Equal(t, uint64(5), bSecond, "a changed frame for key B did not advance the counter")
 
-	// A further change to A still advances A's counter past B's.
+	// A further change to A keeps advancing past B's newest, so A's own
+	// sequence never repeats a number either.
 	aFourth, fresh := b.cacheModelFrame(frame("ollama", "a", "n4"))
 	require.True(t, fresh, "a changed frame for key A was treated as a duplicate")
-	require.Equal(t, uint64(4), aFourth, "key A's counter did not keep advancing independently of key B")
+	require.Equal(t, uint64(6), aFourth, "a changed frame did not advance the counter past the other key's newest")
 }
 
 // A respawned proxy starts with no scheduler state. The repush must replay the
@@ -534,7 +541,10 @@ func TestModelFramesEviction_IdleKeyDroppedFreshKeyKept(t *testing.T) {
 	fresh := schedulerwire.ModelPriority{Engine: "ollama", Model: "fresh-model", Nodes: []string{"n2"}}
 	freshGen, freshOK := b.cacheModelFrame(fresh)
 	require.True(t, freshOK, "a frame for a new key was treated as a duplicate")
-	require.Equal(t, uint64(1), freshGen, "a new key's first frame did not start its generation counter at 1")
+	// Generations come from the process-wide counter, so this key continues
+	// the numbering rather than starting its own at 1; all the eviction
+	// promises is a frame the proxy's gate accepts, never zero.
+	require.NotEqual(t, uint64(0), freshGen, "a cached frame was minted generation 0; the proxy rejects it")
 
 	b.schedMu.Lock()
 	_, idleCached := b.modelFrames[idle.Key()]
@@ -574,6 +584,60 @@ func TestModelFramesEviction_IdleKeyDroppedFreshKeyKept(t *testing.T) {
 	require.Len(t, replayedFrames, 1, "the replay must carry only the fresh key's frame — the evicted idle key is not replayed")
 	require.True(t, fresh.SameFrame(replayedFrames[0]), "replayed frame (%v), want (%v)", replayedFrames[0], fresh)
 	require.Equal(t, freshGen, replayedFrames[0].Generation, "the replay reuses the cached generation")
+}
+
+// TestModelFramesEviction_GenerationDoesNotRestartAfterEviction: eviction must
+// not roll a key's generations back. A proxy that never restarted still holds
+// the pre-idle frame, and the proxy's gate (nvpair-proxy setModelPriorityLocked)
+// treats a Generation not strictly above the frame it holds as a silent no-op.
+// A reissued frame that restarted its numbering below the held one would be
+// rejected, and demand that resumes to an order differing from the held frame
+// would keep routing the stale pre-idle order indefinitely. Minting therefore
+// comes from a process-wide counter the eviction does not touch, so a reissued
+// frame's generation is strictly above every generation the key ever had —
+// which is exactly the number the proxy's gate compares, pinned here without
+// involving a proxy.
+func TestModelFramesEviction_GenerationDoesNotRestartAfterEviction(t *testing.T) {
+	b := &Broker{}
+	_, fresh := b.cacheModelFrame(schedulerwire.ModelPriority{Engine: "ollama", Model: "m", Nodes: []string{"n1"}})
+	require.True(t, fresh, "the first frame for a key was treated as a duplicate")
+
+	// The frame a never-restarted proxy holds when the key goes quiet: its
+	// generation is the number the proxy's gate compares against.
+	held := schedulerwire.ModelPriority{Engine: "ollama", Model: "m", Nodes: []string{"n1", "n2"}}
+	heldGen, fresh := b.cacheModelFrame(held)
+	require.True(t, fresh, "a changed frame was treated as a duplicate")
+	require.GreaterOrEqual(t, heldGen, uint64(2), "the test needs a held generation above a first frame's")
+
+	// Age the key past the TTL and let an emission for another key run the
+	// cache's maintenance: the frame is evicted.
+	b.schedMu.Lock()
+	stale := b.modelFrames[held.Key()]
+	stale.cachedAt = time.Now().Add(-modelFrameIdleTTL - time.Minute)
+	b.modelFrames[held.Key()] = stale
+	b.schedMu.Unlock()
+	b.cacheModelFrame(schedulerwire.ModelPriority{Engine: "ollama", Model: "other", Nodes: []string{"n3"}})
+	b.schedMu.Lock()
+	_, evicted := b.modelFrames[held.Key()]
+	b.schedMu.Unlock()
+	require.False(t, evicted, "the idle key survived the maintenance sweep")
+
+	// Demand resumes on the same key with a changed frame. The minted number
+	// is what the proxy's gate tests — it applies iff strictly greater than
+	// heldGen — so requiring exactly that of the minted generation pins the
+	// fix against a never-restarted proxy holding the pre-idle order.
+	reissueGen, fresh := b.cacheModelFrame(schedulerwire.ModelPriority{Engine: "ollama", Model: "m", Nodes: []string{"n2", "n3"}})
+	require.True(t, fresh, "a reissued frame was treated as a duplicate of the evicted one")
+	require.Greater(t, reissueGen, heldGen,
+		"the reissued generation would fail the proxy's stale-generation gate (apply requires > %d), leaving the pre-idle order held", heldGen)
+
+	// The reissued frame is cached at the number it minted, so the respawn
+	// replay path carries the same generation the gate accepts.
+	b.schedMu.Lock()
+	cached, ok := b.modelFrames[held.Key()]
+	b.schedMu.Unlock()
+	require.True(t, ok, "the reissued frame was not cached")
+	require.Equal(t, reissueGen, cached.priority.Generation, "the cached frame does not carry the generation it minted")
 }
 
 func waitSchedulerTestChannel(t *testing.T, ch <-chan struct{}, failure string) {
