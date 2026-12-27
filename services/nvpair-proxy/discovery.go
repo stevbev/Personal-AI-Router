@@ -216,7 +216,11 @@ func (d *Discovery) Get(id string) (Node, bool) {
 // "no opinion" about an engine this very proxy answers for. The twin is
 // replaced wholesale on every snapshot, so the merge always reads the newest
 // sample. Relay-only: manual entries are user config and hold no capacity to
-// inherit. The caller must hold d.mu.
+// inherit. The inherited pointer is the stored twin's, shared with every other
+// read result and with the snapshot map: records are treated as immutable once
+// stored (a new sample replaces the Node wholesale, nobody writes through the
+// pointer), and that invariant is what keeps one shared pointer race-free. The
+// caller must hold d.mu.
 func (d *Discovery) localNodeLocked() Node {
 	n := *d.localNode
 	if n.Capacity == nil {

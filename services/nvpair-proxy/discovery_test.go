@@ -111,7 +111,8 @@ func TestDiscovery_LocalNode_InheritsCapacityFromItsShadowedTwin(t *testing.T) {
 		fresh := freshCapacity(4, 3)
 		disc.SetSubscribed([]Node{{ID: "self", Capacity: fresh}})
 
-		got, _ := disc.Get("self")
+		got, ok := disc.Get("self")
+		require.True(t, ok, "the twin id still answers")
 		require.NotNil(t, got.Capacity, "the newest snapshot's answer is what reads see")
 		assert.Equal(t, 3, *got.Capacity.SlotsInUse, "the read-time merge always takes the live twin")
 	})

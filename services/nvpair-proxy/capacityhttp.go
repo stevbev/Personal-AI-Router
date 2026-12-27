@@ -103,12 +103,16 @@ type capacityCluster struct {
 }
 
 // capacityNodeRow is one owner's statement. The slot fields share one gate:
-// they appear only when the provenance is a known class and the record
-// states the pool (ruling R62) — together, never half. queueLength and
-// contextPerSlot ride their sources verbatim and stay independent of that
-// gate; sampleAgeMs and stale report the record's stamp unconditionally,
-// because "how old is this opinion" is answerable even when the opinion is
-// withheld.
+// they appear only when the provenance is a known class and a pool is
+// stated — the record's engine-level pair, or, where the record states
+// neither counter, the model row's own share (ruling R62's math over that
+// pool) — together, never half. queueLength and contextPerSlot ride their
+// sources verbatim and stay independent of that gate; sampleAgeMs and stale
+// report the record's stamp unconditionally, because "how old is this
+// opinion" is answerable even when the opinion is withheld. A stamp ahead of
+// this proxy's clock (a skewed peer, a clock adjustment) reports age 0, not
+// a negative duration: "brand new" is the floor of the truth "no older
+// than", never a lie about the future.
 type capacityNodeRow struct {
 	NodeID          string `json:"nodeId"`
 	SlotsFree       *int   `json:"slotsFree,omitempty"`
@@ -265,7 +269,7 @@ func (f *facade) capacitySnapshotDoc(now time.Time, limit int, cursor, model str
 				QueueLength:     record.QueueLength,
 				SlotsProvenance: capacityProvenance(f.profile.Name, row, peak[cell]),
 				ContextPerSlot:  row.ContextPerSlot,
-				SampleAgeMs:     age.Milliseconds(),
+				SampleAgeMs:     max(0, age.Milliseconds()),
 				Stale:           stale,
 			}
 			entry := byModel[name]
@@ -278,20 +282,25 @@ func (f *facade) capacitySnapshotDoc(now time.Time, limit int, cursor, model str
 				entry.cluster.StaleOwners++
 			}
 			// R62's math, behind the shared gate: a known provenance and a
-			// record stating the pool. A record with no engine-level pool
-			// may still state the model row's own share — Ollama's ladder
-			// is such a record, since that reader deliberately states no
-			// engine-level counters — and for that row the share IS the
-			// pool: the at-least figure over it subtracts only this
-			// proxy's dispatches, the same documented per-proxy asymmetry
-			// the whole view carries. Own in-flight is subtracted even
-			// though the engine's counter may already include it —
-			// under-reporting free is safe for an at-least figure, and the
-			// floor keeps the double-count from going negative. A record
-			// that states a pool ceiling without its in-use counter is
-			// self-contradictory and stays withheld, as before.
+			// record stating the pool. A record stating NEITHER engine-level
+			// counter may still state the model row's own share — Ollama's
+			// ladder is such a record, since that reader deliberately states
+			// no engine-level counters — and for that row the share IS the
+			// pool: the at-least figure over it subtracts only this proxy's
+			// dispatches, the same documented per-proxy asymmetry the whole
+			// view carries. A record stating one engine-level counter without
+			// the other is half a pool either way and stays withheld: the
+			// ceiling-without-usage half has no number to compute, and the
+			// usage-without-ceiling half (a llama.cpp engine whose resident
+			// models disagree on pool size) states real usage the row-level
+			// share knows nothing of — substituting the share would zero a
+			// stated fact and OVER-report free, the one direction an at-least
+			// figure may never go. Own in-flight is subtracted even though
+			// the engine's counter may already include it — under-reporting
+			// free is safe, and the floor keeps the double-count from going
+			// negative.
 			total, inUse, pool := record.SlotsTotal, record.SlotsInUse, record.SlotsTotal != nil && record.SlotsInUse != nil
-			if !pool && record.SlotsTotal == nil {
+			if !pool && record.SlotsTotal == nil && record.SlotsInUse == nil {
 				total, inUse, pool = row.SlotsShare, nil, row.SlotsShare != nil
 			}
 			if nodeRow.SlotsProvenance != capacityProvenanceUnknown && pool {

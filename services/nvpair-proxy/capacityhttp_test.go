@@ -564,4 +564,54 @@ func TestCapacitySnapshotDoc_ProjectsTheModelRowShareWhenTheRecordStatesNoPool(t
 		assert.Equal(t, 1, doc.Models[0].Cluster.UnknownOwners)
 		assert.Nil(t, doc.Models[0].Cluster.FreeSlotsAtLeast)
 	})
+
+	t.Run("a half-stated engine pool stays withheld either way", func(t *testing.T) {
+		// Usage without a ceiling — the shape a llama.cpp engine states when
+		// its resident models disagree on pool size — carries real usage the
+		// row share knows nothing about: falling through to the share would
+		// zero the stated in-use and over-report free, the direction an
+		// at-least figure may never lean. The mirror half (a ceiling without
+		// usage) has no number to compute at all. Both count as unknown.
+		agreeing := func(total, inUse *int) *noderec.EngineCapacity {
+			return &noderec.EngineCapacity{
+				SlotsTotal: total, SlotsInUse: inUse, ObservedAtUnix: now.Unix(),
+				Models: []noderec.ModelEntry{{
+					Name: "qwen3:latest", SlotsShare: capacityInt(4), SlotsSource: noderec.SlotsSourceRunnerArgv,
+				}},
+			}
+		}
+		_, f := capacityFixture(t,
+			capacityNode("usage-without-ceiling", agreeing(nil, capacityInt(3))),
+			capacityNode("ceiling-without-usage", agreeing(capacityInt(4), nil)))
+
+		doc := f.capacitySnapshotDoc(now, 50, "", "")
+		require.Len(t, doc.Models, 1)
+		require.Len(t, doc.Models[0].Nodes, 2)
+		for _, node := range doc.Models[0].Nodes {
+			assert.Nil(t, node.SlotsFree, "%s: half a pool states no free number", node.NodeID)
+			assert.Nil(t, node.SlotsTotal, "%s: nor a total — together, never half", node.NodeID)
+		}
+		assert.Equal(t, 2, doc.Models[0].Cluster.UnknownOwners)
+		assert.Nil(t, doc.Models[0].Cluster.FreeSlotsAtLeast)
+	})
+
+	t.Run("a stamp ahead of this clock reports age zero", func(t *testing.T) {
+		// A peer whose clock runs ahead, or a local adjustment, ages its
+		// record "backwards": the truth we can state is "no older than",
+		// whose floor is zero — a negative duration would be a lie about
+		// the future and a NaN in any client that divides by it.
+		skewed := &noderec.EngineCapacity{
+			SlotsTotal: capacityInt(2), SlotsInUse: capacityInt(0),
+			ObservedAtUnix: now.Add(time.Hour).Unix(),
+			Models: []noderec.ModelEntry{{
+				Name: "qwen3:latest", SlotsShare: capacityInt(2), SlotsSource: noderec.SlotsSourceRunnerArgv,
+			}},
+		}
+		_, f := capacityFixture(t, capacityNode("skewed-peer", skewed))
+
+		doc := f.capacitySnapshotDoc(now, 50, "", "")
+		node := doc.Models[0].Nodes[0]
+		assert.Zero(t, node.SampleAgeMs, "the floor of \"no older than\" is zero, never negative")
+		assert.False(t, node.Stale)
+	})
 }
