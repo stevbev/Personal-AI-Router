@@ -182,9 +182,16 @@ func (e *Executor) supervisedRunnerArgv(engine string) ([][]string, bool) {
 // Ollama.app bundle on macOS and the standalone build on Linux) or "ollama"
 // (the engine's own binary, which can spawn runners under its own name). The
 // basename, not the full path, is the guard: the install location varies by
-// platform and package, but the runner's name does not.
+// platform and package, but the runner's name does not. The executable
+// suffix is trimmed for the same reason the guard ignores the directory: the
+// Windows install was captured (canopus, 2026-12-27) shipping the runner as
+// lib\ollama\llama-server.exe beside an ollama.exe serve — the same names,
+// the suffix being the platform spelling. Suffix casing follows the vendor's
+// own spelling (always lowercase in the shipped bundle); only the trim
+// matters, because a non-matching child is simply not enumerated, which is
+// the same unknown the pre-trim gate returned on Windows anyway.
 func isOllamaRunnerImage(argv0 string) bool {
-	base := filepath.Base(argv0)
+	base := strings.TrimSuffix(filepath.Base(argv0), ".exe")
 	return base == "llama-server" || base == "ollama"
 }
 

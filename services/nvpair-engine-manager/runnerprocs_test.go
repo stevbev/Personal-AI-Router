@@ -121,3 +121,33 @@ func TestOllamaRunnerSlots_ParsesLongFormAndBadValues(t *testing.T) {
 		require.Equal(t, 0, got)
 	})
 }
+
+// The enumeration's image gate decides which children of the supervised
+// serve count as runners. Both spellings of every observed runner install
+// must pass: macOS/Linux ship the bare name, and the captured Windows
+// install (canopus, 2026-12-27) ships llama-server.exe and ollama.exe
+// under lib\ollama\ — the same names, the executable suffix being the
+// platform spelling. Windows-style backslash paths are deliberately absent
+// from the table: filepath.Base splits on '\' only on Windows, so those
+// forms belong to a Windows run of this suite, not to the table's point.
+func TestIsOllamaRunnerImage_MatchesObservedNamesWithOrWithoutWindowsSuffix(t *testing.T) {
+	cases := []struct {
+		argv0 string
+		want  bool
+		why   string
+	}{
+		{"/Applications/Ollama.app/Contents/Resources/llama-server", true, "the hub's macOS runner"},
+		{"/usr/local/bin/ollama", true, "a runner re-executed under the engine's own name"},
+		{"/opt/ollama/lib/ollama/llama-server.exe", true, "the captured Windows runner"},
+		{"/opt/ollama/ollama.exe", true, "the captured Windows engine image"},
+		{"llama-server.exe", true, "bare basename still gates on the name"},
+		{"/bin/bash", false, "an unrelated child of serve is never a runner"},
+		{"C:/Windows/system32/conhost.exe", false, "the console host child seen live on Windows is not a runner"},
+		{"/opt/ollama/lib/ollama/llama-quantize.exe", false, "the quantizer beside the runner is not a runner"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.argv0, func(t *testing.T) {
+			require.Equal(t, tc.want, isOllamaRunnerImage(tc.argv0), tc.why)
+		})
+	}
+}
