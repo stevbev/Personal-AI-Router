@@ -374,3 +374,63 @@ func TestEmitModelPriorities_DemandWindowKeepsKeyAliveThenDrops(t *testing.T) {
 	m.emitModelPriorities(base.Add(91*time.Second), false)
 	assert.Len(t, rec.modelFrames(t, "llamacpp", "big.gguf"), 2, "a key with no demand and an expired window is not evaluated")
 }
+
+// TestFreeSinceSweep_DropsHoldsForVanishedModelRows: ruling P-B8 — a
+// re-entry hold whose (host, engine, model) row vanished from the capacity
+// snapshots is never evaluated again: modelDecisionLocked only reaches rows
+// the current snapshots still name, so the entry leaks unless the emit
+// pass's sweep frees it. The sweep drops holds orphaned past the idle TTL;
+// a hold whose row is still collected belongs to modelDecisionLocked's
+// expiry and is left untouched, and a hold that has not aged past the TTL
+// survives even once its row is gone.
+func TestFreeSinceSweep_DropsHoldsForVanishedModelRows(t *testing.T) {
+	base := time.Unix(1_700_000_000, 0)
+	m := NewManager(NewCodec(nopRW{}), time.Second)
+	busyOnThree := `[
+		{"id":"node-a","hostUuid":"uuid-a","capacityByEngine":{"llamacpp":{
+			"engine":"llamacpp","slotsTotal":2,"slotsInUse":2,
+			"models":[{"name":"big.gguf","loaded":true},
+			          {"name":"keep.gguf","loaded":true},
+			          {"name":"young.gguf","loaded":true}]}}}
+	]`
+	// uuid-a is known-busy on three models: every busy observation starts a
+	// re-entry hold for its row.
+	observeAt(t, m, base, busyOnThree)
+	m.modelOrderAt("llamacpp", "big.gguf", base)
+	m.modelOrderAt("llamacpp", "keep.gguf", base)
+
+	// The third hold is stamped a minute inside the TTL at the sweep time:
+	// young enough to survive the sweep even after its row vanishes.
+	youngAt := base.Add(freeSinceIdleTTL - time.Minute)
+	observeAt(t, m, youngAt, busyOnThree)
+	m.modelOrderAt("llamacpp", "young.gguf", youngAt)
+
+	m.mu.Lock()
+	_, vanishedHold := m.freeSince[freeKey{host: "uuid-a", engine: "llamacpp", model: "big.gguf"}]
+	_, keptHold := m.freeSince[freeKey{host: "uuid-a", engine: "llamacpp", model: "keep.gguf"}]
+	_, youngHold := m.freeSince[freeKey{host: "uuid-a", engine: "llamacpp", model: "young.gguf"}]
+	m.mu.Unlock()
+	require.True(t, vanishedHold, "the busy observation started no hold for big.gguf")
+	require.True(t, keptHold, "the busy observation started no hold for keep.gguf")
+	require.True(t, youngHold, "the busy observation started no hold for young.gguf")
+
+	// At the sweep time the snapshots have dropped big.gguf and young.gguf;
+	// keep.gguf is still collected. The emit pass carries the sweep.
+	sweepAt := base.Add(freeSinceIdleTTL + time.Millisecond)
+	observeAt(t, m, sweepAt, `[
+		{"id":"node-a","hostUuid":"uuid-a","capacityByEngine":{"llamacpp":{
+			"engine":"llamacpp","slotsTotal":2,"slotsInUse":2,
+			"models":[{"name":"keep.gguf","loaded":true}]}}}
+	]`)
+	m.emitModelPriorities(sweepAt, false)
+
+	m.mu.Lock()
+	_, vanished := m.freeSince[freeKey{host: "uuid-a", engine: "llamacpp", model: "big.gguf"}]
+	_, kept := m.freeSince[freeKey{host: "uuid-a", engine: "llamacpp", model: "keep.gguf"}]
+	_, young := m.freeSince[freeKey{host: "uuid-a", engine: "llamacpp", model: "young.gguf"}]
+	m.mu.Unlock()
+
+	assert.False(t, vanished, "a hold past the TTL whose row vanished from the snapshots must be swept")
+	assert.True(t, kept, "a hold whose row is still collected belongs to modelDecisionLocked and must not be swept")
+	assert.True(t, young, "a hold inside the TTL must survive even once its row is gone")
+}

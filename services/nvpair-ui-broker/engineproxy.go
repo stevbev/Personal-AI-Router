@@ -611,8 +611,10 @@ func (b *Broker) relayObservationToScheduler(params json.RawMessage) {
 	}
 	if err := scheduler.Notify(schedulerwire.MethodObservation, params); err != nil {
 		var observed schedulerwire.Observation
-		if json.Unmarshal(params, &observed) != nil {
-			slog.Warn("relay observation to scheduler failed", "err", err)
+		if decodeErr := json.Unmarshal(params, &observed); decodeErr != nil {
+			// One line, both causes: the relay failed and the payload would
+			// not decode for context — neither error alone tells the story.
+			slog.Warn("relay observation to scheduler failed", "err", err, "decode_err", decodeErr)
 			return
 		}
 		slog.Warn("relay observation to scheduler failed",

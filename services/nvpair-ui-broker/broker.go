@@ -390,7 +390,9 @@ type Broker struct {
 	// the node-wide ranking, each carrying its own broker-minted generation.
 	// Guarded by schedMu. The cache is per key because the dedupe is: two keys
 	// may legitimately carry the same Nodes order, and a process-wide
-	// comparison would drop the second as a duplicate.
+	// comparison would drop the second as a duplicate. Entries idle past
+	// modelFrameIdleTTL are evicted by the cache's own maintenance pass
+	// (ruling P-B8), bounding growth to the keys the scheduler emits.
 	//
 	// modelPriorityApplyMu serializes asynchronous model/set-priority
 	// deliveries — the per-key counterpart of priorityApplyMu, so a stale
@@ -2153,10 +2155,18 @@ func (b *Broker) repushPriority(ctx context.Context) {
 	b.modelPriorityApplyMu.Unlock()
 }
 
+// modelFrameIdleTTL bounds the per-key frame cache for keys the scheduler
+// stopped emitting (ruling P-B8): a frame no emission has touched for a
+// whole hour is evicted by the cache's own maintenance pass, and the
+// respawn replay simply stops carrying it.
+const modelFrameIdleTTL = time.Hour
+
 // cachedModelFrame is one (engine, model) constrained order as the broker
-// cached it, with the broker-minted generation stamped onto the frame.
+// cached it, with the broker-minted generation stamped onto the frame and
+// the cache time the idle eviction (ruling P-B8) reads.
 type cachedModelFrame struct {
 	priority schedulerwire.ModelPriority
+	cachedAt time.Time
 }
 
 // cacheModelFrame records a new (engine, model) constrained order and returns
@@ -2176,17 +2186,59 @@ func (b *Broker) cacheModelFrame(frame schedulerwire.ModelPriority) (generation 
 	b.schedMu.Lock()
 	defer b.schedMu.Unlock()
 
+	now := time.Now()
+	// The idle eviction (ruling P-B8) rides this maintenance pass — the
+	// cache's only recurring touch, so it needs no pass of its own. It runs
+	// after the store below so the frame this call caches — emitted now,
+	// never idle — is never its own victim.
+	defer b.evictIdleModelFramesLocked(now)
+
 	key := frame.Key()
-	if cached, ok := b.modelFrames[key]; ok && cached.priority.SameFrame(frame) {
-		return cached.priority.Generation, false
+	if cached, ok := b.modelFrames[key]; ok {
+		if cached.priority.SameFrame(frame) {
+			// The scheduler still emits this key: an unchanged frame is
+			// still an emission, so the cache time refreshes and the frame
+			// stays current.
+			cached.cachedAt = now
+			b.modelFrames[key] = cached
+			return cached.priority.Generation, false
+		}
 	}
 	if b.modelFrames == nil {
 		b.modelFrames = make(map[schedulerwire.ModelKey]cachedModelFrame)
 	}
 	frame = frame.Clone()
 	frame.Generation = b.modelFrames[key].priority.Generation + 1
-	b.modelFrames[key] = cachedModelFrame{priority: frame}
+	b.modelFrames[key] = cachedModelFrame{priority: frame, cachedAt: now}
 	return frame.Generation, true
+}
+
+// evictIdleModelFramesLocked drops cached frames whose key has seen no
+// emission for the whole TTL (ruling P-B8). The scheduler stops emitting a
+// key when its demand ends, and a frame nobody emits again is memory the
+// proxies no longer need. Two consequences the ruling accepts:
+//
+//   - The respawn replay (repushPriority) reads the cache without touching
+//     it, so a replay can never keep an idle frame alive — otherwise a proxy
+//     respawning periodically would immortalize every stale entry, which is
+//     the unbounded growth this ruling bounds. A proxy that respawns after
+//     an eviction simply holds no frame for that model: it routes stage-1
+//     style until the scheduler emits again — a data-plane no-op, not a
+//     failure.
+//   - A key's generation counter is minted from its cached frame, so a frame
+//     evicted while quiescent restarts at generation 1. A proxy that never
+//     restarted keeps its last applied frame — its generation gate ignores
+//     the restarted counter until it climbs past the proxy's — and routes
+//     with the pre-idle order. Bounded by the idle window and healed by any
+//     proxy respawn.
+//
+// Caller holds schedMu.
+func (b *Broker) evictIdleModelFramesLocked(now time.Time) {
+	for key, cached := range b.modelFrames {
+		if now.Sub(cached.cachedAt) > modelFrameIdleTTL {
+			delete(b.modelFrames, key)
+		}
+	}
 }
 
 // applyModelPriority delivers one cached per-key generation to every live

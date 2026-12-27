@@ -24,6 +24,14 @@ import (
 // observation interval before it becomes eligible again.
 const freeRecheckWindow = 10 * time.Second
 
+// freeSinceIdleTTL bounds the re-entry holds' memory for rows the capacity
+// snapshots no longer carry (ruling P-B8): a hold whose (host, engine, model)
+// row vanished is never evaluated again — modelDecisionLocked only reaches
+// rows the current snapshots name — so only an idle sweep can free it. One
+// hour of silence is the drop; the sweep rides the emit pass, bounded by
+// time the way the observation store's sweep is.
+const freeSinceIdleTTL = time.Hour
+
 // demandWindow is how long a key keeps being evaluated after its last pending
 // sighting: a key with no pending workload still emits while its last emission
 // is within this window (ruling R44).
@@ -146,6 +154,40 @@ func (m *Manager) modelDecisionLocked(engine, model string, now time.Time) (orde
 	// them ordered by earliest expected slot release, with the queue-derived
 	// retry hint.
 	return orderSaturatedOwnersLocked(owners), true, retryAfterFor(engine, owners), freshOwners
+}
+
+// sweepFreeSinceAt drops re-entry holds orphaned past freeSinceIdleTTL
+// (ruling P-B8), riding the same emit pass as the observation sweep: an
+// entry is orphaned when the host's current capacity snapshot no longer names
+// its model under the engine — the row is gone, or the host stopped reporting
+// capacity entirely. A host that left the universe never reaches here:
+// applyNodesChanged takes its holds with it, atomically with the universe
+// swap. A hold whose row is still collected — however old — is left to
+// modelDecisionLocked's expiry: the sweep frees only what no other pass can.
+func (m *Manager) sweepFreeSinceAt(now time.Time) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for key, held := range m.freeSince {
+		if now.Sub(held) <= freeSinceIdleTTL {
+			continue
+		}
+		if m.rowStillCollectedLocked(key) {
+			continue
+		}
+		delete(m.freeSince, key)
+	}
+}
+
+// rowStillCollectedLocked reports whether the host's current capacity
+// snapshot still names the key's model under the engine — the ownership test
+// collectModelOwnersLocked applies, inverted. Caller holds m.mu.
+func (m *Manager) rowStillCollectedLocked(key freeKey) bool {
+	record, ok := m.capacity[key.host][key.engine]
+	if !ok {
+		return false
+	}
+	_, ok = modelRowFor(record.Models, key.engine, key.model)
+	return ok
 }
 
 // collectModelOwnersLocked returns every host that states it serves model on
@@ -317,6 +359,10 @@ func (m *Manager) emitModelPriorities(now time.Time, force bool) {
 	// alongside the liveDemandKeysAt prune below: bounded by time, not by
 	// demand, and needing no pass of its own.
 	m.sweepObservationsAt(now)
+	// The re-entry holds' orphan sweep (ruling P-B8) rides the same pass: a
+	// hold whose row left the capacity snapshots is never evaluated again,
+	// so only this sweep can free it.
+	m.sweepFreeSinceAt(now)
 
 	for _, key := range m.liveDemandKeysAt(now) {
 		m.mu.Lock()

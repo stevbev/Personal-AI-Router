@@ -498,6 +498,84 @@ func TestBroker_RepushReplaysEveryKey(t *testing.T) {
 	waitSchedulerTestChannel(t, replayed, "priority replay did not finish")
 }
 
+// TestModelFramesEviction_IdleKeyDroppedFreshKeyKept: ruling P-B8 — the
+// model-frame cache bounds itself on the emission cadence: a frame whose key
+// has seen no emission for the whole TTL is evicted by the cache's own
+// maintenance pass, while a fresh key keeps its slot. A replacement proxy is
+// replayed the fresh key's frame exactly, and the idle key's absence is
+// invisible to it — a proxy holding no frame for a model routes stage-1
+// style until the scheduler emits again, so dropping the cached entry costs
+// nothing on the data plane.
+func TestModelFramesEviction_IdleKeyDroppedFreshKeyKept(t *testing.T) {
+	brokerSide, proxySide := net.Pipe()
+	t.Cleanup(func() {
+		_ = brokerSide.Close()
+		_ = proxySide.Close()
+	})
+	proxy := &proxyProcess{peer: NewPeer(NewCodec(brokerSide))}
+	go proxy.peer.Serve(nil, nil)
+
+	b := &Broker{}
+	idle := schedulerwire.ModelPriority{Engine: "ollama", Model: "idle-model", Nodes: []string{"n1"}}
+	_, idleFresh := b.cacheModelFrame(idle)
+	require.True(t, idleFresh, "the first frame for a key was treated as a duplicate")
+
+	// The test's clock: age the idle key's stored stamp past the TTL. The
+	// sweep reads stored stamps, so no wall-clock sleep is needed, and only
+	// this key goes quiet.
+	b.schedMu.Lock()
+	stale := b.modelFrames[idle.Key()]
+	stale.cachedAt = time.Now().Add(-modelFrameIdleTTL - time.Minute)
+	b.modelFrames[idle.Key()] = stale
+	b.schedMu.Unlock()
+
+	// Caching a frame for another key runs the maintenance sweep: the idle
+	// key is out, the fresh key in.
+	fresh := schedulerwire.ModelPriority{Engine: "ollama", Model: "fresh-model", Nodes: []string{"n2"}}
+	freshGen, freshOK := b.cacheModelFrame(fresh)
+	require.True(t, freshOK, "a frame for a new key was treated as a duplicate")
+	require.Equal(t, uint64(1), freshGen, "a new key's first frame did not start its generation counter at 1")
+
+	b.schedMu.Lock()
+	_, idleCached := b.modelFrames[idle.Key()]
+	_, freshCached := b.modelFrames[fresh.Key()]
+	b.schedMu.Unlock()
+	require.False(t, idleCached, "the idle key's frame survived a whole TTL without an emission")
+	require.True(t, freshCached, "the maintenance sweep evicted the fresh key along with the idle one")
+
+	b.setProxy(proxy) // replacement proxy starts with no scheduler state
+
+	replayed := make(chan struct{})
+	go func() {
+		b.repushPriority(context.Background())
+		close(replayed)
+	}()
+
+	require.NoError(t, proxySide.SetDeadline(time.Now().Add(2*time.Second)), "set proxy pipe deadline")
+	codec := NewCodec(proxySide)
+
+	// Read the replay to its end — every frame the repush sends, until the
+	// pipe goes quiet — so map iteration order cannot hide a second frame:
+	// the evicted key must not be replayed from any position.
+	var replayedFrames []schedulerwire.ModelPriority
+	for {
+		request, err := codec.Read()
+		if err != nil {
+			break
+		}
+		require.Equal(t, "model/set-priority", request.Method, "replayed request method")
+		var frame schedulerwire.ModelPriority
+		require.NoError(t, json.Unmarshal(request.Params, &frame), "decode replayed model frame")
+		require.NoError(t, codec.Respond(request.ID, map[string]any{}), "respond to model frame replay")
+		replayedFrames = append(replayedFrames, frame)
+	}
+	waitSchedulerTestChannel(t, replayed, "priority replay did not finish")
+
+	require.Len(t, replayedFrames, 1, "the replay must carry only the fresh key's frame — the evicted idle key is not replayed")
+	require.True(t, fresh.SameFrame(replayedFrames[0]), "replayed frame (%v), want (%v)", replayedFrames[0], fresh)
+	require.Equal(t, freshGen, replayedFrames[0].Generation, "the replay reuses the cached generation")
+}
+
 func waitSchedulerTestChannel(t *testing.T, ch <-chan struct{}, failure string) {
 	t.Helper()
 	select {
