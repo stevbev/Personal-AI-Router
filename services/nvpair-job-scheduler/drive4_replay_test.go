@@ -319,16 +319,23 @@ func TestPredictedSeconds_Drive4ReplaySurfaceReadsBackTheGradedFit(t *testing.T)
 // oracle for the drive-4 replay fixture. The per-row p50 bar is retired for
 // expected-value models: the PRIMARY grading statistic is the MEAN relative
 // error, mean((predicted−actual)/actual), within ±25%, and p50/median and
-// per-wave quantiles are RECORDED as documented spread — never gates.
+// per-wave quantiles are RECORDED as documented spread — never gates. This
+// is a weaker ongoing fixture-integrity check than the p50 reproduction it
+// replaces: the old oracle pinned drive-4's exact reported grades, while a
+// ±25% band around the mean would let the fixture drift within it unnoticed.
 //
-// Grading scope is R2A-20's "per engine ... at c≥4": the engine's combined
-// c≥4 rows, which is also drive 4's own PRIMARY (it graded the 16-row
-// combined, task-10-report §12.5). The level arms below record their mean AND
-// p50 as that spread. The recorded per-level ollama c8 numbers are exactly why
-// the bar moved: its p50 row waited 1τ against the 1.5τ expectation (p50
-// +27.4%) and its per-level mean sits at +32.9% — a high-variance level's
-// per-row and per-level statistics swing outside the bar, while the engine's
-// combined mean (+12.8%), the statistic R2A-20 gates, does not.
+// Grading scope is a DISCLOSED DEVIATION from R2A-20's letter, pending
+// requester ratification at the drive-5 record. The ruling says "per engine
+// per level at c≥4"; this gate grades the engine's COMBINED c≥4 rows instead,
+// because the literal per-level reading would pin ollama c8's +32.9% level
+// mean — a structurally artifact-laden number from drive-4's static-capacity
+// grading state (task-15-report §"Task 16" §2). The combined scope is also
+// drive 4's own PRIMARY (it graded the 16-row combined, task-10-report
+// §12.5). The level arms below record their mean AND p50 as that spread; the
+// recorded per-level ollama c8 numbers are exactly why the bar moved: its p50
+// row waited 1τ against the 1.5τ expectation (p50 +27.4%) and its per-level
+// mean sits at +32.9%, while the engine's combined mean (+12.8%) — the
+// statistic this gate checks — does not.
 func TestPredictedSeconds_Drive4ReplayGradesOnMeanError(t *testing.T) {
 	base := time.Unix(1_700_000_000, 0)
 	const bar = drive4ArmBar
@@ -601,16 +608,33 @@ func TestPredictedSeconds_NoFifoWaveShapeCoversAllFiveReplayArms(t *testing.T) {
 // honest shape's compliance with R2A-19's ruled properties — it satisfies
 // every property the ruling names; what it cannot satisfy is drive-4's
 // p50 oracle (the test above). The sweep covers the ruling's three
-// requirements over the whole reachable state space:
+// requirements across I = 1..16 and every stated capacity the drives' record
+// contains (ollama 2, llamacpp 4, vLLM 32 — F = 1..32), plus the
+// non-positive stated counts a stalled or inconsistent capacity feed can
+// produce (F = 0, −1):
 //
 //   - bounded: 1 ≤ f ≤ 1+k, never below the no-wait price, never above the
 //     old R2A-16 worst-case envelope;
 //   - monotone: non-decreasing in I, non-increasing in F, strictly
-//     increasing in I once F is exceeded;
-//   - absent facts: factor 1 at or below stated capacity (the trigger is
-//     unchanged, so the nil guard and the fitted gate are untouched).
+//     increasing in I once F is exceeded — the F ≥ 1 claims; at F ≤ 0 the
+//     factor is the constant 1, so there is nothing left to be monotone in;
+//   - absent facts: factor 1 at or below stated capacity, and at any
+//     non-positive stated count — a stalled feed's stated-full record or an
+//     inconsistent usage-above-ceiling record is no statement, never a
+//     divisor and never a discount (the trigger is unchanged, so the nil
+//     guard and the fitted gate are untouched).
 func TestExpectedJoinerWaitFactor_HoldsTheRuledEnvelopeAndMonotonicity(t *testing.T) {
-	for freeSlots := 1; freeSlots <= 8; freeSlots++ {
+	// Non-positive stated counts are no statement: a stalled capacity feed
+	// freezes a stated-full record (F=0), and an inconsistent record can
+	// price usage above the ceiling (F<0). Neither may divide, discount, or
+	// panic — the factor is the constant 1 there.
+	for _, freeSlots := range []int{0, -1} {
+		for inFlight := 1; inFlight <= 16; inFlight++ {
+			assert.Equal(t, 1.0, expectedJoinerWaitFactor(inFlight, freeSlots),
+				"I=%d F=%d: a non-positive stated count is no statement — factor 1, no panic", inFlight, freeSlots)
+		}
+	}
+	for freeSlots := 1; freeSlots <= 32; freeSlots++ {
 		for inFlight := 1; inFlight <= 16; inFlight++ {
 			factor := expectedJoinerWaitFactor(inFlight, freeSlots)
 			if inFlight <= freeSlots {

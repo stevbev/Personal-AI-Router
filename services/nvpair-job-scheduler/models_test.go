@@ -314,16 +314,16 @@ func observeFittedContentionSamples(t *testing.T, m *Manager, host, engine, mode
 }
 
 // TestModelOrderAt_InFlightOverflowRanksBehindIdleTwin: the ranking-level
-// wiring pin for R2A-16 — the admission wait must reach the comparator
-// through the owner row, not just the estimator, and it must be the ONLY
-// thing that moves an owner. Each arm's expected order is one a missing or
-// mis-wired wait term would flip, and the host names are chosen so a tie
-// falls to UUID order against the expected winner — exactly as the pre-wait
-// code orders it. Subtest 1 deliberately pairs DIFFERENT surfaces: a
-// same-surface pair would order the same whether or not the wait fired,
-// because §6.5's concurrency term alone already lifts a joining owner's
-// price (the 6.4 s vs 6.0 s lesson below) — the wait has to overcome that
-// lift to be visible in the order at all.
+// wiring pin for the admission wait (R2A-16's term, re-specced under R2A-20)
+// — it must reach the comparator through the owner row, not just the
+// estimator, and it must be the ONLY thing that moves an owner. Each arm's
+// expected order is one a missing or mis-wired wait term would flip, and the
+// host names are chosen so a tie falls to UUID order against the expected
+// winner — exactly as the pre-wait code orders it. Subtest 1 deliberately
+// pairs DIFFERENT surfaces: a same-surface pair would order the same whether
+// or not the wait fired, because §6.5's concurrency term alone already lifts
+// a joining owner's price (the 6.4 s vs 6.0 s lesson below) — the wait has
+// to overcome that lift to be visible in the order at all.
 func TestModelOrderAt_InFlightOverflowRanksBehindIdleTwin(t *testing.T) {
 	now := time.Unix(1_700_000_000, 0)
 
@@ -339,8 +339,9 @@ func TestModelOrderAt_InFlightOverflowRanksBehindIdleTwin(t *testing.T) {
 		]`)
 		// uuid-a-queued measures fast (200 tokens/s solo decode, 1.1 one
 		// bucket deep) but joins three in flight against two free slots:
-		// k=1 wave quantum on its 4.2 s execution (2.0 prefill + 2.2 decode
-		// at the clamped 1.1) prices 8.4 s. uuid-b-idle measures slow (100
+		// the expected-joiner factor 1.5 over the four competitors' waits
+		// {0,0,1,1}τ on its 4.2 s execution (2.0 prefill + 2.2 decode at
+		// the clamped 1.1) prices 6.3 s. uuid-b-idle measures slow (100
 		// tokens/s) but waits for nothing: 6.0 s. Without the wait the fast
 		// owner leads at 4.2 s; the pin only passes if the stated overflow
 		// alone puts it behind.
@@ -370,8 +371,9 @@ func TestModelOrderAt_InFlightOverflowRanksBehindIdleTwin(t *testing.T) {
 
 		// Both price the clamped 6.4 s execution — c=3 and c=2 both sit at
 		// or past the bucket-2 anchor — with no wait: neither overflows.
-		// The tie falls to UUID order; a wait that fired on room (a flipped
-		// or absolute-value k) would charge one owner and reorder.
+		// The tie falls to UUID order; a wait that fired on room (a factor
+		// above 1 at or below stated capacity) would charge one owner and
+		// reorder.
 		assert.Equal(t, []string{"uuid-a-atfree", "uuid-b-roomy"}, order,
 			"in-flight at or below free capacity prices the execution alone")
 	})
@@ -391,13 +393,46 @@ func TestModelOrderAt_InFlightOverflowRanksBehindIdleTwin(t *testing.T) {
 		order, _, _ := m.modelOrderAt("llamacpp", "big.gguf", now)
 
 		// Both join five in flight on the same 6.4 s execution. uuid-b-mild
-		// states four free slots and overflows by one: k=1 doubles it to
-		// 12.8 s. uuid-a-unstated states no capacity at all — no statement,
-		// never zero-slots-full — and keeps the 6.4 s execution; had its nil
-		// read as zero free slots, k=5 would price it at 38.4 s and flip
-		// the order.
+		// states four free slots and overflows by one: the expected-joiner
+		// factor 4/3 over the six competitors' waits {0,0,0,0,1,1}τ lifts
+		// it to 8.5 s. uuid-a-unstated states no capacity at all — no
+		// statement, never zero-slots-full — and keeps the 6.4 s execution,
+		// unstated and uncharged.
 		assert.Equal(t, []string{"uuid-a-unstated", "uuid-b-mild"}, order,
 			"free slots unstated is no statement: the overflow prices nothing")
+	})
+
+	t.Run("a stale stated-full record reads as no statement, never as a divisor", func(t *testing.T) {
+		m := NewManager(NewCodec(nopRW{}), time.Second)
+		observeAt(t, m, now, `[
+			{"id":"node-a","hostUuid":"uuid-a-stale-full","capacityByEngine":{"llamacpp":{
+				"engine":"llamacpp","slotsTotal":4,"slotsInUse":4,
+				"models":[{"name":"big.gguf","loaded":true,"inFlightEngine":3}]}}},
+			{"id":"node-b","hostUuid":"uuid-b-idle","capacityByEngine":{"llamacpp":{
+				"engine":"llamacpp","slotsTotal":4,"slotsInUse":2,
+				"models":[{"name":"big.gguf","loaded":true}]}}}
+		]`)
+		// The capacity feed went silent on uuid-a: its stated-full record
+		// (usage == ceiling, stated free = 0) is stale, so it reads as an
+		// unknown ceiling and stays eligible — but its unclamped stated
+		// count still reaches pricing. Ages the receipt stamp exactly as
+		// TestModelOrderAt_StaleRecordIsUnknown does.
+		m.mu.Lock()
+		m.capacityAt["uuid-a-stale-full"] = now.Add(-capacityFreshness - time.Second)
+		m.mu.Unlock()
+		// Fitted estimates at now: the wait has its curve, and pricing runs.
+		observeFittedContentionSamples(t, m, "uuid-a-stale-full", "llamacpp", "big.gguf", now, 4_000, 4_200)
+		observeFittedContentionSamples(t, m, "uuid-b-idle", "llamacpp", "big.gguf", now, 6_000, 6_400)
+
+		order, _, _ := m.modelOrderAt("llamacpp", "big.gguf", now)
+
+		// Without the non-positive guard, stated free = 0 divides by zero
+		// inside the wave arithmetic and the ranking panics. With it: no
+		// statement, no wait — uuid-a measures fast (a 4.2 s execution) and
+		// leads uuid-b's 6.0 s; the stale-full host is never blackholed nor
+		// panicked out of the frame.
+		assert.Equal(t, []string{"uuid-a-stale-full", "uuid-b-idle"}, order,
+			"a stale stated-full record prices no wait and keeps the fast owner leading")
 	})
 }
 

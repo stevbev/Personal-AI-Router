@@ -622,6 +622,35 @@ func TestPredictedSeconds_AddsWaitOnTopOfExecutionWithoutReInflating(t *testing.
 	assert.InDelta(t, 3.5*roomy, waited, 1e-9, "waited = factor × execution: the split, never a re-inflated execution")
 }
 
+// TestPredictedSeconds_NonPositiveStatedSlotsAreNoStatement pins the
+// hardening the shape's review demanded: a stated free-slot count below one
+// is not a statement about capacity. Two reachable wire states produce one —
+// a stale record frozen at slots-in-use == slots-total (the capacity feed
+// went silent with the host full, so stated = 0), and an inconsistent record
+// with usage above the ceiling (stated < 0) — and on a FITTED surface both
+// must price the execution alone. Zero would divide by zero inside the wave
+// arithmetic; negative would price the wait as a discount that ranks the
+// saturated host FIRST, violating the factor ≥ 1 invariant. The guard lives
+// in expectedJoinerWaitFactor itself, so every caller is covered; the
+// doctrine is models.go's "unknown never constrains".
+func TestPredictedSeconds_NonPositiveStatedSlotsAreNoStatement(t *testing.T) {
+	manager := NewManager(NewCodec(nopRW{}), time.Second)
+	base := time.Unix(1_700_000_000, 0)
+	storeOllamaShapeSurface(t, manager, base)
+
+	// c=6 (I=5) on the fitted surface prices the 7.600 s execution alone —
+	// the roomy price from the no-double-count pin.
+	statedFull, statedOver := 0, -1
+	secs, ok := manager.predictedSecondsAt("llamacpp", "big.gguf", "uuid-a", 5, &statedFull, 400, 0, 400, base)
+	require.True(t, ok, "a fitted, fresh estimate predicts — a non-positive statement reads as no statement, not unknown")
+	assert.InDelta(t, 7.600, secs, 1e-9, "a stale stated-full record (F=0) prices the execution alone — no panic, no wait")
+
+	secs, ok = manager.predictedSecondsAt("llamacpp", "big.gguf", "uuid-a", 5, &statedOver, 400, 0, 400, base)
+	require.True(t, ok)
+	assert.InDelta(t, 7.600, secs, 1e-9, "an inconsistent record (F<0) prices the execution alone — never a negative discount")
+	assert.Greater(t, secs, 0.0, "the saturated host can never price at or below zero and jump the queue")
+}
+
 // TestPredictedSeconds_DegradesToTodayWithoutFitOrFacts pins the degradation
 // arms: a single-bucket key keeps today's behavior exactly — the fit never
 // runs, so neither the curve nor the wait fires, and a busy-but-has-free-

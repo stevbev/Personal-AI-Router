@@ -393,16 +393,27 @@ func contentionMultiplier(buckets [observationBucketCount]obsBucket, soloRate fl
 //
 // The factor is bounded [1, 1+k], k = in-flight − freeSlots: never below the
 // no-wait price, and never above R2A-16's old k·τ worst case, which survives
-// here ONLY as the ceiling pin — the N-uniform mean is provably below it (the
-// last position's ⌈(I+1)/F⌉−1 already is), so the bound pins, it does not
-// correct, and TestExpectedJoinerWaitFactor_HoldsTheRuledEnvelopeAndMonotonicity
-// holds it across the reachable state space. Monotone: non-decreasing in I,
-// non-increasing in F, strictly increasing in I once F is exceeded, so ranking
-// never sees a deeper queue price cheaper. It returns 1 unless the load
-// overflows the stated slots — the nil-guard and the P-B2 fitted gate upstream
-// are untouched, and the wait still only rides a known, fitted estimate.
+// here ONLY as the ceiling pin. The bound is a statement about the MEAN over
+// all positions, not about any single one: at F=1, I=2 the deepest position
+// waits 2τ against k=1τ, yet the mean wait is exactly k — the earlier
+// positions' shorter waits balance it — and the sweep verifies mean ≤ k
+// across the states it covers (F = 1..32, I = 1..16, plus the non-positive
+// counts below). So the bound pins, it does not correct:
+// TestExpectedJoinerWaitFactor_HoldsTheRuledEnvelopeAndMonotonicity.
+// Monotone: non-decreasing in I, non-increasing in F, strictly increasing in
+// I once F is exceeded, so ranking never sees a deeper queue price cheaper.
+//
+// It returns 1 unless the load overflows the stated slots — and a stated
+// count below one is no statement: a stalled capacity feed freezes a
+// stated-full record (freeSlots = 0, which would divide by zero in the wave
+// arithmetic), and an inconsistent record can carry usage above the ceiling
+// (freeSlots < 0, which would price the wait as a negative discount that
+// ranks the saturated host first). Both read as the unstated case, per
+// models.go's "unknown never constrains"; the guard sits here, where every
+// caller is covered. The nil-guard and the P-B2 fitted gate upstream are
+// untouched, and the wait still only rides a known, fitted estimate.
 func expectedJoinerWaitFactor(inFlight, freeSlots int) float64 {
-	if inFlight <= freeSlots {
+	if freeSlots < 1 || inFlight <= freeSlots {
 		return 1
 	}
 	competitors := inFlight + 1
