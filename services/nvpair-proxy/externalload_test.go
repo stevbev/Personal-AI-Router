@@ -284,3 +284,89 @@ func TestExternalLoad_AggregatesNeverCarryRequestIdentity(t *testing.T) {
 	// The marker — request content — reaches no outbound frame.
 	assert.NotContains(t, rec.String(), marker, "an outbound JSON-RPC frame carries request content")
 }
+
+// TestExternalLoad_ClampsGapPerModel pins the clamp: each model's contribution
+// is floored at zero BEFORE models net, so a transient own>stated reading can
+// never drag the window mean negative or below the floor, and PAIR's own
+// traffic on one model can never subtract from another model's real gap.
+func TestExternalLoad_ClampsGapPerModel(t *testing.T) {
+	tc := anyCase(t)
+	t0 := time.Now()
+
+	t.Run("transient own above stated contributes zero, never negative", func(t *testing.T) {
+		disc := NewDiscovery()
+		disc.AddManual(externalCapacityNode("ext-node", tc.profile.Name, "ext-model", t0, capacityInt(4)))
+		p := newTestProxy(tc.profile, NewCodec(&recRW{}), disc, tc.profile.FacadePort)
+		seedPairDispatch(p, tc.profile.Name, "ext-node", "ext-model", 1)
+
+		// First sweep: stated 4 against own 1 — a gap of three.
+		p.sweepExternalLoad(t0)
+
+		// The engine's record can lag PAIR's dispatch count by up to
+		// capacityFreshness: restated at one while PAIR's burst is at three,
+		// the raw reading is −2. Clamped, the sample contributes zero and
+		// the window mean stays 1.5; unclamped it reads −2 and drags the
+		// mean to 0.5, below the floor a true sustained gap earned.
+		disc.AddManual(externalCapacityNode("ext-node", tc.profile.Name, "ext-model", t0.Add(90*time.Second), capacityInt(1)))
+		seedPairDispatch(p, tc.profile.Name, "ext-node", "ext-model", 3)
+		p.sweepExternalLoad(t0.Add(90 * time.Second))
+
+		entry := externalLoadEntryOf(t, p, tc.profile.Name, "ext-node")
+		require.Len(t, entry.gaps, 2, "both sweeps sampled the node")
+		assert.Equal(t, 0, entry.gaps[1].gap, "a transient own>stated reading contributes zero, never a negative")
+		assert.InEpsilon(t, 1.5, entry.gapMean, 1e-9, "the clamped sample leaves the window mean above the floor")
+	})
+
+	t.Run("own traffic on one model cannot mask another model's gap", func(t *testing.T) {
+		disc := NewDiscovery()
+		node := prNode("ext-node")
+		node.Capacity = &noderec.EngineCapacity{
+			Engine:         tc.profile.Name,
+			ObservedAtUnix: t0.Unix(),
+			Models: []noderec.ModelEntry{
+				{Name: "ext-a", InFlightEngine: capacityInt(5)},
+				// A stated zero is a fact: the engine reports no in-flight
+				// work on ext-b, while PAIR itself has three there.
+				{Name: "ext-b", InFlightEngine: capacityInt(0)},
+			},
+		}
+		disc.AddManual(node)
+		p := newTestProxy(tc.profile, NewCodec(&recRW{}), disc, tc.profile.FacadePort)
+		seedPairDispatch(p, tc.profile.Name, "ext-node", "ext-b", 3)
+
+		p.sweepExternalLoad(t0)
+
+		// Netting before clamping would report 5 − 3 = 2, letting PAIR's own
+		// traffic on ext-b mask ext-a's real external gap. The clamp reports
+		// ext-a's five whole.
+		entry := externalLoadEntryOf(t, p, tc.profile.Name, "ext-node")
+		assert.InEpsilon(t, 5.0, entry.gapMean, 1e-9,
+			"one model's own traffic never nets against another model's external gap")
+	})
+}
+
+// TestExternalLoad_RiseAfterZeroSeedStaysMeasurable pins the zero-baseline
+// guard: a baseline seeded at zero TTFB is no valid baseline — percent growth
+// over zero is undefined and the TTFB ledger itself reads zero as no opinion —
+// so the first positive observation replaces it. The broken shape pinned
+// divergence at zero forever, disabling the TTFB signal for the entry.
+func TestExternalLoad_RiseAfterZeroSeedStaysMeasurable(t *testing.T) {
+	tc := anyCase(t)
+	disc := NewDiscovery()
+	disc.AddManual(prNode("ext-node"))
+	p := newTestProxy(tc.profile, NewCodec(&recRW{}), disc, tc.profile.FacadePort)
+	t0 := time.Now()
+
+	// The first observation seeds the baseline at zero (sub-millisecond TTFB
+	// truncates to 0 ms), then the node slows in two steps.
+	seedTtfbEma(t, p, tc.profile.Name, "ext-node", "ext-model", 0)
+	p.sweepExternalLoad(t0)
+	seedTtfbEma(t, p, tc.profile.Name, "ext-node", "ext-model", 400)
+	p.sweepExternalLoad(t0.Add(90 * time.Second))
+	seedTtfbEma(t, p, tc.profile.Name, "ext-node", "ext-model", 800)
+	p.sweepExternalLoad(t0.Add(180 * time.Second))
+
+	entry := externalLoadEntryOf(t, p, tc.profile.Name, "ext-node")
+	assert.InEpsilon(t, 100.0, entry.divergencePct, 1e-9,
+		"a genuine rise after a zero seed is measured against the replaced baseline, not pinned at zero")
+}

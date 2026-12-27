@@ -274,7 +274,16 @@ func (p *Proxy) foldExternalLoadLocked(entry *externalLoadEntry, key externalNod
 		}
 		gap := 0
 		for name, stated := range statedByModel {
-			gap += stated - ownByModel[name]
+			// Clamp per model, BEFORE models net: PAIR's dispatch count moves
+			// the instant a request lands while the engine's stated record can
+			// lag by up to capacityFreshness, so a transient own>stated
+			// reading is real and contributes zero — never a negative that
+			// drags the window mean below the floor a true sustained gap
+			// earned. And PAIR's own traffic on one model must never subtract
+			// from another model's genuine external gap.
+			if excess := stated - ownByModel[name]; excess > 0 {
+				gap += excess
+			}
 		}
 		entry.gaps = append(entry.gaps, externalGapSample{at: now, gap: gap})
 	}
@@ -309,12 +318,18 @@ func (p *Proxy) foldExternalLoadLocked(entry *externalLoadEntry, key externalNod
 			// reset it rather than measure a rise against a frozen opinion.
 			entry.baselineSeeded = false
 		}
-		if !entry.baselineSeeded {
+		if !entry.baselineSeeded || entry.baselineMs <= 0 {
 			// The first observation seeds the baseline; there is no earlier
-			// figure to diverge from yet, so the divergence stays zero.
+			// figure to diverge from yet, so the divergence stays zero. A
+			// zero baseline is no baseline — percent growth over zero is
+			// undefined, and the TTFB ledger itself reads zero as no opinion
+			// — so a zero seed is replaced by the first positive observation
+			// instead of pinning divergence at zero for the entry's whole
+			// life. A rise from a zero seed is therefore re-anchored, never
+			// flagged: no fabricated percentage over an undefined base.
 			entry.baselineMs = current
 			entry.baselineSeeded = true
-		} else if entry.baselineMs > 0 {
+		} else {
 			// Read the rise before the fold absorbs it.
 			entry.divergencePct = (current - entry.baselineMs) / entry.baselineMs * 100
 			// The fold step is elapsed-over-window, so the baseline's time
