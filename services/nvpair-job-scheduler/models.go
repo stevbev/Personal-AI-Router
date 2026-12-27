@@ -403,18 +403,34 @@ func (m *Manager) rankModelOwnersLocked(engine, model string, live []modelOwner,
 		state, ok := m.telemetry[o.host]
 		pressure := effectiveGPUPressure(state, ok, now)
 		free := -1
+		// R2A-16 reads free slots as a statement or not at all: unstated slots
+		// are nil — no statement — never zero-slots-full, so the prediction's
+		// admission wait can never fire on an owner that said nothing about
+		// capacity. The tie-break's free keeps its -1 unstated sentinel.
+		var freeSlots *int
 		if o.record.SlotsTotal != nil && o.record.SlotsInUse != nil {
-			free = *o.record.SlotsTotal - *o.record.SlotsInUse
+			stated := *o.record.SlotsTotal - *o.record.SlotsInUse
+			free = stated
+			freeSlots = &stated
 		}
 		// §6.5's expected_concurrency: the owner's current in-flight count for
 		// the model. predictedSeconds prices the request joining that load (it
 		// adds the new request's own +1); the proxy layers its reservations on
 		// top at dispatch. Unstated reads as no known contention.
+		//
+		// R2A-10/R2A-16: expectedConcurrency is InFlightEngine alone — proxy
+		// state never crosses the wire — and the admission wait rides this same
+		// value. When the owner states free slots and this in-flight load
+		// overflows them, the priced seconds come back as execution × (1 + k),
+		// k = in-flight − free slots: the wait for a slot release priced in
+		// wave quanta of the request's own execution and added on top of it,
+		// never folded into the execution term. Unstated slots or no overflow
+		// price exactly the execution.
 		expectedConcurrency := 0
 		if o.row.InFlightEngine != nil {
 			expectedConcurrency = *o.row.InFlightEngine
 		}
-		secs, known := m.predictedSecondsLocked(engine, model, o.host, expectedConcurrency, promptEst, 0, outputEst, now)
+		secs, known := m.predictedSecondsLocked(engine, model, o.host, expectedConcurrency, freeSlots, promptEst, 0, outputEst, now)
 		elsewhere := o.servingElsewhere(model)
 		if known {
 			if !elsewhere {

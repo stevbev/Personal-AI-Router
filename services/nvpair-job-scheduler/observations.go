@@ -118,11 +118,15 @@ type obsTokenPriors struct {
 // bucket-1 anchor and contention the fitted per-extra-concurrency penalty
 // (rulings P-B1, P-B2); both are populated exactly when usable says they
 // may be read, and a zero where usable is false means "no fit yet" — which
-// must never be read as "zero rate".
+// must never be read as "zero rate". fitted records whether the P-B2 gate
+// let the contention fit run at all: a zero contention with fitted false is
+// "fit off, every concurrency prices at the solo rate", not a measured
+// zero-penalty curve, and R2A-16/R2A-17 read the difference.
 type modelEstimate struct {
 	rateTps      float64
 	soloRate     float64
 	contention   float64
+	fitted       bool
 	samples      int
 	bucketCounts [observationBucketCount]int
 	lastSeen     time.Time
@@ -247,7 +251,7 @@ func fitObservationEstimate(stored obsBuckets) modelEstimate {
 	}
 	if solo, ok := estimateSoloRate(stored.buckets); ok {
 		estimate.soloRate = solo
-		estimate.contention = estimateContention(stored.buckets, solo)
+		estimate.contention, estimate.fitted = estimateContention(stored.buckets, solo)
 		estimate.usable = true
 	}
 	return estimate
@@ -286,15 +290,17 @@ func estimateSoloRate(buckets [observationBucketCount]obsBucket) (tps float64, o
 // against x = concurrency − 1, pooled over every bucket that clears
 // estimateBucketMinSamples samples and can state a rate — and only once
 // estimateContentionMinSamples samples total are spread across at least two
-// such buckets. Below the gates it returns 0: the solo rate serves every
-// concurrency, so thin data never predicts better than solo. A fitted slope
-// below zero — deeper concurrency measured faster than solo, which is noise
-// rather than physics — clamps up to the ruled c_fit ≥ 0 for the same
-// reason. The anchor bucket sits at x = 0 and contributes nothing to the
-// slope; it still counts toward the two-bucket spread and the sample total.
-func estimateContention(buckets [observationBucketCount]obsBucket, soloRate float64) float64 {
+// such buckets. Below the gates it returns 0 with fitted false: the solo
+// rate serves every concurrency, so thin data never predicts better than
+// solo — and R2A-16/R2A-17 must not read the gated zero as a measured
+// curve. A fitted slope below zero — deeper concurrency measured faster
+// than solo, which is noise rather than physics — clamps up to the ruled
+// c_fit ≥ 0 for the same reason. The anchor bucket sits at x = 0 and
+// contributes nothing to the slope; it still counts toward the two-bucket
+// spread and the sample total.
+func estimateContention(buckets [observationBucketCount]obsBucket, soloRate float64) (contention float64, fitted bool) {
 	if soloRate <= 0 {
-		return 0
+		return 0, false
 	}
 	var totalSamples, fitEligible int
 	var sumXY, sumXX float64
@@ -314,9 +320,58 @@ func estimateContention(buckets [observationBucketCount]obsBucket, soloRate floa
 		sumXX += x * x
 	}
 	if totalSamples < estimateContentionMinSamples || fitEligible < 2 {
-		return 0
+		return 0, false
 	}
-	return max(sumXY/sumXX, 0)
+	return max(sumXY/sumXX, 0), true
+}
+
+// contentionMultiplier returns the decode-rate divisor at the request's
+// concurrency for ruling R2A-17: 1 while the P-B2 gate keeps the fit off
+// (thin data prices every concurrency at the solo rate), and otherwise the
+// populated buckets' measured multipliers joined piecewise-linearly —
+// monotone by construction, because a running max keeps a deeper bucket
+// that happens to measure faster than its predecessor from pulling the
+// curve below what an earlier bucket already measured, and never below
+// solo. Outside the populated range the curve CLAMPS to the nearest
+// populated bucket's multiplier: the linear term's habit of extrapolating
+// off the end in either direction is exactly the vLLM +0.432 over-prediction
+// (a c=8 request priced at x=7 against a fit whose deepest samples sat at
+// x=4), and the clamp is direction-honest — pricing 7-deep on a mild curve
+// never exceeds the last populated bucket's penalty.
+//
+// Bucket i populates under the existing P-B2 sample discipline — at least
+// estimateBucketMinSamples samples and a stateable pooled rate — and sits at
+// x = i, the same convention the fit itself uses (bucket 5 is the "5+"
+// bucket, clipped). Bucket 1 is the anchor by definition: x = 0, multiplier
+// 1, the solo rate measured against itself.
+func contentionMultiplier(buckets [observationBucketCount]obsBucket, soloRate float64, fitted bool, concurrency int) float64 {
+	if !fitted || soloRate <= 0 {
+		return 1
+	}
+	x := float64(max(concurrency, 1) - 1)
+	prevX, prevMultiplier := 0.0, 1.0 // the bucket-1 anchor
+	running := 1.0
+	for i, bucket := range buckets {
+		if i == 0 {
+			continue
+		}
+		rate, ok := bucket.pooledDecodeRate()
+		if !ok || bucket.samples < estimateBucketMinSamples {
+			continue
+		}
+		if m := soloRate / rate; m > running {
+			running = m
+		}
+		at := float64(i)
+		if x <= at {
+			// The query sits between the previous populated anchor and this
+			// one: interpolate; exactly on an anchor, take it.
+			fraction := (x - prevX) / (at - prevX)
+			return prevMultiplier + fraction*(running-prevMultiplier)
+		}
+		prevX, prevMultiplier = at, running
+	}
+	return running // clamped above the last populated bucket
 }
 
 // estimatePrefillRate derives the key's prompt-processing rate from the
@@ -336,33 +391,46 @@ func estimatePrefillRate(buckets [observationBucketCount]obsBucket) (tps float64
 }
 
 // predictedSeconds prices one request at (engine, model) on one host with
-// §6.5's decode math over the fit:
+// §6.5's decode math over the fit, plus R2A-16's admission wait:
 //
-//	predicted = max(prompt_est − cache_est, 0)/prefill
-//	          + output_est/decode_rate(expected_concurrency + 1)
+//	execution = max(prompt_est − cache_est, 0)/prefill
+//	           + output_est/decode_rate(expected_concurrency + 1)
 //
-//	decode_rate(c) = soloRate/(1 + contention×(c − 1))
+//	decode_rate(c) = soloRate/contention_multiplier(c)
 //
+//	predicted = execution × (1 + k), k = max(in-flight − free_slots, 0)
+//
+// The multiplier is R2A-17's clamped curve — the populated buckets' measured
+// multipliers joined piecewise-linearly, clamped outside the populated range
+// — not the linear line extrapolated off the end. The wait factor is
+// R2A-16: when a fitted surface states free slots and the in-flight load
+// exceeds them, the request queues for k = in-flight − free_slots slot
+// releases before its own execution window can start, so it waits k quanta
+// of that window on top (drive 3's ollama actuals rose in waves one full
+// execution long while the flat price missed them by up to −71.7%). A nil
+// freeSlots is no statement — the factor stays 1, never a guessed wait from
+// assumed capacity — and a surface that never cleared the P-B2 fit gate also
+// keeps the factor at 1: the wait term only rides a known, fitted estimate.
 // The load penalty of §6.5 is zero here — its C1–C4 terms live in the
 // comparator (coldLoadPenaltySeconds and the C4 strict penalty in models.go)
-// and layer on top of this value. The result is degraded
-// but ordered toward the unknown band per P-B4, and never negative: every
-// term is non-negative by construction (cached work discounts at most to
-// zero, counts clamp at zero, and contention ≥ 0 only ever lengthens the
-// decode). ok=false is the unknown verdict: no key, no solo anchor, no
-// prefill rate where uncached prompt work needs one, or age past the P-B4
-// boundary — unknowns rank after estimated hosts and must never read as
-// zero seconds.
-func (m *Manager) predictedSeconds(engine, model string, host string, expectedConcurrency int, promptEst, cacheEst, outputEst int) (secs float64, ok bool) {
-	return m.predictedSecondsAt(engine, model, host, expectedConcurrency, promptEst, cacheEst, outputEst, time.Now())
+// and layer on top of this value. The result is degraded but ordered toward
+// the unknown band per P-B4, and never negative: every term is non-negative
+// by construction (cached work discounts at most to zero, counts clamp at
+// zero, the multiplier never drops below the solo anchor, and the wait
+// factor is ≥ 1). ok=false is the unknown verdict: no key, no solo anchor,
+// no prefill rate where uncached prompt work needs one, or age past the
+// P-B4 boundary — unknowns rank after estimated hosts and must never read
+// as zero seconds.
+func (m *Manager) predictedSeconds(engine, model string, host string, expectedConcurrency int, freeSlots *int, promptEst, cacheEst, outputEst int) (secs float64, ok bool) {
+	return m.predictedSecondsAt(engine, model, host, expectedConcurrency, freeSlots, promptEst, cacheEst, outputEst, time.Now())
 }
 
 // predictedSecondsAt exists so the staleness curve can be tested without
 // wall-clock sleeps, the applyObservationAt pattern.
-func (m *Manager) predictedSecondsAt(engine, model string, host string, expectedConcurrency int, promptEst, cacheEst, outputEst int, now time.Time) (secs float64, ok bool) {
+func (m *Manager) predictedSecondsAt(engine, model string, host string, expectedConcurrency int, freeSlots *int, promptEst, cacheEst, outputEst int, now time.Time) (secs float64, ok bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.predictedSecondsLocked(engine, model, host, expectedConcurrency, promptEst, cacheEst, outputEst, now)
+	return m.predictedSecondsLocked(engine, model, host, expectedConcurrency, freeSlots, promptEst, cacheEst, outputEst, now)
 }
 
 // predictedSecondsLocked is predictedSecondsAt for a caller that already
@@ -370,7 +438,7 @@ func (m *Manager) predictedSecondsAt(engine, model string, host string, expected
 // ranking live behind the one mutex. The store's obsBuckets is a value
 // struct: the key's state is copied under the lock and the fit runs from
 // the copy, so a fold landing mid-read cannot be observed half-stored.
-func (m *Manager) predictedSecondsLocked(engine, model string, host string, expectedConcurrency int, promptEst, cacheEst, outputEst int, now time.Time) (secs float64, ok bool) {
+func (m *Manager) predictedSecondsLocked(engine, model string, host string, expectedConcurrency int, freeSlots *int, promptEst, cacheEst, outputEst int, now time.Time) (secs float64, ok bool) {
 	stored, found := m.observations[obsKey{engine: engine, host: host, model: model}]
 	if !found {
 		return 0, false
@@ -396,8 +464,23 @@ func (m *Manager) predictedSecondsLocked(engine, model string, host string, expe
 		secs = float64(uncached) / prefill
 	}
 	decodeConcurrency := max(expectedConcurrency, 0) + 1
-	decodeRate := estimate.soloRate / (1 + estimate.contention*float64(decodeConcurrency-1))
+	// R2A-17: the divisor comes from the populated buckets' measured
+	// multipliers — piecewise-linear between them, clamped outside — never
+	// from the linear term extrapolated past the fit's range.
+	decodeRate := estimate.soloRate / contentionMultiplier(stored.buckets, estimate.soloRate, estimate.fitted, decodeConcurrency)
 	secs += float64(max(outputEst, 0)) / decodeRate
+	// R2A-16: the admission wait. The execution priced above is the request's
+	// own window; when it queues behind in-flight work it waits k =
+	// in-flight − free_slots wave quanta of that same window on top of it,
+	// one slot release per quantum (the conservative envelope of the
+	// observed batched-release waves — see the task report). The term
+	// fires only on a fitted surface with stated slots in overflow: a nil
+	// freeSlots is no statement, never zero-slots-full, and an unfitted
+	// surface has no curve for the wait to ride — both stay at today's
+	// execution alone. Staleness stays last and scales the whole.
+	if estimate.fitted && freeSlots != nil && expectedConcurrency > *freeSlots {
+		secs *= 1 + float64(expectedConcurrency-*freeSlots)
+	}
 	if age > estimateStalenessGrowthStart {
 		secs *= 1 + estimateStalenessPenaltyCap*float64(age-estimateStalenessGrowthStart)/float64(estimateStalenessGrowthStart)
 	}

@@ -377,17 +377,305 @@ func TestEstimateContention_FitAppliesOnlyAfterEightSamplesTwoBuckets(t *testing
 	solo, ok := estimateSoloRate(fitted)
 	require.True(t, ok, "the fixture carries a bucket-1 anchor")
 	require.InDelta(t, 100, solo, 1e-9, "the anchor is the bucket-1 pooled rate")
-	assert.InDelta(t, 0.3, estimateContention(fitted, solo), 1e-9, "the fit recovers the seeded coefficient")
+	contention, fitRan := estimateContention(fitted, solo)
+	assert.True(t, fitRan, "nine samples across three full buckets clear the P-B2 gates")
+	assert.InDelta(t, 0.3, contention, 1e-9, "the fit recovers the seeded coefficient")
 
 	noFit := func(name string, buckets [observationBucketCount]obsBucket) {
 		t.Run(name, func(t *testing.T) {
-			assert.Zero(t, estimateContention(buckets, 100), "below the gate every concurrency must read the solo rate")
+			contention, fitRan := estimateContention(buckets, 100)
+			assert.False(t, fitRan, "below the gate the fit must stay off")
+			assert.Zero(t, contention, "below the gate every concurrency must read the solo rate")
 		})
 	}
 	noFit("seven samples across two full buckets keep the fit off",
 		[observationBucketCount]obsBucket{bucket(4, 400, 4_000), bucket(3, 400, 5_200)})
 	noFit("ten samples with only one full bucket keep the fit off",
 		[observationBucketCount]obsBucket{bucket(8, 400, 4_000), bucket(2, 400, 4_400)})
+}
+
+// storeGentleContentionSeries folds the vLLM-shaped fit fixture into the
+// manager at seenAt for llamacpp/big.gguf/uuid-a through the real intake:
+// buckets 1, 2, and 4 each hold three samples on a mild curve — the decode
+// multipliers over the 100 tokens/s solo are 1.00, 1.05, and 1.15 (400 output
+// tokens over 4 000, 4 200, and 4 600 decoded ms) — and the bucket-1 samples
+// carry 400 prompt tokens inside 2 000 ms of time-to-first-token, so the
+// prefill rate is 200 tokens/s. The deep buckets state no wait (vLLM's wide
+// slot count never makes it wait): their TTFB is prefill only.
+func storeGentleContentionSeries(t *testing.T, manager *Manager, seenAt time.Time) {
+	t.Helper()
+	add := func(count int, sample schedulerwire.Observation) {
+		t.Helper()
+		for range count {
+			sample.Engine, sample.Model, sample.HostUUID = "llamacpp", "big.gguf", "uuid-a"
+			require.Truef(t, manager.applyObservationAt(sample, seenAt), "store the bucket-%d sample", sample.Bucket)
+		}
+	}
+	add(3, schedulerwire.Observation{Bucket: 1, WallMs: 6_000, TTFBMs: 2_000, PromptTokens: 400, OutputTokens: 400})
+	add(3, schedulerwire.Observation{Bucket: 2, WallMs: 6_200, TTFBMs: 2_000, PromptTokens: 400, OutputTokens: 400})
+	add(3, schedulerwire.Observation{Bucket: 4, WallMs: 6_600, TTFBMs: 2_000, PromptTokens: 400, OutputTokens: 400})
+}
+
+// TestPredictedSeconds_ClampsContentionPastThePopulatedRange is ruling
+// R2A-17 on the vLLM-shaped surface: pricing past the populated bucket range
+// clamps to the last populated bucket's multiplier and never extrapolates.
+// The drive-3 miss was exactly this extrapolation — vLLM's "5+" samples sit
+// at x = 4 yet a c=8 request was priced at x = 7 on the linear line (+0.432).
+//
+// Hand-computed on the fixture (solo 100 t/s, prefill 200 t/s, 400 prompt and
+// 400 output tokens priced): at expectedConcurrency 7 (c=8, x=7) the curve
+// clamps to the bucket-4 multiplier 1.15:
+//
+//	400/200            = 2.000 s of prompt processing
+//	400/(100/1.15)     = 4.600 s of decode
+//	total              = 6.600 s
+//
+// The linear model instead extrapolates 1 + 0.05×7 = 1.35 there — 7.400 s —
+// so the clamp must land strictly below it, and every deeper concurrency must
+// price identically: growth past the populated range never increases the
+// estimate.
+func TestPredictedSeconds_ClampsContentionPastThePopulatedRange(t *testing.T) {
+	manager := NewManager(NewCodec(nopRW{}), time.Second)
+	base := time.Unix(1_700_000_000, 0)
+	storeGentleContentionSeries(t, manager, base)
+
+	estimate, ok := manager.observationEstimates("llamacpp", "big.gguf", base)["uuid-a"]
+	require.True(t, ok, "the fixture's host reads back")
+	require.True(t, estimate.usable, "nine samples with a three-sample solo bucket are usable")
+	assert.InDelta(t, 0.05, estimate.contention, 1e-9, "the fit ran: the least-squares slope over the gentle buckets")
+
+	// Inside the populated range the curve interpolates piecewise-linearly:
+	// c=3 (x=2) sits midway between the bucket-2 multiplier (1.05) and the
+	// bucket-4 multiplier (1.15) at 1.10 ⇒ 2.000 + 400/(100/1.10) = 6.400 s.
+	inRange, ok := manager.predictedSecondsAt("llamacpp", "big.gguf", "uuid-a", 2, nil, 400, 0, 400, base)
+	require.True(t, ok)
+	assert.InDelta(t, 6.400, inRange, 1e-9, "c=3 interpolates between the populated multipliers")
+
+	// Past the range: the bucket-4 clamp, strictly below the 7.400 s the
+	// linear extrapolation would charge.
+	clamped, ok := manager.predictedSecondsAt("llamacpp", "big.gguf", "uuid-a", 7, nil, 400, 0, 400, base)
+	require.True(t, ok)
+	assert.InDelta(t, 6.600, clamped, 1e-9, "c=8 prices at the bucket-4 multiplier, clamped")
+	assert.Less(t, clamped, 7.400, "the clamp must stay strictly below the extrapolated 1.35 multiplier")
+
+	// Growth beyond the populated range never increases the estimate: every
+	// concurrency past the last populated bucket clamps to the same 1.15.
+	for _, expectedConcurrency := range []int{8, 9, 12} {
+		secs, ok := manager.predictedSecondsAt("llamacpp", "big.gguf", "uuid-a", expectedConcurrency, nil, 400, 0, 400, base)
+		require.True(t, ok)
+		assert.InDelta(t, 6.600, secs, 1e-9, "c=%d clamps to the same populated multiplier", expectedConcurrency+1)
+	}
+}
+
+// TestPredictedSeconds_BelowTheContentionGatePricesEveryConcurrencyAtSolo
+// pins P-B2's letter under the new curve: a surface that does not clear the
+// fit's gates (six samples across two buckets, below the eight-sample floor)
+// keeps the fit off, and every concurrency — however deep — prices at the
+// solo rate. Thin data never predicts contention it never earned.
+func TestPredictedSeconds_BelowTheContentionGatePricesEveryConcurrencyAtSolo(t *testing.T) {
+	manager := NewManager(NewCodec(nopRW{}), time.Second)
+	base := time.Unix(1_700_000_000, 0)
+	// The gentle curve's buckets 1 and 4 only: six samples, below the gate.
+	solo := schedulerwire.Observation{Bucket: 1, WallMs: 6_000, TTFBMs: 2_000, PromptTokens: 400, OutputTokens: 400}
+	deep := schedulerwire.Observation{Bucket: 4, WallMs: 6_600, TTFBMs: 2_000, PromptTokens: 400, OutputTokens: 400}
+	for _, sample := range []schedulerwire.Observation{solo, deep} {
+		for range 3 {
+			sample.Engine, sample.Model, sample.HostUUID = "llamacpp", "big.gguf", "uuid-a"
+			require.True(t, manager.applyObservationAt(sample, base), "store the bucket-%d sample", sample.Bucket)
+		}
+	}
+
+	estimate, ok := manager.observationEstimates("llamacpp", "big.gguf", base)["uuid-a"]
+	require.True(t, ok)
+	require.True(t, estimate.usable, "a solo anchor plus deep samples is still usable")
+	assert.Zero(t, estimate.contention, "six samples cannot fit contention")
+
+	// Hand-computed solo price: 400/200 = 2.000 s prompt + 400/100 = 4.000 s
+	// decode = 6.000 s, at every concurrency from 1 to 13.
+	for _, expectedConcurrency := range []int{0, 3, 7, 12} {
+		secs, ok := manager.predictedSecondsAt("llamacpp", "big.gguf", "uuid-a", expectedConcurrency, nil, 400, 0, 400, base)
+		require.True(t, ok)
+		assert.InDelta(t, 6.000, secs, 1e-9, "c=%d prices at the solo rate while the fit is off", expectedConcurrency+1)
+	}
+}
+
+// storeOllamaShapeSurface folds the ollama-shaped fit fixture into the
+// manager at seenAt for llamacpp/big.gguf/uuid-a through the real intake:
+// drive 3's 2-slot ceiling shape — mild decode contention across buckets 1,
+// 2, 4, and 5, with the deep buckets' TTFB carrying the slot wait. The
+// multipliers over the 100 tokens/s solo are 1.00, 1.10, 1.25, and 1.40
+// (400 output tokens over 4 000, 4 400, 5 000, and 5 600 decoded ms); the
+// bucket-1 samples carry 400 prompt tokens inside 2 000 ms of
+// time-to-first-token, so the prefill rate is 200 tokens/s. The deep
+// samples' walls are wait + prefill + decode — bucket 4's TTFB is the
+// prefill plus one 7 000 ms wave, bucket 5's (a c=8 sample, clipped) is the
+// prefill plus three 7 600 ms waves — so the intake's decode fold
+// (wall − ttfb) stays pure generation, exactly the ollama samples whose
+// walls rose in ~1.04 s waves while the linear model stayed flat.
+func storeOllamaShapeSurface(t *testing.T, manager *Manager, seenAt time.Time) {
+	t.Helper()
+	add := func(count int, sample schedulerwire.Observation) {
+		t.Helper()
+		for range count {
+			sample.Engine, sample.Model, sample.HostUUID = "llamacpp", "big.gguf", "uuid-a"
+			require.Truef(t, manager.applyObservationAt(sample, seenAt), "store the bucket-%d sample", sample.Bucket)
+		}
+	}
+	add(3, schedulerwire.Observation{Bucket: 1, WallMs: 6_000, TTFBMs: 2_000, PromptTokens: 400, OutputTokens: 400})
+	add(3, schedulerwire.Observation{Bucket: 2, WallMs: 6_400, TTFBMs: 2_000, PromptTokens: 400, OutputTokens: 400})
+	add(3, schedulerwire.Observation{Bucket: 4, WallMs: 14_000, TTFBMs: 9_000, PromptTokens: 400, OutputTokens: 400})
+	add(3, schedulerwire.Observation{Bucket: 5, WallMs: 30_400, TTFBMs: 24_800, PromptTokens: 400, OutputTokens: 400})
+}
+
+// TestPredictedSeconds_PricesAdmissionWaitInWaveQuanta is ruling R2A-16 on
+// the ollama-shaped surface: when the in-flight load exceeds the stated free
+// capacity, PAIR's own admission control makes the request wait for a slot
+// release, and the wait is priced in the drive's measured quantum — one full
+// execution (prefill + decode at the request's own concurrency) per position
+// past free capacity. Drive 3's actuals rose in ~1.04 s waves whose period
+// was exactly the request's own priced time; the flat 1.18 s prediction
+// missed them by up to −71.7%.
+//
+// The fixture: 2 free slots, expectedConcurrency 3–7, fit from the real
+// intake. The "actual" analog is the deterministic admission drain R2A-16
+// states — the conservative envelope of the observed wave physics: a request
+// at position k past free capacity waits k unit-prices, one slot release per
+// quantum rather than the engine's batched releases. The fixture's samples
+// lie exactly on the curve, so predicted and actual agree exactly (the
+// fixture's stated tolerance is exact); the live-wave comparison — batched
+// releases drain faster — is derived in the task report. What the fixture
+// pins is the shape: the wait is an exact integer multiple of the execution
+// quantum, grows strictly with the overflow, and vanishes to exactly today's
+// estimate when the slots are unstated.
+func TestPredictedSeconds_PricesAdmissionWaitInWaveQuanta(t *testing.T) {
+	manager := NewManager(NewCodec(nopRW{}), time.Second)
+	base := time.Unix(1_700_000_000, 0)
+	storeOllamaShapeSurface(t, manager, base)
+
+	estimate, ok := manager.observationEstimates("llamacpp", "big.gguf", base)["uuid-a"]
+	require.True(t, ok, "the fixture's host reads back")
+	require.True(t, estimate.usable, "twelve samples across four buckets clear the gates")
+
+	twoFree := 2
+	// Hand-computed per concurrency (prefill 400/200 = 2.000 s; decode
+	// 400/(100/multiplier); the curve anchors are (x=0, 1.0), (1, 1.1),
+	// (3, 1.25), (4, 1.4) at x = c − 1, clamped past x = 4; k = I − 2):
+	//
+	//	c=4 (I=3): m=1.25 ⇒ exec  7.000; k=1 ⇒ wait  7.000 ⇒ 14.000
+	//	c=5 (I=4): m=1.40 ⇒ exec  7.600; k=2 ⇒ wait 15.200 ⇒ 22.800
+	//	c=6 (I=5): m=1.40 (clamped) ⇒ exec 7.600; k=3 ⇒ wait 22.800 ⇒ 30.400
+	//	c=7 (I=6): clamped ⇒ exec 7.600; k=4 ⇒ wait 30.400 ⇒ 38.000
+	//	c=8 (I=7): clamped ⇒ exec 7.600; k=5 ⇒ wait 38.000 ⇒ 45.600
+	for _, test := range []struct {
+		expectedConcurrency int
+		want                float64
+	}{
+		{3, 14.000}, {4, 22.800}, {5, 30.400}, {6, 38.000}, {7, 45.600},
+	} {
+		secs, ok := manager.predictedSecondsAt("llamacpp", "big.gguf", "uuid-a", test.expectedConcurrency, &twoFree, 400, 0, 400, base)
+		require.True(t, ok)
+		assert.InDelta(t, test.want, secs, 1e-9, "c=%d prices the admission wait in wave quanta", test.expectedConcurrency+1)
+	}
+
+	// The trigger boundary: at I=2 the in-flight load equals the free
+	// capacity — the request takes a free slot, no wait. c=3 interpolates
+	// between the bucket-2 and bucket-4 multipliers at 1.175 ⇒ exec 6.700.
+	atCapacity, ok := manager.predictedSecondsAt("llamacpp", "big.gguf", "uuid-a", 2, &twoFree, 400, 0, 400, base)
+	require.True(t, ok)
+	assert.InDelta(t, 6.700, atCapacity, 1e-9, "in-flight equal to free capacity earns no wait")
+
+	// Absent slots are no statement, never zero-slots-full: with freeSlots
+	// unstated the estimate degrades to exactly today's — the execution
+	// alone at the same concurrency — never to a guessed wait.
+	unstated, ok := manager.predictedSecondsAt("llamacpp", "big.gguf", "uuid-a", 7, nil, 400, 0, 400, base)
+	require.True(t, ok)
+	assert.InDelta(t, 7.600, unstated, 1e-9, "unstated slots price exactly today's estimate")
+}
+
+// TestPredictedSeconds_AddsWaitOnTopOfExecutionWithoutReInflating pins
+// R2A-16's no-double-count boundary: the decode term prices the request's
+// execution window; the wait is charged BEFORE that window, on top of it.
+// The fixture's deep samples have walls of wait + prefill + decode (their
+// TTFB carries the slot wait, so the intake's decode fold stays pure
+// generation); priced back, they produce wait + execution — never wait +
+// (execution inflated again by the concurrency the wait queues behind).
+func TestPredictedSeconds_AddsWaitOnTopOfExecutionWithoutReInflating(t *testing.T) {
+	manager := NewManager(NewCodec(nopRW{}), time.Second)
+	base := time.Unix(1_700_000_000, 0)
+	storeOllamaShapeSurface(t, manager, base)
+
+	// The same request priced twice at c=6: once joining five in-flight
+	// requests with one free slot (k=4 overflow), once with capacity for
+	// all of them (no wait).
+	oneFree, fiveFree := 1, 5
+	waited, ok := manager.predictedSecondsAt("llamacpp", "big.gguf", "uuid-a", 5, &oneFree, 400, 0, 400, base)
+	require.True(t, ok)
+	roomy, ok := manager.predictedSecondsAt("llamacpp", "big.gguf", "uuid-a", 5, &fiveFree, 400, 0, 400, base)
+	require.True(t, ok)
+
+	// The roomy price is the execution alone: c=6 clamps to the bucket-5
+	// multiplier 1.4 ⇒ 2.000 + 5.600 = 7.600 s. The waited price adds
+	// exactly k=4 execution quanta on top — 7.600 + 4×7.600 = 38.000 —
+	// the decomposition (k+1) × execution, exact.
+	assert.InDelta(t, 7.600, roomy, 1e-9, "the roomy price is the execution alone")
+	assert.InDelta(t, 38.000, waited, 1e-9, "the wait is k quanta of the execution, added on top")
+	assert.InDelta(t, 5.0*roomy, waited, 1e-9, "waited = (k+1) × execution: the split, never a re-inflated execution")
+}
+
+// TestPredictedSeconds_DegradesToTodayWithoutFitOrFacts pins the degradation
+// arms: a single-bucket key keeps today's behavior exactly — the fit never
+// runs, so neither the curve nor the wait fires, and a busy-but-has-free-
+// slots owner earns no phantom wait — and an unknown estimate stays unknown
+// however deep the stated overflow: the wait term only rides known estimates
+// and never resurrects one.
+func TestPredictedSeconds_DegradesToTodayWithoutFitOrFacts(t *testing.T) {
+	base := time.Unix(1_700_000_000, 0)
+	noSlots, overflow := 0, 6
+
+	t.Run("a single-bucket key prices solo even under stated overflow", func(t *testing.T) {
+		manager := NewManager(NewCodec(nopRW{}), time.Second)
+		for range 3 {
+			require.True(t, manager.applyObservationAt(schedulerwire.Observation{
+				Engine: "llamacpp", Model: "big.gguf", HostUUID: "uuid-a", Bucket: 1,
+				WallMs: 6_000, TTFBMs: 2_000, PromptTokens: 400, OutputTokens: 400,
+			}, base), "store the solo sample")
+		}
+		// Hand-computed solo price: 400/200 = 2.000 s prompt + 400/100 =
+		// 4.000 s decode = 6.000 s. With six in flight against no free
+		// slots the price must not gain a wait: the P-B2 gate never let the
+		// fit run, so the admission facts have no curve to ride.
+		stated, ok := manager.predictedSecondsAt("llamacpp", "big.gguf", "uuid-a", overflow, &noSlots, 400, 0, 400, base)
+		require.True(t, ok)
+		assert.InDelta(t, 6.000, stated, 1e-9, "an unfitted key prices solo even under stated overflow")
+	})
+
+	t.Run("a host with no samples stays unknown under stated overflow", func(t *testing.T) {
+		manager := NewManager(NewCodec(nopRW{}), time.Second)
+		_, ok := manager.predictedSecondsAt("llamacpp", "big.gguf", "uuid-a", overflow, &noSlots, 400, 0, 400, base)
+		assert.False(t, ok, "the wait term cannot resurrect an estimate from nothing")
+	})
+
+	t.Run("a stale estimate stays unknown under stated overflow", func(t *testing.T) {
+		manager := NewManager(NewCodec(nopRW{}), time.Second)
+		require.True(t, manager.applyObservationAt(schedulerwire.Observation{
+			Engine: "llamacpp", Model: "big.gguf", HostUUID: "uuid-a", Bucket: 1,
+			WallMs: 6_000, TTFBMs: 2_000, PromptTokens: 400, OutputTokens: 400,
+		}, base.Add(-observationFreshness)), "store the stale sample")
+		_, ok := manager.predictedSecondsAt("llamacpp", "big.gguf", "uuid-a", overflow, &noSlots, 400, 0, 400, base)
+		assert.False(t, ok, "the P-B4 boundary holds with overflow stated")
+	})
+
+	t.Run("uncached prompt without a prefill rate stays unknown under stated overflow", func(t *testing.T) {
+		manager := NewManager(NewCodec(nopRW{}), time.Second)
+		for range 3 {
+			require.True(t, manager.applyObservationAt(schedulerwire.Observation{
+				Engine: "llamacpp", Model: "big.gguf", HostUUID: "uuid-a", Bucket: 1,
+				WallMs: 4_000, TTFBMs: 0, PromptTokens: 600, OutputTokens: 400,
+			}, base), "store the ttfb-less solo sample")
+		}
+		_, ok := manager.predictedSecondsAt("llamacpp", "big.gguf", "uuid-a", overflow, &noSlots, 600, 0, 200, base)
+		assert.False(t, ok, "uncached prompt work with no prefill rate must not predict as free, overflow stated or not")
+	})
 }
 
 // TestPredictedSeconds_MatchesTheSpecFormula: §6.5's decode math on the fit.
@@ -411,7 +699,7 @@ func TestPredictedSeconds_MatchesTheSpecFormula(t *testing.T) {
 	assert.InDelta(t, 100, estimate.soloRate, 1e-9, "the bucket-1 pooled rate")
 	assert.InDelta(t, 0.3, estimate.contention, 1e-9, "the fitted contention parameter")
 
-	secs, ok := manager.predictedSecondsAt("llamacpp", "big.gguf", "uuid-a", 2, 1_000, 400, 200, base)
+	secs, ok := manager.predictedSecondsAt("llamacpp", "big.gguf", "uuid-a", 2, nil, 1_000, 400, 200, base)
 	require.True(t, ok, "a fitted, fresh estimate predicts")
 	assert.InDelta(t, 6.200, secs, 1e-9, "3.000 s prompt + 3.200 s decode")
 }
@@ -427,14 +715,14 @@ func TestPredictedSeconds_StaleEstimateDegradesTowardUnknown(t *testing.T) {
 
 	known := func(name string, age time.Duration, want float64, delta float64) {
 		t.Run(name, func(t *testing.T) {
-			secs, ok := manager.predictedSecondsAt("llamacpp", "big.gguf", "uuid-a", 2, 1_000, 400, 200, base.Add(age))
+			secs, ok := manager.predictedSecondsAt("llamacpp", "big.gguf", "uuid-a", 2, nil, 1_000, 400, 200, base.Add(age))
 			require.True(t, ok)
 			assert.InDelta(t, want, secs, delta)
 		})
 	}
 	unknown := func(name string, age time.Duration) {
 		t.Run(name, func(t *testing.T) {
-			secs, ok := manager.predictedSecondsAt("llamacpp", "big.gguf", "uuid-a", 2, 1_000, 400, 200, base.Add(age))
+			secs, ok := manager.predictedSecondsAt("llamacpp", "big.gguf", "uuid-a", 2, nil, 1_000, 400, 200, base.Add(age))
 			assert.False(t, ok, "the owner must read unknown, never a degraded-to-zero prediction")
 			assert.Zero(t, secs)
 		})
@@ -474,11 +762,11 @@ func TestPredictedSeconds_ThinDataNeverPredictsBetterThanSolo(t *testing.T) {
 
 	// Hand-computed solo price: 600/200 = 3.000 s prompt + 200/100 = 2.000 s
 	// decode = 5.000 s.
-	soloPrice, ok := manager.predictedSecondsAt("llamacpp", "big.gguf", "uuid-a", 0, 600, 0, 200, base)
+	soloPrice, ok := manager.predictedSecondsAt("llamacpp", "big.gguf", "uuid-a", 0, nil, 600, 0, 200, base)
 	require.True(t, ok)
 	assert.InDelta(t, 5.000, soloPrice, 1e-9)
 
-	deepPrice, ok := manager.predictedSecondsAt("llamacpp", "big.gguf", "uuid-a", 3, 600, 0, 200, base)
+	deepPrice, ok := manager.predictedSecondsAt("llamacpp", "big.gguf", "uuid-a", 3, nil, 600, 0, 200, base)
 	require.True(t, ok)
 	assert.Equal(t, soloPrice, deepPrice, "unfit data must price concurrency 4 exactly like solo")
 
@@ -490,7 +778,7 @@ func TestPredictedSeconds_ThinDataNeverPredictsBetterThanSolo(t *testing.T) {
 	assert.True(t, estimate.usable)
 	assert.Zero(t, estimate.contention, "a fit slope below zero clamps to the ruled c_fit ≥ 0")
 
-	clampedPrice, ok := manager.predictedSecondsAt("llamacpp", "big.gguf", "uuid-a", 3, 600, 0, 200, base)
+	clampedPrice, ok := manager.predictedSecondsAt("llamacpp", "big.gguf", "uuid-a", 3, nil, 600, 0, 200, base)
 	require.True(t, ok)
 	assert.Equal(t, soloPrice, clampedPrice, "the clamped fit still prices concurrency 4 like solo")
 }
@@ -514,7 +802,7 @@ func TestPredictedSeconds_WithoutSoloAnchorStaysUnknown(t *testing.T) {
 	require.True(t, ok, "the host's samples are stored and fresh")
 	assert.False(t, estimate.usable, "eight deep samples without a solo bucket are not usable")
 
-	secs, ok := manager.predictedSecondsAt("llamacpp", "big.gguf", "uuid-a", 2, 1_000, 400, 200, base)
+	secs, ok := manager.predictedSecondsAt("llamacpp", "big.gguf", "uuid-a", 2, nil, 1_000, 400, 200, base)
 	assert.False(t, ok, "no solo anchor means no prediction, never a guessed one")
 	assert.Zero(t, secs)
 }
@@ -535,11 +823,11 @@ func TestPredictedSeconds_UncachedPromptWithoutPrefillRateStaysUnknown(t *testin
 		}, base), "store the ttfb-less solo sample")
 	}
 
-	_, ok := manager.predictedSecondsAt("llamacpp", "big.gguf", "uuid-a", 0, 600, 0, 200, base)
+	_, ok := manager.predictedSecondsAt("llamacpp", "big.gguf", "uuid-a", 0, nil, 600, 0, 200, base)
 	assert.False(t, ok, "uncached prompt work with no prefill rate must not predict as free")
 
 	// 200 output tokens at 100 t/s decode (wall 4 000 ms, ttfb 0): 2.000 s.
-	secs, ok := manager.predictedSecondsAt("llamacpp", "big.gguf", "uuid-a", 0, 600, 600, 200, base)
+	secs, ok := manager.predictedSecondsAt("llamacpp", "big.gguf", "uuid-a", 0, nil, 600, 600, 200, base)
 	require.True(t, ok, "a fully cached prompt needs no prefill rate")
 	assert.InDelta(t, 2.000, secs, 1e-9)
 }
