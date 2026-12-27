@@ -1688,8 +1688,10 @@ func TestReadOllamaCapacity_DeclaredEnvZeroOrGarbageIsUnset(t *testing.T) {
 	}
 }
 
-// Rung 3: the derived default, and its gates. A model whose last readable
-// /api/ps sweep stated runner "llamacpp" and that is NOT resident now derives
+// Rung 3: the derived default, and its gates. A model whose LAST STATED runner
+// — the kind some earlier readable /api/ps sweep stated, which a later sweep
+// that says nothing about the model never retracts — was "llamacpp", and that
+// is NOT resident now derives
 // slots 1, tagged derived-default — the only non-stated number this reader
 // emits. A model that never appeared loaded derives nothing (after a restart
 // the cache is empty, and nothing is derived for the same honest reason), a
@@ -1858,8 +1860,9 @@ func TestLaunchEnvIfOurs_NilProcIsFalse(t *testing.T) {
 
 // The positive round-trip, mirroring launchArgsIfOurs's contract: the value
 // comes back raw, exactly as recorded on PAIR's own launch. A duplicate key
-// resolves last-wins — the way os/exec delivers the environment to the child
-// — and a key the launch never set is no statement, never an empty one.
+// resolves last-wins WITHIN the recorded block — the reader reports PAIR's
+// recorded value, whatever the child's libc getenv may honor — and a key the
+// launch never set is no statement, never an empty one.
 func TestLaunchEnvIfOurs_ReturnsTheRememberedEnvValue(t *testing.T) {
 	ex := llamaTestExecutor(t, "ollama")
 	markRunningWithEnv(t, ex, "ollama", []string{"/opt/ollama", "serve"},
@@ -1867,7 +1870,7 @@ func TestLaunchEnvIfOurs_ReturnsTheRememberedEnvValue(t *testing.T) {
 
 	value, ok := ex.launchEnvIfOurs("ollama", "OLLAMA_NUM_PARALLEL")
 	require.True(t, ok)
-	require.Equal(t, "5", value, "a duplicate key resolves last-wins, as os/exec delivers it")
+	require.Equal(t, "5", value, "a duplicate key resolves last-wins within the recorded block")
 
 	value, ok = ex.launchEnvIfOurs("ollama", "OLLAMA_HOST")
 	require.True(t, ok)
