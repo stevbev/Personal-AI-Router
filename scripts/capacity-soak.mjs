@@ -29,6 +29,27 @@
  *                                exactly as the log record carries it (a
  *                                JSON string). A snapshot line that fails to
  *                                parse is skipped, not fatal.
+ *   estimates-YYYY-MM-DD.ndjson  OPTIONAL — only when --status-in and
+ *                                --status-out are both given (a documented
+ *                                sibling kind, block-two Checkpoint 2):
+ *                                one scheduler:get-status capture per run,
+ *                                stored as {capturedAt, estimates}, the
+ *                                estimates section of the status response
+ *                                in full (every engine, model, and host).
+ *                                The request rides the broker link the
+ *                                same way an operator's does: one
+ *                                JSON-RPC line appended to the --status-in
+ *                                FIFO, the matching response read back
+ *                                from --status-out by id. A capture that
+ *                                cannot be made records a fixed-error row
+ *                                and the run continues: 'unreachable'
+ *                                (the FIFO cannot be written — hub down),
+ *                                'no-response' (nothing matched within the
+ *                                timeout), 'scheduler-error' (the broker
+ *                                answered with a JSON-RPC error), or
+ *                                'malformed' (the response carried no
+ *                                estimates object). Error strings stay
+ *                                fixed: response text is never copied in.
  *
  * No double-counting (R67): --state (default <out>/state.json) persists
  * {lastRunUtc}; the next run's window starts there, capped at 25 h back so
@@ -63,6 +84,10 @@
  *             <string>/Users/you/pair-soak</string>
  *             <string>--port</string>
  *             <string>11434</string>
+ *             <string>--status-in</string>
+ *             <string>/Users/you/t9/broker-in</string>
+ *             <string>--status-out</string>
+ *             <string>/Users/you/t9/broker-out</string>
  *         </array>
  *         <key>StartCalendarInterval</key>
  *         <dict>
@@ -78,10 +103,11 @@
  *
  *   cron fallback (crontab -e):
  *
- *     7 * * * * node /Users/you/Personal-AI-Router/scripts/capacity-soak.mjs --log "$HOME/Library/Application Support/NVIDIA PAIR/logs/nvpair.jsonl" --out "$HOME/pair-soak" --port 11434 >> "$HOME/pair-soak/cron.log" 2>&1
+ *     7 * * * * node /Users/you/Personal-AI-Router/scripts/capacity-soak.mjs --log "$HOME/Library/Application Support/NVIDIA PAIR/logs/nvpair.jsonl" --out "$HOME/pair-soak" --port 11434 --status-in "$HOME/t9/broker-in" --status-out "$HOME/t9/broker-out" >> "$HOME/pair-soak/cron.log" 2>&1
  */
 
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import constants from 'node:constants'
+import { closeSync, mkdirSync, openSync, readFileSync, readSync, renameSync, statSync, writeFileSync, writeSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
@@ -90,14 +116,27 @@ import { parseLogLines, tabulate } from './routing-baseline.mjs'
 const SNAPSHOT_MESSAGE = 'proxy routing snapshot'
 const WINDOW_CAP_MS = 25 * 60 * 60 * 1000
 const FETCH_TIMEOUT_MS = 10_000
+const STATUS_TIMEOUT_MS = 15_000
+const STATUS_POLL_MS = 250
+// The response to a just-written request always lands near the end of the
+// broker's output stream; a bounded backward scan keeps the hourly read flat
+// even after the stream has grown for weeks. A partial first line simply
+// fails to match and is skipped.
+const STATUS_SCAN_TAIL_BYTES = 16 * 1024 * 1024
 
-const USAGE = `Usage: node scripts/capacity-soak.mjs --log <path/to/nvpair.jsonl> --out <dir> --port <facade-port> [--port <facade-port> ...] [--state <path>]
+const USAGE = `Usage: node scripts/capacity-soak.mjs --log <path/to/nvpair.jsonl> --out <dir> --port <facade-port> [--port <facade-port> ...] [--state <path>] [--status-in <broker-fifo> --status-out <broker-output>]
 
 Hourly soak recorder: samples GET /v1/capacity per --port, tabulates the
 routing baseline for the window since the last run, and tails the proxy's
 "proxy routing snapshot" lines, appending one NDJSON day file per kind to
 --out. State ({lastRunUtc}, default <out>/state.json) keeps runs from
-double-counting window-derived rows; the window is capped at 25 h.`
+double-counting window-derived rows; the window is capped at 25 h.
+
+With both --status-in (the broker's stdin FIFO) and --status-out (its
+stdout file), each run also captures scheduler:get-status over the broker
+link and appends the estimates section to estimates-YYYY-MM-DD.ndjson;
+without them the kind is not written. The two arguments must be given
+together.`
 
 /**
  * The window's start: the previous run's stamp, floored at the 25 h cap
@@ -143,6 +182,99 @@ async function fetchCapacity(port, capturedAt) {
         return { capturedAt, port, doc: await response.json() }
     } catch {
         return { capturedAt, port, error: 'unreachable' }
+    }
+}
+
+/** Read the requested byte range of a file, tolerating short reads. */
+function readRange(file, start, length) {
+    const buffer = Buffer.alloc(length)
+    let filled = 0
+    let fd
+    try {
+        fd = openSync(file, 'r')
+        while (filled < length) {
+            const read = readSync(fd, buffer, filled, length - filled, start + filled)
+            if (read <= 0) break
+            filled += read
+        }
+    } catch {
+        return null
+    } finally {
+        if (fd !== undefined) closeSync(fd)
+    }
+    return filled === length ? buffer.toString('utf8') : null
+}
+
+/**
+ * The last line of the broker output that answers our id, or null. The scan
+ * is bounded to the file's tail and only lines carrying the id as a
+ * substring are parsed, so unrelated traffic (and a torn trailing line)
+ * costs nothing and matches nothing.
+ */
+function findStatusResponse(file, id) {
+    let size
+    try {
+        size = statSync(file).size
+    } catch {
+        return null
+    }
+    const start = Math.max(0, size - STATUS_SCAN_TAIL_BYTES)
+    const text = start === size ? null : readRange(file, start, size - start)
+    if (text === null) return null
+    for (const line of text.split('\n')) {
+        if (!line.includes(id)) continue
+        try {
+            const frame = JSON.parse(line)
+            if (frame !== null && typeof frame === 'object' && frame.id === id) return line
+        } catch {
+            /* torn or unrelated: keep looking */
+        }
+    }
+    return null
+}
+
+const sleep = ms => new Promise(resolveSleep => setTimeout(resolveSleep, ms))
+
+/**
+ * One scheduler:get-status capture over the broker link: append the request
+ * to the broker's stdin FIFO, then poll the broker's output for the response
+ * with the same id. Every failure mode lands as a fixed-error row — the
+ * strings are pinned and response text is never copied in — so an hour
+ * without a reachable scheduler is recorded rather than fatal. The FIFO is
+ * opened without O_CREAT: a missing hub path is 'unreachable', never a
+ * freshly created regular file standing in for it.
+ */
+async function captureEstimates(capturedAt, options) {
+    const id = `capacity-soak-${Date.now()}-${process.pid}`
+    const request = `${JSON.stringify({ jsonrpc: '2.0', id, method: 'scheduler:get-status' })}\n`
+    let fd
+    try {
+        fd = openSync(options.statusIn, constants.O_WRONLY | constants.O_NONBLOCK)
+        if (writeSync(fd, request) < request.length) return { capturedAt, error: 'unreachable' }
+    } catch {
+        return { capturedAt, error: 'unreachable' }
+    } finally {
+        if (fd !== undefined) closeSync(fd)
+    }
+
+    const deadline = Date.now() + STATUS_TIMEOUT_MS
+    for (;;) {
+        const line = findStatusResponse(options.statusOut, id)
+        if (line !== null) {
+            try {
+                const frame = JSON.parse(line)
+                if (frame.error !== undefined && frame.error !== null) return { capturedAt, error: 'scheduler-error' }
+                const estimates = frame.result?.estimates
+                if (estimates !== null && typeof estimates === 'object' && !Array.isArray(estimates)) {
+                    return { capturedAt, estimates }
+                }
+                return { capturedAt, error: 'malformed' }
+            } catch {
+                /* a line that parsed above cannot fail here; stay defensive */
+            }
+        }
+        if (Date.now() >= deadline) return { capturedAt, error: 'no-response' }
+        await sleep(STATUS_POLL_MS)
     }
 }
 
@@ -229,15 +361,17 @@ function writeViaRename(file, contents) {
 }
 
 function parseArgs(argv) {
-    const options = { log: undefined, out: undefined, ports: [], state: undefined }
+    const options = { log: undefined, out: undefined, ports: [], state: undefined, statusIn: undefined, statusOut: undefined }
     for (let i = 0; i < argv.length; i++) {
         const arg = argv[i]
-        if (arg === '--log' || arg === '--out' || arg === '--state' || arg === '--port') {
+        if (arg === '--log' || arg === '--out' || arg === '--state' || arg === '--port' || arg === '--status-in' || arg === '--status-out') {
             const value = argv[i + 1]
             if (value === undefined) throw new Error(`${arg} needs a value`)
             if (arg === '--log') options.log = value
             else if (arg === '--out') options.out = value
             else if (arg === '--state') options.state = value
+            else if (arg === '--status-in') options.statusIn = value
+            else if (arg === '--status-out') options.statusOut = value
             else {
                 const port = Number(value)
                 if (!Number.isInteger(port) || port < 1 || port > 65535) {
@@ -253,6 +387,9 @@ function parseArgs(argv) {
     if (options.log === undefined) throw new Error('--log is required')
     if (options.out === undefined) throw new Error('--out is required')
     if (options.ports.length === 0) throw new Error('--port is required (once per facade)')
+    if ((options.statusIn === undefined) !== (options.statusOut === undefined)) {
+        throw new Error('--status-in and --status-out must be given together')
+    }
     return options
 }
 
@@ -274,15 +411,28 @@ async function run(options) {
 
     const snapshots = snapshotRows(entries, sinceMs, capturedAt)
 
+    // The estimates capture is this run's own live sample (like capacity),
+    // not window-derived: one row per run, never deduped by state.
+    const estimatesRows =
+        options.statusIn !== undefined ? [await captureEstimates(capturedAt, options)] : []
+
     mkdirSync(options.out, { recursive: true })
     if (capacityRows.length > 0) appendDayFile(options.out, 'capacity', day, capacityRows)
     if (baselineRows.length > 0) appendDayFile(options.out, 'baseline', day, baselineRows)
     if (snapshots.length > 0) appendDayFile(options.out, 'snapshot', day, snapshots)
+    if (estimatesRows.length > 0) appendDayFile(options.out, 'estimates', day, estimatesRows)
 
     // Only now: a run that failed above re-reads its window next hour.
     writeState(statePath, capturedAt)
 
-    return { day, since, capacity: capacityRows.length, baseline: baselineRows.length, snapshot: snapshots.length }
+    return {
+        day,
+        since,
+        capacity: capacityRows.length,
+        baseline: baselineRows.length,
+        snapshot: snapshots.length,
+        estimates: estimatesRows.length
+    }
 }
 
 async function main(argv) {
@@ -304,7 +454,7 @@ async function main(argv) {
 
     console.log(
         `capacity-soak day=${result.day} since=${result.since} ` +
-            `capacity=${result.capacity} baseline=${result.baseline} snapshot=${result.snapshot}`
+            `capacity=${result.capacity} baseline=${result.baseline} snapshot=${result.snapshot} estimates=${result.estimates}`
     )
     return 0
 }

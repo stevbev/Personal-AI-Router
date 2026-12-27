@@ -20,11 +20,18 @@
  * Fixture timestamps are generated relative to "now" because --since comes
  * from the state file capped at 25 h back: rows older than the cap are out
  * of every window by design.
+ *
+ * The optional status capture is driven with plain files standing in for
+ * the broker's FIFO and output stream: the recorder appends its
+ * scheduler:get-status request to the first, and the test reads the
+ * request back to learn its id, then writes the matching response line to
+ * the second. That keeps the id-correlation logic under test without a
+ * broker process.
  */
 
 import assert from 'node:assert/strict'
 import { execFile, execFileSync } from 'node:child_process'
-import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { appendFileSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import http from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -74,6 +81,34 @@ const ENGINES_PAYLOAD = JSON.stringify([
         observedPeak: [{ nodeId: 'hub-gpu-01', model: 'mradermacher/Qwen2.5-0.5B-GGUF:Q4_K_M', peak: 2 }]
     }
 ])
+
+/** A scheduler status estimates section, in the shape scheduler:get-status
+ *  answers: engine → model → host → fit, stored opaquely like the capacity
+ *  doc. Buckets run 1..5+ per P-B1. */
+const ESTIMATES_DOC = {
+    llamacpp: {
+        'mradermacher/Qwen2.5-0.5B-GGUF:Q4_K_M': {
+            'hub-gpu-01': {
+                samplesPerBucket: [6, 0, 0, 3, 0],
+                soloRate: 41.75,
+                contention: 0.28,
+                usable: true,
+                lastSeen: 1798358676000
+            }
+        }
+    },
+    ollama: {
+        'qwen2.5-coder:0.5b': {
+            'hub-gpu-01': {
+                samplesPerBucket: [1, 0, 0, 0, 0],
+                soloRate: 0,
+                contention: 0,
+                usable: false,
+                lastSeen: 1798358676000
+            }
+        }
+    }
+}
 
 function requestLine({ time, model = 'mradermacher/Qwen2.5-0.5B-GGUF:Q4_K_M', ttfbMs = 120 }) {
     return JSON.stringify({
@@ -156,6 +191,34 @@ async function closedPort() {
     const port = server.address().port
     await new Promise(resolveClose => server.close(resolveClose))
     return port
+}
+
+/**
+ * Wait for the recorder to append its scheduler:get-status request to the
+ * status FIFO stand-in and return it parsed. The tests use plain files for
+ * the FIFO: the recorder's logic (append a line, poll the output for the
+ * id) is identical, and a regular file lets the test read the request back
+ * to learn the id it must answer with.
+ */
+async function waitForStatusRequest(path, timeoutMs = 10_000) {
+    const deadline = Date.now() + timeoutMs
+    for (;;) {
+        try {
+            const text = readFileSync(path, 'utf8')
+            const line = text.split('\n').find(candidate => candidate.trim() !== '')
+            if (line !== undefined) {
+                try {
+                    return JSON.parse(line)
+                } catch {
+                    /* a torn read of a line still being written: poll again */
+                }
+            }
+        } catch {
+            /* not written yet */
+        }
+        if (Date.now() >= deadline) throw new Error('the recorder never appended the status request')
+        await new Promise(resolveWait => setTimeout(resolveWait, 50))
+    }
 }
 
 async function runSoak(...args) {
@@ -328,6 +391,127 @@ test('a dead port records an unreachable capacity row and the run still succeeds
     assert.equal(readKind(dir, 'snapshot').rows.length, 1)
 })
 
+test('the status capture stores the estimates section as one row per run', async t => {
+    const stub = await startCapacityStub(CAPACITY_DOC)
+    t.after(() => stub.close())
+    const dir = mkdtempSync(join(tmpdir(), 'capacity-soak-'))
+    t.after(() => rmSync(dir, { recursive: true, force: true }))
+    const log = writeFixtureLog(dir, [requestLine({ time: hoursAgo(1) })])
+    const statusIn = join(dir, 'broker-in')
+    const statusOut = join(dir, 'broker-out')
+    writeFileSync(statusIn, '')
+    writeFileSync(statusOut, '')
+
+    const run = runSoak(
+        '--log', log, '--out', dir, '--port', String(stub.port),
+        '--status-in', statusIn, '--status-out', statusOut
+    )
+    const request = await waitForStatusRequest(statusIn)
+    assert.equal(request.jsonrpc, '2.0')
+    assert.equal(request.method, 'scheduler:get-status')
+    assert.ok(typeof request.id === 'string' && request.id !== '', 'the request carries an id to match on')
+    appendFileSync(
+        statusOut,
+        JSON.stringify({
+            jsonrpc: '2.0',
+            id: request.id,
+            result: { interval_ms: 1000, engines: {}, capacity: {}, estimates: ESTIMATES_DOC }
+        }) + '\n'
+    )
+    await run
+
+    const estimates = readKind(dir, 'estimates')
+    assert.equal(estimates.rows.length, 1)
+    const row = estimates.rows[0]
+    assert.deepEqual(Object.keys(row).sort(), ['capturedAt', 'estimates'])
+    assert.deepEqual(row.estimates, ESTIMATES_DOC, 'the estimates section is stored in full, untouched')
+    assert.ok(Number.isFinite(Date.parse(row.capturedAt)))
+    // Day-file expectation derived from the captured row (midnight-straddle safe).
+    assert.deepEqual(estimates.files, [`estimates-${isoDay(row.capturedAt)}.ndjson`])
+})
+
+test('a scheduler error answer records the fixed scheduler-error row', async t => {
+    const stub = await startCapacityStub(CAPACITY_DOC)
+    t.after(() => stub.close())
+    const dir = mkdtempSync(join(tmpdir(), 'capacity-soak-'))
+    t.after(() => rmSync(dir, { recursive: true, force: true }))
+    const log = writeFixtureLog(dir, [requestLine({ time: hoursAgo(1) })])
+    const statusIn = join(dir, 'broker-in')
+    const statusOut = join(dir, 'broker-out')
+    writeFileSync(statusIn, '')
+    writeFileSync(statusOut, '')
+
+    const run = runSoak(
+        '--log', log, '--out', dir, '--port', String(stub.port),
+        '--status-in', statusIn, '--status-out', statusOut
+    )
+    const request = await waitForStatusRequest(statusIn)
+    appendFileSync(
+        statusOut,
+        JSON.stringify({ jsonrpc: '2.0', id: request.id, error: { code: -32000, message: 'job-scheduler not available' } }) + '\n'
+    )
+    await run
+
+    const estimates = readKind(dir, 'estimates')
+    assert.equal(estimates.rows.length, 1)
+    const row = estimates.rows[0]
+    assert.deepEqual(Object.keys(row).sort(), ['capturedAt', 'error'])
+    assert.equal(row.error, 'scheduler-error', 'the error string stays fixed; the broker message is not copied in')
+})
+
+test('an unwritable status FIFO records the fixed unreachable row without failing the run', async t => {
+    const stub = await startCapacityStub(CAPACITY_DOC)
+    t.after(() => stub.close())
+    const dir = mkdtempSync(join(tmpdir(), 'capacity-soak-'))
+    t.after(() => rmSync(dir, { recursive: true, force: true }))
+    const log = writeFixtureLog(dir, [requestLine({ time: hoursAgo(1) })])
+    const missingIn = join(dir, 'no-such-broker-in')
+    const statusOut = join(dir, 'broker-out')
+    writeFileSync(statusOut, '')
+
+    // Resolving (exit 0) IS the assertion: a hub-less hour never fails the soak.
+    await runSoak(
+        '--log', log, '--out', dir, '--port', String(stub.port),
+        '--status-in', missingIn, '--status-out', statusOut
+    )
+
+    const estimates = readKind(dir, 'estimates')
+    assert.equal(estimates.rows.length, 1)
+    const row = estimates.rows[0]
+    assert.deepEqual(Object.keys(row).sort(), ['capturedAt', 'error'])
+    assert.equal(row.error, 'unreachable')
+    assert.equal(existsSync(missingIn), false, 'the missing FIFO is never created in its place')
+    assert.equal(readKind(dir, 'capacity').rows.length, 1, 'the run continued past the status capture')
+})
+
+test('a status request that is never answered records the fixed no-response row', async t => {
+    const stub = await startCapacityStub(CAPACITY_DOC)
+    t.after(() => stub.close())
+    const dir = mkdtempSync(join(tmpdir(), 'capacity-soak-'))
+    t.after(() => rmSync(dir, { recursive: true, force: true }))
+    const log = writeFixtureLog(dir, [requestLine({ time: hoursAgo(1) })])
+    const statusIn = join(dir, 'broker-in')
+    const statusOut = join(dir, 'broker-out')
+    writeFileSync(statusIn, '')
+    // Noise the id match must survive: an older answer for a different id.
+    writeFileSync(
+        statusOut,
+        JSON.stringify({ jsonrpc: '2.0', id: 'capacity-soak-1-1', result: { estimates: ESTIMATES_DOC } }) + '\n'
+    )
+
+    // Nobody answers: the run waits out the capture timeout and records it.
+    await runSoak(
+        '--log', log, '--out', dir, '--port', String(stub.port),
+        '--status-in', statusIn, '--status-out', statusOut
+    )
+
+    const estimates = readKind(dir, 'estimates')
+    assert.equal(estimates.rows.length, 1)
+    const row = estimates.rows[0]
+    assert.deepEqual(Object.keys(row).sort(), ['capturedAt', 'error'])
+    assert.equal(row.error, 'no-response')
+})
+
 test('a state older than the 25 h cap re-reads only the capped window', async t => {
     const stub = await startCapacityStub(CAPACITY_DOC)
     t.after(() => stub.close())
@@ -372,7 +556,8 @@ test('unknown or missing arguments exit 2 with usage, like routing-baseline', ()
         { args: ['--out', '/tmp/x', '--port', '11434'], expect: '--log is required' },
         { args: ['--log', '/dev/null', '--port', '11434'], expect: '--out' },
         { args: ['--log', '/dev/null', '--out', '/tmp/x', '--port'], expect: '--port needs a value' },
-        { args: ['--log', '/dev/null', '--out', '/tmp/x', '--port', 'not-a-port'], expect: '--port' }
+        { args: ['--log', '/dev/null', '--out', '/tmp/x', '--port', 'not-a-port'], expect: '--port' },
+        { args: ['--log', '/dev/null', '--out', '/tmp/x', '--port', '11434', '--status-in', '/tmp/fifo'], expect: '--status-in and --status-out' }
     ]
     for (const { args, expect } of attempts) {
         assert.throws(
