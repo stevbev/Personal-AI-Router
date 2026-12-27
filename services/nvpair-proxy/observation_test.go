@@ -766,6 +766,366 @@ func TestHandleHTTP_PinnedBurstLabelsConcurrencyInObservations(t *testing.T) {
 		"the ledger drains when the burst ends")
 }
 
+// TestObservation_StaggeredLiveTimingLabelsConcurrency is the in-process
+// reproduction of the live Checkpoint-2 re-run failure (task-12 H2). It differs
+// from TestHandleHTTP_PinnedBurstLabelsConcurrencyInObservations in exactly the
+// two ways the live driver differs from that test, and in no others:
+//
+//  1. NO upstream barrier. The fake engine streams each request independently;
+//     nothing holds a member until its peers arrive. This is the live shape —
+//     the driver's semaphore fires c requests, but the upstream answers each on
+//     its own clock.
+//  2. The engine states NO in-flight counter (the ollama profile), so the P-B6
+//     gap check is skipped for every sample. That removes the gap check as a
+//     confounder: whatever bucket lands here is the seed/fold accumulator's own
+//     verdict, not a survivorship filter.
+//
+// The first content is held ~30 ms so that — as the ~75 ms live TTFB guarantees
+// against microsecond reservations — every burst member has reserved before any
+// record opens; the seed therefore reads the cell at the burst depth, and the
+// decode window that follows is the span over which the ledger's folds must
+// keep that depth honest. If a true concurrent burst still labels itself solo
+// (bucket 1), the seed/fold gap is real and in-process fixable; if it labels
+// the burst depth (>= 2), the live failure is a live-only mechanism and H2 is
+// refuted for it.
+func TestObservation_StaggeredLiveTimingLabelsConcurrency(t *testing.T) {
+	const burst = 4
+
+	engine := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.ReadAll(r.Body)
+		// No barrier: each request streams on its own. The brief first-content
+		// hold only lets peers reserve before any commit, mirroring live.
+		time.Sleep(30 * time.Millisecond)
+		w.Header().Set("Content-Type", "application/x-ndjson")
+		w.WriteHeader(http.StatusOK)
+		flusher, _ := w.(http.Flusher)
+		write := func(line string) {
+			_, _ = io.WriteString(w, line+"\n")
+			if flusher != nil {
+				flusher.Flush()
+			}
+		}
+		write(`{"model":"` + observationModel + `","done":false}`)
+		for range 4 {
+			time.Sleep(40 * time.Millisecond)
+			write(`{"model":"` + observationModel + `","done":false}`)
+		}
+		write(`{"model":"` + observationModel + `","done":true,"done_reason":"stop","prompt_eval_count":12,"eval_count":40}`)
+	}))
+	t.Cleanup(engine.Close)
+
+	ollama, ok := profileFor("ollama")
+	require.True(t, ok, "ollama profile")
+	link := &recRW{}
+	disc := NewDiscovery()
+	disc.AddManual(nodeForModel(t, "serving-node", engine.URL, observationModel))
+	p := newTestProxy(ollama, NewCodec(link), disc, 61435)
+	p.soleFacade().SetSelected("serving-node")
+
+	codes := make(chan int, burst)
+	var wg sync.WaitGroup
+	for range burst {
+		wg.Go(func() {
+			rec := httptest.NewRecorder()
+			p.soleFacade().handleHTTP(rec, nativeStreamRequest(t, observationModel))
+			codes <- rec.Code
+		})
+	}
+	wg.Wait()
+	for range burst {
+		require.Equal(t, http.StatusOK, <-codes, "burst member status")
+	}
+
+	got := observationFrames(t, link)
+	require.Len(t, got, burst, "one observation per clean completion")
+	for i, obs := range got {
+		t.Logf("observation %d: bucket=%d wallMs=%d ttfbMs=%d engine=%q model=%q host=%q",
+			i, obs.Bucket, obs.WallMs, obs.TTFBMs, obs.Engine, obs.Model, obs.HostUUID)
+		// H3 key check: the sample must be keyed on the same cell the ledger
+		// counted the dispatch on, or the seed read an empty neighbour.
+		assert.Equal(t, "ollama", obs.Engine, "observation engine key")
+		assert.Equal(t, "serving-node", obs.HostUUID, "observation host key")
+		assert.GreaterOrEqual(t, obs.Bucket, 2,
+			"a %d-deep concurrent burst must not label itself solo (H2 seed/fold gap)", burst)
+	}
+	assert.Zero(t, pairLedgerCount(p, "ollama", "serving-node", observationModel),
+		"the ledger drains when the burst ends")
+}
+
+// runSlotCeilingBurst is the H2 reproduction with the one live feature the
+// no-capacity case above lacks: the node STATES a slot ceiling, so every
+// claim-holding request runs the §6.9.1 awaitSlotFor drop-own-claim / retake
+// cycle before dispatch. The engine still states no in-flight counter, so the
+// P-B6 gap check stays skipped and the bucket is the accumulator's own verdict.
+// It reports every surviving sample's bucket so a ceiling-induced labeling
+// collapse shows up as a low bucket rather than a silent drop.
+func runSlotCeilingBurst(t *testing.T, ceiling, burst int) []int {
+	t.Helper()
+	engine := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.ReadAll(r.Body)
+		time.Sleep(30 * time.Millisecond)
+		w.Header().Set("Content-Type", "application/x-ndjson")
+		w.WriteHeader(http.StatusOK)
+		flusher, _ := w.(http.Flusher)
+		write := func(line string) {
+			_, _ = io.WriteString(w, line+"\n")
+			if flusher != nil {
+				flusher.Flush()
+			}
+		}
+		write(`{"model":"` + observationModel + `","done":false}`)
+		for range 4 {
+			time.Sleep(40 * time.Millisecond)
+			write(`{"model":"` + observationModel + `","done":false}`)
+		}
+		write(`{"model":"` + observationModel + `","done":true,"done_reason":"stop","prompt_eval_count":12,"eval_count":40}`)
+	}))
+	t.Cleanup(engine.Close)
+
+	ollama, ok := profileFor("ollama")
+	require.True(t, ok, "ollama profile")
+	link := &recRW{}
+	disc := NewDiscovery()
+	node := nodeForModel(t, "serving-node", engine.URL, observationModel)
+	// State a slot ceiling (fresh, no SlotsInUse so nodeKnownFull cannot 429,
+	// no model rows so the gap check stays skipped). This is the live shape:
+	// a stated bound, no engine in-flight counter.
+	node.Capacity = &noderec.EngineCapacity{
+		SlotsTotal:     capacityInt(ceiling),
+		ObservedAtUnix: time.Now().Unix(),
+	}
+	disc.AddManual(node)
+	p := newTestProxy(ollama, NewCodec(link), disc, 61435)
+	p.soleFacade().SetSelected("serving-node")
+
+	codes := make(chan int, burst)
+	var wg sync.WaitGroup
+	for range burst {
+		wg.Go(func() {
+			rec := httptest.NewRecorder()
+			p.soleFacade().handleHTTP(rec, nativeStreamRequest(t, observationModel))
+			codes <- rec.Code
+		})
+	}
+	wg.Wait()
+	for range burst {
+		require.Equal(t, http.StatusOK, <-codes, "burst member status")
+	}
+
+	got := observationFrames(t, link)
+	t.Logf("ceiling=%d burst=%d -> %d observations", ceiling, burst, len(got))
+	buckets := make([]int, 0, len(got))
+	for i, obs := range got {
+		t.Logf("  ceiling=%d observation %d: bucket=%d wallMs=%d ttfbMs=%d",
+			ceiling, i, obs.Bucket, obs.WallMs, obs.TTFBMs)
+		buckets = append(buckets, obs.Bucket)
+	}
+	assert.Zero(t, pairLedgerCount(p, "ollama", "serving-node", observationModel),
+		"the ledger drains when the burst ends")
+	return buckets
+}
+
+// TestObservation_SlotCeilingBurstLabelsConcurrency runs the slot-ceiling
+// reproduction at a ceiling that admits the whole burst (no §6.9.1 wait) and at
+// a ceiling that forces half of it to wait. A true concurrent burst must not
+// label itself solo at either ceiling; if the drop-own-claim/retake cycle
+// corrupts the seed or the folds, the buckets fall to 1 here.
+func TestObservation_SlotCeilingBurstLabelsConcurrency(t *testing.T) {
+	t.Run("ceiling_admits_all_no_wait", func(t *testing.T) {
+		buckets := runSlotCeilingBurst(t, 4, 4)
+		require.Len(t, buckets, 4, "one observation per clean completion")
+		for _, b := range buckets {
+			assert.GreaterOrEqual(t, b, 2, "a 4-deep burst under a 4-slot ceiling must not label solo")
+		}
+	})
+	t.Run("ceiling_forces_wait", func(t *testing.T) {
+		buckets := runSlotCeilingBurst(t, 2, 4)
+		require.Len(t, buckets, 4, "one observation per clean completion")
+		for _, b := range buckets {
+			assert.GreaterOrEqual(t, b, 2, "a 4-deep burst under a 2-slot ceiling must not label solo")
+		}
+	})
+}
+
+// TestObservation_OpenAIPathConcurrentBurstLabelsConcurrency is the H2
+// reproduction on the route the live Checkpoint-2 driver actually used:
+// /v1/chat/completions (the OpenAI-compatible surface, usageDialectInjectOpenAI)
+// rather than the Ollama-native /api/chat. Everything else matches the native
+// repro — a true concurrent burst, no upstream barrier, no engine in-flight
+// counter — so the only variable is the route. If the OpenAI path's request
+// re-encode or usage strip-back perturbs the seed or the ledger key, the buckets
+// fall to 1 here while the native repro stays correct.
+func TestObservation_OpenAIPathConcurrentBurstLabelsConcurrency(t *testing.T) {
+	const burst = 4
+
+	// An OpenAI SSE engine that streams content over a realistic decode span,
+	// then a usage chunk (completion_tokens above the noise floor), then DONE.
+	// Each request streams on its own clock — no barrier.
+	engine := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.ReadAll(r.Body)
+		time.Sleep(30 * time.Millisecond)
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		flusher, _ := w.(http.Flusher)
+		chunk := func(line string) {
+			_, _ = io.WriteString(w, line+"\n\n")
+			if flusher != nil {
+				flusher.Flush()
+			}
+		}
+		chunk(sseContentFirst)
+		for range 4 {
+			time.Sleep(40 * time.Millisecond)
+			chunk(`data: {"choices":[{"delta":{"content":"o"}}]}`)
+		}
+		chunk(sseUsageChunk)
+		chunk(sseDoneChunk)
+	}))
+	t.Cleanup(engine.Close)
+
+	ollama, ok := profileFor("ollama")
+	require.True(t, ok, "ollama profile")
+	link := &recRW{}
+	disc := NewDiscovery()
+	disc.AddManual(nodeForModel(t, "serving-node", engine.URL, observationModel))
+	p := newTestProxy(ollama, NewCodec(link), disc, 61435)
+	p.soleFacade().SetSelected("serving-node")
+
+	codes := make(chan int, burst)
+	var wg sync.WaitGroup
+	for range burst {
+		wg.Go(func() {
+			req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
+				strings.NewReader(`{"model":"`+observationModel+
+					`","messages":[{"role":"user","content":"hi"}],"max_tokens":256,`+
+					`"temperature":0,"stream":true,"stream_options":{"include_usage":true}}`))
+			req.Header.Set("Content-Type", "application/json")
+			rec := httptest.NewRecorder()
+			p.soleFacade().handleHTTP(rec, req)
+			codes <- rec.Code
+		})
+	}
+	wg.Wait()
+	for range burst {
+		require.Equal(t, http.StatusOK, <-codes, "burst member status")
+	}
+
+	got := observationFrames(t, link)
+	require.Len(t, got, burst, "one observation per clean completion")
+	for i, obs := range got {
+		t.Logf("OpenAI-path observation %d: bucket=%d wallMs=%d ttfbMs=%d engine=%q model=%q host=%q",
+			i, obs.Bucket, obs.WallMs, obs.TTFBMs, obs.Engine, obs.Model, obs.HostUUID)
+		assert.GreaterOrEqual(t, obs.Bucket, 2,
+			"a %d-deep concurrent burst on the OpenAI path must not label itself solo", burst)
+	}
+	assert.Zero(t, pairLedgerCount(p, "ollama", "serving-node", observationModel),
+		"the ledger drains when the burst ends")
+}
+
+// runBurstWithMidSnapshot fires a 4-deep concurrent burst through real
+// handleHTTP and, optionally, applies a scheduler priority snapshot while the
+// burst is in flight. It returns every surviving sample's bucket. The snapshot
+// is the root-cause probe: setPriorityLocked resets pairInFlight to empty and
+// reseeds every live observation's sampleCount to the (now-empty) ledger, so a
+// snapshot landing mid-burst collapses the concurrency label of requests that
+// are still genuinely concurrent.
+func runBurstWithMidSnapshot(t *testing.T, withSnapshot bool) []int {
+	t.Helper()
+	const burst = 4
+	engine := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.ReadAll(r.Body)
+		time.Sleep(30 * time.Millisecond)
+		w.Header().Set("Content-Type", "application/x-ndjson")
+		w.WriteHeader(http.StatusOK)
+		flusher, _ := w.(http.Flusher)
+		write := func(line string) {
+			_, _ = io.WriteString(w, line+"\n")
+			if flusher != nil {
+				flusher.Flush()
+			}
+		}
+		write(`{"model":"` + observationModel + `","done":false}`)
+		for range 6 {
+			time.Sleep(60 * time.Millisecond)
+			write(`{"model":"` + observationModel + `","done":false}`)
+		}
+		write(`{"model":"` + observationModel + `","done":true,"done_reason":"stop","prompt_eval_count":12,"eval_count":40}`)
+	}))
+	t.Cleanup(engine.Close)
+
+	ollama, ok := profileFor("ollama")
+	require.True(t, ok, "ollama profile")
+	link := &recRW{}
+	disc := NewDiscovery()
+	disc.AddManual(nodeForModel(t, "serving-node", engine.URL, observationModel))
+	p := newTestProxy(ollama, NewCodec(link), disc, 61435)
+	p.soleFacade().SetSelected("serving-node")
+
+	codes := make(chan int, burst)
+	var wg sync.WaitGroup
+	for range burst {
+		wg.Go(func() {
+			rec := httptest.NewRecorder()
+			p.soleFacade().handleHTTP(rec, nativeStreamRequest(t, observationModel))
+			codes <- rec.Code
+		})
+	}
+	if withSnapshot {
+		// All four have reserved and committed by now and are mid-stream; the
+		// snapshot's generation advance resets the ledger and reseeds them.
+		time.Sleep(120 * time.Millisecond)
+		p.SetPrioritySnapshot(schedulerwire.Priority{
+			Generation: 1,
+			Nodes:      []string{"serving-node"},
+		})
+	}
+	wg.Wait()
+	for range burst {
+		require.Equal(t, http.StatusOK, <-codes, "burst member status")
+	}
+
+	got := observationFrames(t, link)
+	require.Len(t, got, burst, "one observation per clean completion")
+	buckets := make([]int, 0, len(got))
+	for i, obs := range got {
+		t.Logf("withSnapshot=%v observation %d: bucket=%d wallMs=%d ttfbMs=%d",
+			withSnapshot, i, obs.Bucket, obs.WallMs, obs.TTFBMs)
+		buckets = append(buckets, obs.Bucket)
+	}
+	return buckets
+}
+
+// TestObservation_PrioritySnapshotMidBurstCollapsesLabel is the root-cause
+// reproduction for the live Checkpoint-2 bucket-1 collapse. The same 4-deep
+// concurrent burst labels itself correctly (bucket >= 2) with no scheduler
+// snapshot, but collapses toward solo once a priority snapshot lands mid-burst:
+// setPriorityLocked clears pairInFlight and reseeds every live observation to
+// the emptied ledger, so a request that is still genuinely concurrent reports a
+// concurrency the ledger no longer holds. The live hub applies snapshots on a
+// sub-request cadence (the diagnostic log coalesces them to 30 s, but the
+// generation counter advances ~2/s), so nearly every request straddles one.
+func TestObservation_PrioritySnapshotMidBurstCollapsesLabel(t *testing.T) {
+	without := runBurstWithMidSnapshot(t, false)
+	maxWithout := 0
+	for _, b := range without {
+		maxWithout = max(maxWithout, b)
+	}
+	require.GreaterOrEqual(t, maxWithout, 2, "baseline: a 4-deep burst must label above solo with no snapshot")
+
+	with := runBurstWithMidSnapshot(t, true)
+	maxWith := 0
+	for _, b := range with {
+		maxWith = max(maxWith, b)
+	}
+	t.Logf("baseline max bucket=%d, mid-burst-snapshot max bucket=%d", maxWithout, maxWith)
+	// The defect, pinned: the snapshot collapses the label of requests that are
+	// still concurrent. The next fix must keep an in-flight request's measured
+	// concurrency honest across a snapshot rather than reseeding it to the
+	// emptied ledger.
+	assert.Less(t, maxWith, maxWithout,
+		"a mid-burst priority snapshot must not leave the concurrency label intact (root-cause repro)")
+}
+
 // ollamaNativeStreamEngine is a fake Ollama whose streaming answer carries its
 // token counts in the terminal done record, with a gap between first content
 // and the tail: a stream that arrived in one write would be dropped for having
