@@ -180,10 +180,36 @@ func (f *facade) handleClusterIngress(w http.ResponseWriter, r *http.Request) {
 		copy := r.Clone(r.Context())
 		copy.URL.Host = target.Host
 		proxy.Transport = f.requestTransport(proxy.Transport, copy, model)
+		f.observePeerUsage(proxy, f.profile.usageDialect(r.Method, r.URL.Path), model)
 		proxy.ServeHTTP(w, r)
 		return
 	}
 	f.reverseProxyToLocal(w, r, target)
+}
+
+// observePeerUsage attaches the usage tail filter to a peer-ingress proxy
+// (ruling R2A-2 — the filter lives on resp.Body inside ModifyResponse on both
+// streaming paths; statusCapture wraps the client writer and is not it).
+//
+// The peer path never injects: injection is a local-routing decision made in
+// handleHTTP, and a request arriving over mTLS has already been injected (or
+// not) by the proxy that sent it. So this filter only observes — it never
+// strips. Stripping here would eat the usage tail the originating proxy's own
+// filter still needs to parse and take back, and a tail the engine grew on
+// its own belongs to the client either way.
+//
+// The node id passed to the observer is empty: this process does not know its
+// own cluster node id, and inventing one would misattribute the observation.
+// Task 4's emitter decides what an unattributed observation is worth.
+func (f *facade) observePeerUsage(proxy *httputil.ReverseProxy, dialect usageDialect, model string) {
+	if dialect == usageDialectNone {
+		return
+	}
+	parser := f.host.usageObserver(dialect, f.profile.Name, "", model, f.host.nextUsageAttemptID.Add(1))
+	proxy.ModifyResponse = func(resp *http.Response) error {
+		resp.Body = &usageTail{rc: resp.Body, parser: parser, strip: false}
+		return nil
+	}
 }
 
 // reverseProxyToLocal streams the request to the local engine, preserving

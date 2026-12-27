@@ -22,6 +22,8 @@ import (
 func main() {
 	ipcPath := flag.String("ipc", "", "IPC endpoint: Unix domain socket path or Windows named pipe (default: stdin/stdout)")
 	clusterDir := flag.String("cluster-dir", "", "cluster trust directory (node.crt/key + trusted pins); enables the LAN mTLS inference ingress when this node is clustered")
+	noUsageInjection := flag.Bool("no-usage-injection", false,
+		"do not inject stream_options.include_usage into OpenAI-dialect streaming requests (usage observation still runs; the strip-back only fires for streams PAIR injected)")
 	showVersion := flag.Bool("version", false, "print version and exit")
 	resolveLevel := applog.RegisterFlag(nil, slog.LevelInfo)
 	flag.Parse()
@@ -71,6 +73,10 @@ func main() {
 
 	codec := NewCodec(transport)
 	proxy := NewProxy(codec)
+	// P-B7's one switch, set once before anything serves: it disables
+	// injection only — observation parsing still runs, and the strip-back
+	// fires only for streams PAIR injected (see Proxy.noUsageInjection).
+	proxy.noUsageInjection = *noUsageInjection
 	// Open a live view of this node's cluster mTLS trust fabric. While unclustered
 	// the proxy serves only the loopback plaintext personality; once this node is
 	// a member the same listener also serves the pin-gated LAN mTLS ingress, and

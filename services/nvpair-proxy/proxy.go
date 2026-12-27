@@ -501,6 +501,22 @@ type Proxy struct {
 	// exists because each facade's request counter restarts at 1, so without it
 	// a reused id after a restart would collide in the broker's store.
 	runID string
+
+	// nextUsageAttemptID mints the per-attempt identity the usage hook
+	// carries (ruling R2A-1): concurrent requests share an
+	// (engine, node, model) triple, so the observation seam keys by attempt
+	// and never fans in by the triple alone. Process-wide because two
+	// facades can run the same triple concurrently, and two peers can route
+	// to the same node.
+	nextUsageAttemptID atomic.Uint64
+
+	// noUsageInjection is the P-B7 kill switch (--no-usage-injection): it
+	// disables stream_options.include_usage injection only. Observation
+	// parsing still runs — Ollama-native streams carry their counts unaided,
+	// and a client that set stream_options itself still grows a tail — and
+	// the strip-back fires only for streams PAIR injected, so disabling
+	// injection never changes what an uninjected client sees.
+	noUsageInjection bool
 }
 
 // NewProxy builds a facade-less process host. Facades arrive via
@@ -1348,6 +1364,34 @@ func (f *facade) handleHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		slog.Warn("request body read error", "id", reqID, "err", bodyErr)
 	}
+	// Usage injection (spec §6.6, P-B7): on an OpenAI-dialect streaming
+	// request from a client that set no stream_options of its own, PAIR adds
+	// stream_options.include_usage so engines that hide usage behind it
+	// (llama.cpp, vLLM) grow a usage tail the estimator can read. The rules
+	// are hard (injectUsageOptions): never override the client's own
+	// stream_options, stream:true only, JSON object only — anything else is
+	// forwarded byte-identical, and a body that cannot be safely rewritten is
+	// never mutated "best effort" (absent ≠ zero).
+	//
+	// The dialect classifier already gates on the inference role, so this
+	// reaches exactly the classified OpenAI-compat inference routes of
+	// injectable profiles. A body whose read errored is never rewritten —
+	// whatever bytes arrived before the failure are forwarded as they are,
+	// not mutated on a best-effort parse. The re-encoded body is what every
+	// attempt replays; the attempt loop recomputes attemptReq.ContentLength
+	// from it, and the tail filter attached in ModifyResponse takes the grown
+	// usage chunk back before the client sees it (the strip fires only for
+	// injected streams — with --no-usage-injection, or when the client set
+	// stream_options itself, observation still runs but not one byte is held
+	// back).
+	usageDialect := f.profile.usageDialect(r.Method, r.URL.Path)
+	usageInjected := false
+	if usageDialect == usageDialectInjectOpenAI && bodyErr == nil && !p.noUsageInjection && bodyBytes != nil {
+		if injected, ok := injectUsageOptions(bodyBytes); ok {
+			bodyBytes = injected
+			usageInjected = true
+		}
+	}
 	routingModel := ""
 	if isInf || lookup {
 		routingModel = model
@@ -1985,6 +2029,23 @@ func (f *facade) handleHTTP(w http.ResponseWriter, r *http.Request) {
 		attemptReq := r.WithContext(attemptCtx)
 		if bodyBytes != nil {
 			attemptReq.Body = io.NopCloser(bytes.NewReader(bodyBytes))
+			if usageInjected {
+				// The replayed body is the re-encoded one, so the outbound
+				// request must advertise its length or the transport frames
+				// the body against the client's original Content-Length.
+				// Uninjected replays keep the request's own length: the
+				// bytes are identical, including chunked framing.
+				attemptReq.ContentLength = int64(len(bodyBytes))
+			}
+		}
+		// The usage observer is per-attempt and carries a process-unique
+		// attempt id (ruling R2A-1): concurrent requests share an
+		// (engine, node, model) triple, so the observation seam must not fan
+		// in by the triple alone. Task 4 binds the id to its per-request
+		// accumulator; an attempt that never commits simply never fires.
+		var usageParser *usageTailParser
+		if usageDialect != usageDialectNone {
+			usageParser = p.usageObserver(usageDialect, f.profile.Name, cand.id, model, p.nextUsageAttemptID.Add(1))
 		}
 		retry := false
 		sc := &statusCapture{ResponseWriter: w, status: http.StatusOK, idle: idleClientWriteTimeout}
@@ -2066,6 +2127,18 @@ func (f *facade) handleHTTP(w http.ResponseWriter, r *http.Request) {
 				// lost claim leaves the body untouched for ReverseProxy to close.
 				if peeked != nil {
 					resp.Body = peeked
+				}
+				// The usage tail filter (ruling R2A-2) attaches to resp.Body
+				// here, inside ModifyResponse — never in statusCapture.Write,
+				// which wraps the client writer, not the upstream body.
+				// Wrapper order: on a load-on-request engine resp.Body is
+				// already bodyWithPeek over modelResponseBody over the
+				// engine's body; the filter wraps all of them, so EOF and
+				// Close still reach modelResponseBody and release the model
+				// gate. strip is set only for a stream PAIR injected;
+				// uninjected observation parses without holding a byte back.
+				if usageParser != nil {
+					resp.Body = &usageTail{rc: resp.Body, parser: usageParser, strip: usageInjected}
 				}
 				// Committing to this candidate — body stream is about to begin.
 				ttfbMs = time.Since(start).Milliseconds()

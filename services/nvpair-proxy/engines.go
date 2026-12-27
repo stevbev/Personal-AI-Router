@@ -20,6 +20,7 @@ package main
 // nvpair-shared/engines.
 
 import (
+	"net/http"
 	"slices"
 	"strings"
 
@@ -137,6 +138,19 @@ type engineProfile struct {
 	// claim one names that variable. Gating on this makes the scoping
 	// enforced rather than left to the broker's restraint in passing the flag.
 	SupportsHostAlias bool
+
+	// UsageInjectable reports whether PAIR may add stream_options.include_usage
+	// to this engine's OpenAI-dialect streaming requests (spec §6.6, P-B7).
+	// llama.cpp and vLLM honor the option and grow a usage tail only when it
+	// is set; Ollama's OpenAI-compat layer populates usage in its final chunk
+	// either way, so injection there is harmless and observation uniform.
+	//
+	// LM Studio is left false because its usage behavior is UNVALIDATED —
+	// recorded as unknown rather than guessed: injecting into an untested
+	// OpenAI layer risks a request the engine rejects, and the estimator gains
+	// nothing from a guess. See engineProfile.usageDialect for how this flag
+	// feeds the per-route decision.
+	UsageInjectable bool
 }
 
 // ollamaBaseRoutes is the engine-specific surface that Ollama exposes before
@@ -195,6 +209,86 @@ var anthropicInferenceRoutes = []route{
 	{Path: "/v1/messages", Role: roleInferencePOST},
 }
 
+// usageDialect classifies a request's response stream for token-usage
+// observation (spec §6.6). It is the dialect axis the usage filter speaks:
+// which record shape carries usage, whether PAIR may inject the request to
+// grow one, and whether the tail may be stripped before the client sees it.
+type usageDialect int
+
+const (
+	// usageDialectNone is never parsed, never injected, never stripped. It
+	// covers the Anthropic routes (usage rides message_delta events — out of
+	// scope, recorded), LM Studio (its usage support is unvalidated — see
+	// engineProfile.UsageInjectable), and every non-inference or unclassified
+	// route.
+	usageDialectNone usageDialect = iota
+
+	// usageDialectObserveNative is Ollama's native generation surface: its
+	// terminal record already carries prompt_eval_count/eval_count, so the
+	// filter only observes. Never injected (the engine needs no request) and
+	// never stripped (the record is part of the client's stream).
+	usageDialectObserveNative
+
+	// usageDialectInjectOpenAI is the OpenAI-compatible surface on an engine
+	// whose UsageInjectable is set: PAIR may add stream_options.include_usage
+	// to the request, and must take the grown usage chunk back before the
+	// client sees it (the strip-back rule, Review-Focus-1).
+	usageDialectInjectOpenAI
+)
+
+// ollamaNativeUsagePaths are the Ollama-native generation routes whose
+// terminal record carries token counts. Ollama's embeddings and decision
+// routes are deliberately absent: they are not generation, and the
+// generation-shaped usage record this table promises does not apply to them.
+var ollamaNativeUsagePaths = map[string]bool{
+	"/api/chat":     true,
+	"/api/generate": true,
+}
+
+// anthropicMessagesPath is the Anthropic-dialect inference route, called out
+// explicitly so the classifier reads as a decision rather than a gap.
+const anthropicMessagesPath = "/v1/messages"
+
+// usageDialect classifies one request path for usage observation. The route
+// table is the authority on what is inference (roleFor), so an unclassified
+// path — /api/pull, /api/ps, a verbatim-forwarded oddity — is never
+// observable whatever its body looks like.
+func (p engineProfile) usageDialect(method, path string) usageDialect {
+	if method != http.MethodPost {
+		return usageDialectNone
+	}
+	role, ok := p.roleFor(method, path)
+	if !ok || role != roleInferencePOST {
+		return usageDialectNone
+	}
+	switch {
+	case path == anthropicMessagesPath:
+		// Anthropic carries usage in message_delta events; parsing them is
+		// out of scope (recorded), so the route is never observable.
+		return usageDialectNone
+	case p.Name == "ollama" && ollamaNativeUsagePaths[path]:
+		// The native paths exist only in Ollama's route table; the name check
+		// keeps that scoping explicit rather than inferred.
+		return usageDialectObserveNative
+	case p.UsageInjectable && p.servesOpenAIInference(path):
+		return usageDialectInjectOpenAI
+	default:
+		return usageDialectNone
+	}
+}
+
+// servesOpenAIInference reports whether the path is one of the shared
+// OpenAI-compatible inference routes, read from the route table itself so the
+// dialect can never drift from the surface the proxy actually classifies.
+func (p engineProfile) servesOpenAIInference(path string) bool {
+	for _, r := range openAIInferenceRoutes {
+		if r.Path == path && r.Role == roleInferencePOST {
+			return true
+		}
+	}
+	return false
+}
+
 var profiles = buildProfiles()
 
 func buildProfiles() []engineProfile {
@@ -215,6 +309,7 @@ func buildProfiles() []engineProfile {
 			ModelNaming:           impliedLatestTag,
 			ReservedPersistedPort: 0,
 			SupportsHostAlias:     true,
+			UsageInjectable:       true,
 		},
 		{
 			Engine:         lmstudio,
@@ -225,6 +320,9 @@ func buildProfiles() []engineProfile {
 			// proxy that restored it would sit on the engine's own port. The
 			// stored value predates the current default of 1234.
 			ReservedPersistedPort: 1235,
+			// UsageInjectable stays false: LM Studio's stream_options support
+			// is unvalidated — recorded as unknown, not guessed (see the
+			// field's comment).
 		},
 		{
 			Engine:                llamacpp,
@@ -232,6 +330,7 @@ func buildProfiles() []engineProfile {
 			Routes:                llamaCPPRoutes,
 			ModelNaming:           exactID,
 			ReservedPersistedPort: 8081,
+			UsageInjectable:       true,
 		},
 		{
 			Engine:                vllm,
@@ -239,6 +338,7 @@ func buildProfiles() []engineProfile {
 			Routes:                vllmRoutes,
 			ModelNaming:           exactID,
 			ReservedPersistedPort: 8001,
+			UsageInjectable:       true,
 		},
 	}
 }
