@@ -182,14 +182,18 @@ func (e *Executor) supervisedRunnerArgv(engine string) ([][]string, bool) {
 // Ollama.app bundle on macOS and the standalone build on Linux) or "ollama"
 // (the engine's own binary, which can spawn runners under its own name). The
 // basename, not the full path, is the guard: the install location varies by
-// platform and package, but the runner's name does not. The executable
-// suffix is trimmed for the same reason the guard ignores the directory: the
-// Windows install was captured (canopus, 2026-12-27) shipping the runner as
-// lib\ollama\llama-server.exe beside an ollama.exe serve — the same names,
-// the suffix being the platform spelling. Suffix casing follows the vendor's
-// own spelling (always lowercase in the shipped bundle); only the trim
-// matters, because a non-matching child is simply not enumerated, which is
-// the same unknown the pre-trim gate returned on Windows anyway.
+// platform and package, but the runner's name does not. The executable suffix
+// is trimmed because the Windows install ships the same image under
+// lib\ollama\llama-server.exe — the name the runner carries on every other
+// platform — so a runner that DOES run as a child matches by that one name.
+// Observed Windows behaviour is the limit of what the enumeration can do
+// there: both Win11 fleet nodes (ollama 0.40.25, model resident under
+// runner "llamacpp", 2026-12-27) show serve with no runner child at all —
+// that build runs llamacpp in-process on Windows — so the argv rung has no
+// facts to read and honestly reports unknown; on Windows the launch-env and
+// derived-default rungs are the ones that can state a figure. A miss here
+// is inert (the child simply never enters the enumeration), which is the
+// same unknown a platform without runner children reports anyway.
 func isOllamaRunnerImage(argv0 string) bool {
 	base := strings.TrimSuffix(filepath.Base(argv0), ".exe")
 	return base == "llama-server" || base == "ollama"
