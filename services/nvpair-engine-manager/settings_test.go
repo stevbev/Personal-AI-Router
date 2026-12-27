@@ -799,6 +799,130 @@ func TestSettingsEnvironment_ReachesEngineAndCanBeEditedAndRemoved(t *testing.T)
 	test("command", true)
 }
 
+// TestSettingsOperatorParallel_ReachesLaunchedProcessAndRendersBack pins the
+// whole end-to-end contract for an operator-declared OLLAMA_NUM_PARALLEL:
+// the settings path accepts the literal environment assignment through
+// LaunchText (not only through a saved rt.LaunchEnv), the value reaches the
+// launched process as the explicit last-wins entry Task 4's reader finds
+// through launchEnvIfOurs, and LaunchText renders it back so a later edit
+// still shows the operator's own value. The settings fake carries the
+// Ollama-shaped managed environment controls, and the declared-env reader
+// keys on the environment name, not the engine id, so this is the reader's
+// real view of a PAIR launch.
+func TestSettingsOperatorParallel_ReachesLaunchedProcessAndRendersBack(t *testing.T) {
+	e := settingsExecutor(t, false)
+	st := settingsState(t, e)
+	// The read-back must find the entry PAIR wrote, never an ambient export:
+	// an exported "4" in this test process would fake-pass the whole test.
+	require.Empty(t, os.Getenv(ollamaNumParallelEnv), "the test process must not export the key under test")
+	request := settingsRequest(t, e)
+	request.Settings.LaunchText = `OLLAMA_NUM_PARALLEL="4" ` + request.Settings.LaunchText
+	preview := previewSettings(t, e, request)
+	require.Empty(t, preview.Errors, "operator-declared parallel rejected (%v)", preview)
+	require.Nil(t, preview.Conflict, "operator-declared parallel rejected (%v)", preview)
+	require.Contains(t, preview.Settings.LaunchText, `OLLAMA_NUM_PARALLEL="4"`, "preview lost the declared parallel")
+	result, err := e.ConfigureLaunch(context.Background(), settings.Configure{Engine: "fake", Settings: preview.Settings}, func() error { return nil })
+	require.NoError(t, err)
+	require.False(t, result.Running, "settings edit started a stopped engine")
+	require.Contains(t, result.LaunchText, `OLLAMA_NUM_PARALLEL="4"`, "saved settings lost the declared parallel")
+	require.NoError(t, e.Start(context.Background(), "fake"))
+	value, declared := e.launchEnvIfOurs("fake", ollamaNumParallelEnv)
+	require.True(t, declared, "the launched process records no launch environment")
+	require.Equal(t, "4", value, "the launched process does not carry the declared value")
+	st.mu.Lock()
+	var parallelEntries []string
+	if st.proc != nil {
+		for _, entry := range st.proc.cmd.Env {
+			if strings.HasPrefix(entry, ollamaNumParallelEnv+"=") {
+				parallelEntries = append(parallelEntries, entry)
+			}
+		}
+	}
+	st.mu.Unlock()
+	require.Equal(t, []string{ollamaNumParallelEnv + "=4"}, parallelEntries,
+		"exactly the explicit declared entry may state the key in the launched environment")
+	after, err := e.LaunchSettings("fake")
+	require.NoError(t, err)
+	require.Contains(t, after.LaunchText, `OLLAMA_NUM_PARALLEL="4"`, "the running engine's settings lost the declared parallel")
+}
+
+// The settings save path must refuse what the engine cannot honor: an
+// OLLAMA_NUM_PARALLEL of zero, less, unparseable, or far past any real GPU
+// build is a typo, and saving it would launch the engine on a figure the
+// capacity reader has to discard. The rejection is a launchText validation
+// error, so the editor shows it on the field the operator typed into.
+func TestSettingsPreview_RejectsUnusableOperatorParallelValues(t *testing.T) {
+	eachEngineMode(t, func(t *testing.T, e *Executor) {
+		test := func(name, value string) {
+			t.Run(name, func(t *testing.T) {
+				p := settingsRequest(t, e)
+				p.Settings.LaunchText = `OLLAMA_NUM_PARALLEL="` + value + `" ` + p.Settings.LaunchText
+				result := previewSettings(t, e, p)
+				require.Equal(t, operatorParallelRangeError().Error(), result.Errors["launchText"], "unusable declaration accepted (%v)", result)
+				assertNoSettingsOverride(t, e)
+			})
+		}
+		test("zero", "0")
+		test("negative", "-2")
+		test("word", "four")
+		test("above the bound", "999999")
+	})
+}
+
+// The usable range is 1 through 4096 inclusive: 1 is Ollama's own default and
+// a legitimate declaration, and the bound sits generously above any real GPU
+// build, so anything beyond is a typo rather than an intent.
+func TestSettingsPreview_AcceptsOperatorParallelBounds(t *testing.T) {
+	eachEngineMode(t, func(t *testing.T, e *Executor) {
+		test := func(value string) {
+			t.Run(value, func(t *testing.T) {
+				p := settingsRequest(t, e)
+				p.Settings.LaunchText = `OLLAMA_NUM_PARALLEL="` + value + `" ` + p.Settings.LaunchText
+				result := previewSettings(t, e, p)
+				require.Empty(t, result.Errors, "usable declaration rejected (%v)", result)
+				require.Contains(t, result.Env, ollamaNumParallelEnv+"="+value, "usable declaration lost (%v)", result)
+			})
+		}
+		test("1")
+		test("4096")
+	})
+}
+
+// A rejected change must leave the operator's stored launch untouched: the
+// follow-up read still renders the previously saved figure, and the override
+// file is byte-identical.
+func TestSettingsRejectedOperatorParallel_KeepsStoredSettingsIntact(t *testing.T) {
+	e := settingsExecutor(t, false)
+	request := settingsRequest(t, e)
+	request.Settings.LaunchText = `OLLAMA_NUM_PARALLEL="2" ` + request.Settings.LaunchText
+	preview := previewSettings(t, e, request)
+	require.Empty(t, preview.Errors, "safe declaration rejected (%v)", preview)
+	_, err := e.ConfigureLaunch(context.Background(), settings.Configure{Engine: "fake", Settings: preview.Settings}, func() error { return nil })
+	require.NoError(t, err)
+	override := filepath.Join(e.overrideDir, "fake.json")
+	before, err := os.ReadFile(override)
+	require.NoError(t, err, "accepted declaration did not persist")
+	for _, value := range []string{"0", "-2", "four", "999999"} {
+		t.Run("reject "+value, func(t *testing.T) {
+			p := settingsRequest(t, e)
+			p.Settings.LaunchText = strings.Replace(p.Settings.LaunchText, `OLLAMA_NUM_PARALLEL="2"`, `OLLAMA_NUM_PARALLEL="`+value+`"`, 1)
+			require.NotEqual(t, p.Settings.LaunchText, request.Settings.LaunchText, "the saved text lost the declaration under test")
+			result, err := e.ConfigureLaunch(context.Background(), settings.Configure{Engine: "fake", Settings: p.Settings}, func() error {
+				require.FailNow(t, "unusable declaration reached the rebind callback")
+				return nil
+			})
+			require.Error(t, err, "unusable declaration accepted (%v)", result)
+			require.Contains(t, err.Error(), "authoritative validation", "unusable declaration error (%v)", err)
+			after, err := os.ReadFile(override)
+			require.NoError(t, err)
+			assert.Equal(t, before, after, "rejected declaration rewrote saved configuration")
+			current, err := e.LaunchSettings("fake")
+			require.NoError(t, err)
+			require.Contains(t, current.LaunchText, `OLLAMA_NUM_PARALLEL="2"`, "rejected declaration replaced the stored one (%v)", current)
+		})
+	}
+}
+
 func TestSettings_RejectsInvalidEnvironmentAssignments(t *testing.T) {
 	e := settingsExecutor(t, false)
 	test := func(name, prefix string) {

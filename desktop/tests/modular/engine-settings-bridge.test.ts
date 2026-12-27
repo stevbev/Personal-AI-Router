@@ -174,6 +174,59 @@ describe('unified settings bridge', () => {
         )
     })
 
+    // An operator declares Ollama's slot count as a literal environment
+    // assignment in the launch text. The bridge must carry it through
+    // preview and apply verbatim and surface the service's rejection of an
+    // unusable figure on the launchText field untouched.
+    it('relays a declared OLLAMA_NUM_PARALLEL through preview and apply', async () => {
+        const launchText = 'OLLAMA_NUM_PARALLEL="4" managed serve'
+        const settings: EngineSettingsConfig = { serverPort: 1235, proxyPort: 11434, launchText }
+        mocks.supervisor.callProcess.mockResolvedValueOnce({
+            settings,
+            revision: 4,
+            errors: {},
+            restart: true,
+            rebind: false
+        })
+        const request = {
+            nodeId: 'local-node',
+            engine: 'ollama',
+            expectedRevision: 4,
+            settings
+        } satisfies Parameters<typeof window.pairApi.engines.previewSettings>[0]
+        const preview = await handleServiceBridgeInvoke('engines:preview-settings', request)
+        expect(preview.settings.launchText).toBe(launchText)
+        await handleServiceBridgeInvoke('engines:apply-settings', {
+            ...request,
+            settings: preview.settings,
+            requestId: 'declare-parallel'
+        })
+        expect(mocks.supervisor.callProcess).toHaveBeenLastCalledWith(
+            'broker',
+            'engine:apply-settings',
+            { ...request, requestId: 'declare-parallel' },
+            MODULAR_ENGINE_LIFECYCLE_CALL_TIMEOUT_MS
+        )
+    })
+
+    it('surfaces a rejected OLLAMA_NUM_PARALLEL figure verbatim', async () => {
+        const message = 'OLLAMA_NUM_PARALLEL must be a whole number from 1 to 4096'
+        mocks.supervisor.callProcess.mockResolvedValueOnce({
+            settings: { ...baseline.settings, launchText: 'OLLAMA_NUM_PARALLEL="four" managed serve' },
+            revision: 4,
+            errors: { launchText: message },
+            restart: false,
+            rebind: false
+        })
+        const preview = await handleServiceBridgeInvoke('engines:preview-settings', {
+            nodeId: 'local-node',
+            engine: 'ollama',
+            expectedRevision: 4,
+            settings: { ...baseline.settings, launchText: 'OLLAMA_NUM_PARALLEL="four" managed serve' }
+        })
+        expect(preview.errors).toEqual({ launchText: message })
+    })
+
     it('rejects an unsupported model source from a device', async () => {
         mocks.supervisor.callProcess.mockResolvedValue({
             ...baseline,

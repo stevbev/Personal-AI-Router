@@ -28,6 +28,20 @@ func applyLiteralLaunch(rt Runtime, command launchCommand, vars map[string]strin
 		if err != nil {
 			return launchCommand{}, err
 		}
+		// Validate operator-declared values before anything consumes them:
+		// this gate is on every path a saved literal environment can take
+		// (settings preview, the authoritative apply re-check, and both
+		// launch modes), so a rejected figure is never persisted and never
+		// launched. Only the literal assignments are checked — manifest
+		// defaults keep resolving normally below, whatever their value.
+		for key, value := range env {
+			if environmentKey(key) != environmentKey(ollamaNumParallelEnv) {
+				continue
+			}
+			if count, err := strconv.Atoi(value); err != nil || count < ollamaNumParallelMin || count > ollamaNumParallelMax {
+				return launchCommand{}, operatorParallelRangeError()
+			}
+		}
 		// Explicit assignments override manifest defaults. Omitted defaults
 		// continue to resolve from the manifest on every launch.
 		for key, template := range rt.Env {
@@ -76,6 +90,21 @@ func applyLiteralLaunch(rt Runtime, command launchCommand, vars map[string]strin
 	}
 	command.Args = launchArguments(rt, command.Args, vars)
 	return command, nil
+}
+
+// Ollama reads its per-model slot count from OLLAMA_NUM_PARALLEL, and an
+// operator may declare it through the launch settings literal environment.
+// A figure outside this range is not one the engine can honor: zero or less
+// disables nothing useful and is the vendor FAQ's own "unset" spelling, while
+// the bound sits generously above any real GPU build. Anything outside is a
+// typo, so the settings path refuses it instead of launching on it.
+const (
+	ollamaNumParallelMin = 1
+	ollamaNumParallelMax = 4096
+)
+
+func operatorParallelRangeError() error {
+	return fmt.Errorf("%s must be a whole number from %d to %d", ollamaNumParallelEnv, ollamaNumParallelMin, ollamaNumParallelMax)
 }
 
 func resolveRuntimeCommand(rt Runtime, index int, vars map[string]string, allowLanBind bool) (launchCommand, error) {
