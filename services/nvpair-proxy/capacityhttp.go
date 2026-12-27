@@ -278,18 +278,33 @@ func (f *facade) capacitySnapshotDoc(now time.Time, limit int, cursor, model str
 				entry.cluster.StaleOwners++
 			}
 			// R62's math, behind the shared gate: a known provenance and a
-			// record stating both pool counters. Own in-flight is subtracted
-			// even though the engine's counter may already include it —
+			// record stating the pool. A record with no engine-level pool
+			// may still state the model row's own share — Ollama's ladder
+			// is such a record, since that reader deliberately states no
+			// engine-level counters — and for that row the share IS the
+			// pool: the at-least figure over it subtracts only this
+			// proxy's dispatches, the same documented per-proxy asymmetry
+			// the whole view carries. Own in-flight is subtracted even
+			// though the engine's counter may already include it —
 			// under-reporting free is safe for an at-least figure, and the
-			// floor keeps the double-count from going negative.
-			if nodeRow.SlotsProvenance != capacityProvenanceUnknown &&
-				record.SlotsTotal != nil && record.SlotsInUse != nil {
-				free := *record.SlotsTotal - *record.SlotsInUse - inFlight[cell]
+			// floor keeps the double-count from going negative. A record
+			// that states a pool ceiling without its in-use counter is
+			// self-contradictory and stays withheld, as before.
+			total, inUse, pool := record.SlotsTotal, record.SlotsInUse, record.SlotsTotal != nil && record.SlotsInUse != nil
+			if !pool && record.SlotsTotal == nil {
+				total, inUse, pool = row.SlotsShare, nil, row.SlotsShare != nil
+			}
+			if nodeRow.SlotsProvenance != capacityProvenanceUnknown && pool {
+				used := 0
+				if inUse != nil {
+					used = *inUse
+				}
+				free := *total - used - inFlight[cell]
 				if free < 0 {
 					free = 0
 				}
 				nodeRow.SlotsFree = &free
-				nodeRow.SlotsTotal = record.SlotsTotal
+				nodeRow.SlotsTotal = total
 				entry.freeSum += free
 				entry.stated = true
 			} else {

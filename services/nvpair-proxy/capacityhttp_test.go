@@ -502,3 +502,66 @@ func modelNames(doc capacityDoc) []string {
 	}
 	return names
 }
+
+// TestCapacitySnapshotDoc_ProjectsTheModelRowShareWhenTheRecordStatesNoPool:
+// Ollama's reader states slots only on model rows — it never states engine-level
+// counters — so the ladder's figure is the model row's SlotsShare. The record
+// that states no engine-level pool falls through to that share: the row's pool
+// total is the share, and the at-least free figure subtracts only this proxy's
+// own in-flight dispatches, the documented per-proxy asymmetry. A row with
+// neither pool nor share stays an unknown owner, and the falsifier's withheld
+// provenance still withholds the fall-through number.
+func TestCapacitySnapshotDoc_ProjectsTheModelRowShareWhenTheRecordStatesNoPool(t *testing.T) {
+	now := time.Now()
+	ladder := func(source string) *noderec.EngineCapacity {
+		return &noderec.EngineCapacity{
+			// SlotsTotal/SlotsInUse deliberately nil: Ollama's shape.
+			ObservedAtUnix: now.Unix(),
+			Models: []noderec.ModelEntry{{
+				Name: "qwen3:latest", SlotsShare: capacityInt(2), SlotsSource: source,
+			}},
+		}
+	}
+
+	t.Run("stated share answers free slots", func(t *testing.T) {
+		_, f := capacityFixture(t, capacityNode("laptop", ladder(noderec.SlotsSourceRunnerArgv)))
+
+		doc := f.capacitySnapshotDoc(now, 50, "", "")
+		require.Len(t, doc.Models, 1)
+		require.Len(t, doc.Models[0].Nodes, 1)
+		node := doc.Models[0].Nodes[0]
+		require.NotNil(t, node.SlotsTotal, "the row's share is its pool")
+		assert.Equal(t, 2, *node.SlotsTotal)
+		require.NotNil(t, node.SlotsFree)
+		assert.Equal(t, 2, *node.SlotsFree)
+		assert.Equal(t, "engine-stated", node.SlotsProvenance)
+		require.NotNil(t, doc.Models[0].Cluster.FreeSlotsAtLeast)
+		assert.Equal(t, 2, *doc.Models[0].Cluster.FreeSlotsAtLeast)
+		assert.Zero(t, doc.Models[0].Cluster.UnknownOwners)
+	})
+
+	t.Run("own dispatches subtract from the shared pool", func(t *testing.T) {
+		p, f := capacityFixture(t, capacityNode("laptop", ladder(noderec.SlotsSourceLaunchEnv)))
+		seedPairDispatch(p, "ollama", "laptop", "qwen3:latest", 2)
+
+		doc := f.capacitySnapshotDoc(now, 50, "", "")
+		node := doc.Models[0].Nodes[0]
+		require.NotNil(t, node.SlotsFree)
+		assert.Equal(t, 0, *node.SlotsFree, "2 slots − 2 own in-flight, floored at zero")
+		require.NotNil(t, doc.Models[0].Cluster.FreeSlotsAtLeast)
+		assert.Equal(t, 0, *doc.Models[0].Cluster.FreeSlotsAtLeast, "a stated zero counts as stated, not unknown")
+		assert.Zero(t, doc.Models[0].Cluster.UnknownOwners)
+	})
+
+	t.Run("a disproved derived figure still withholds the number", func(t *testing.T) {
+		p, f := capacityFixture(t, capacityNode("laptop", ladder(noderec.SlotsSourceDerivedDefault)))
+		seedPairPeak(p, "ollama", "laptop", "qwen3:latest", derivedDefaultFalsifierPeak)
+
+		doc := f.capacitySnapshotDoc(now, 50, "", "")
+		node := doc.Models[0].Nodes[0]
+		assert.Equal(t, "unknown", node.SlotsProvenance)
+		assert.Nil(t, node.SlotsFree, "the falsifier withholds the fall-through figure too")
+		assert.Equal(t, 1, doc.Models[0].Cluster.UnknownOwners)
+		assert.Nil(t, doc.Models[0].Cluster.FreeSlotsAtLeast)
+	})
+}
