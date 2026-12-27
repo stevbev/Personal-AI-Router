@@ -527,3 +527,199 @@ report to the requester. This record is that report's evidence base. The
 gates (Step 4) ran on the recorder/driver commits and are reported in
 `task-10-report.md`; they say nothing about the live-behavior findings
 above, which are the substance of the failure.
+
+---
+
+## Checkpoint 2 re-run record
+
+The requester dispositioned the Checkpoint 2 FAIL above: a fix loop was
+approved and a re-run graded on a restated invariant (R2A-14). The fix
+(commit `e787a6b9`, "count pinned and frameless dispatches in the pair
+in-flight ledger") landed and passed review; the requester's expectation
+was that it subsumes Task 10's findings A and B. This record is that
+re-run, executed 2026-12-27 ~15:50–16:11 UTC on the arcturus hub after a
+rebuild-and-reswap onto `e787a6b9`. Full evidence — swap pids, raw ladder
+NDJSON (`cp2rerun-filler.ndjson`, `cp2rerun-fill2.ndjson`,
+`cp2rerun-graded.ndjson`), drop logs, TTFB tables:
+`task-10-report.md` §8.
+
+**Verdict: the fix loop did NOT achieve Checkpoint 2. Block two stays
+stopped; requester disposition needed.** The PRIMARY metric is
+UNKNOWN-with-evidence: P-B2 fit engagement is unreachable on live driver
+traffic. The fix counts dispatches correctly and its own burst-labeling
+test passes — but only under a test-only upstream barrier that live bursts
+do not reproduce. Every live sample, on every engine, on every pass, at
+every capture point, still lands in bucket 1 with contention 0. Finding B
+is NOT subsumed.
+
+### Setup (evidence in the report)
+
+Rebuilt 13 binaries + manifest at `e787a6b9` (fingerprint `a39fcd4b8d08`).
+Old broker 67963 stopped via SIGTERM; all workers and the three supervised
+engines exited cleanly (`shutdown complete` 08:51:22 UTC, no survivors).
+New broker 33693 up on the established FIFO wiring, generation files
+`broker-out6`/`broker-err6`. Verified: exactly ONE broker (re-confirmed at
+task end); 4 `facade enabled` lines; `/v1/models` ×4;
+`scheduler:get-status` over the FIFO (estimates `{}` — fresh scheduler);
+`/v1/capacity` ×4. llama-server / ollama / vllm all children of the NEW
+engine-manager 33697 — managed, not adopted. Recorder plist repointed to
+`broker-out6`, reloaded, `plutil -lint` OK. LM Studio preflighted
+not-loaded, never fired (rows UNKNOWN). ollama's `qwen2.5-coder:0.5b` was
+NOT resident at run start (`/api/ps` empty); warmup request 1 loaded it
+(disclosed; warmup excluded from all metrics).
+
+### The restated grading (R2A-14), applied
+
+- **PRIMARY:** per loaded engine, at c≥4, predicted-vs-actual seconds error
+  `(predicted−actual)/actual` p50 within ±25%, zero unknown predictions,
+  AND the pass is VOID without fit-engagement evidence: at grade time the
+  estimates surface shows buckets ≥2 populated with ≥8 samples across ≥2
+  buckets (P-B2) and the contention term active in the midpoint pricing.
+- **SECONDARY:** per-node aggregate throughput non-decreasing in
+  concurrency across the ladder.
+- **Still UNKNOWN (recorded, never guessed):** fast-idle-vs-busy-slow
+  (R-D, single-owner); unknown-estimate fraction while emission stays
+  demand-gated/frameless.
+
+Method: a FILLER pass, then a clean back-to-back filler→graded pair (the
+graded pass prices out-of-sample at its own midpoint, exactly as the
+original run), plus two controlled live bursts (4-way and 6-way held
+concurrency at llamacpp) to probe the labeling directly.
+
+### PRIMARY — UNKNOWN-with-evidence (engagement unreachable)
+
+End-of-run `samplesPerBucket`, original CP2 → this re-run (graded status-end):
+
+| engine | original CP2 | re-run | contention |
+|---|---|---|---|
+| llama.cpp | [26,0,0,0,0] | [55,0,0,0,0] | 0 → 0 |
+| ollama | [30,0,0,0,0] | [90,0,0,0,0] | 0 → 0 |
+| vLLM | [10,0,0,0,0] | [36,0,0,0,0] | 0 → 0 |
+
+The sample COUNTS grew (the fix counts dispatches that were previously
+invisible, and the re-run drove more traffic), but the bucket DISTRIBUTION
+is identical: **every sample in bucket 1, zero in buckets ≥2, contention 0
+on every engine at every capture point** (status-start, status-mid,
+status-end, across filler1, filler2, and graded). P-B2 engagement — the
+precondition for a non-VOID pass — is therefore never met. The error p50
+below is priced at contention 0 (the solo rate), so it is not a grading of
+an engaged predictor; it is recorded to show the optimism is unchanged.
+
+Predicted-vs-actual error ratio `(predicted−actual)/actual`, 16 priced
+requests per engine (levels 4+8), zero unknown predictions:
+
+| engine | original p50 | re-run p50 | re-run min…max |
+|---|---|---|---|
+| llama.cpp | −0.31 | −0.285 | −0.627 … −0.253 |
+| ollama | −0.53 | −0.522 | −0.761 … −0.041 |
+| vLLM | −0.36 | −0.365 | −0.397 … −0.357 |
+
+All negative (optimistic), all outside ±25%, and statistically unchanged
+from the original run — because the contention fit never engages in either.
+**PRIMARY verdict: UNKNOWN-with-evidence (VOID — no engagement); the ±25%
+bar is not met even on the unengaged pricing.** Per the plan's rule, an
+unengaged fit is reported UNKNOWN, never graded, and P-B2 is not relaxed.
+
+### Why engagement is unreachable — the fix's test vs live behavior
+
+The fix is real and correct where it reaches: `notePairDispatchLocked`
+runs at all three `reserveCandidate` exits (route pin `proxy.go:3049`,
+frameless `:3081`, unlisted `:3145`), and `shiftPairLocked` folds every
+live observation on each ±1 ledger move. Its test
+`TestHandleHTTP_PinnedBurstLabelsConcurrencyInObservations` was re-run on
+this build and **PASSES**: it asserts a 3-deep pinned burst labels
+`obs.Bucket ≥ 2`.
+
+But that test holds an **upstream barrier** so "the whole burst has
+arrived … the cell holds the burst depth before any [member] commit[s]."
+Live driver bursts have no such barrier. Two controlled live bursts at
+llamacpp settle it: 4 concurrent requests (all overlapping a 1.44 s window,
+TTFB ~75 ms each) and 6 concurrent (req1-4 at 1.48 s, req5-6 held ~1 s at
+the 4-slot ceiling) — **every resulting sample labeled bucket 1**
+(`[8→12,0,0,0,0]`). Real concurrency, solo label. The gap between the
+barrier test and live staggered arrival is the defect: the observation's
+concurrency window does not capture the burst depth on live traffic, so
+the ledger the estimator reads never rises above ~1 and the contention fit
+can never engage. Root-causing the exact seeding/timing mechanism needs
+instrumentation (e.g. logging `pairInFlight` at observation seed) that is
+beyond this re-run's scope and would modify the code under test; it is
+handed to the requester as the next diagnostic step. **Finding B is NOT
+subsumed.**
+
+### SECONDARY — aggregate non-decreasing (re-confirmed, with one caveat)
+
+Graded-pass aggregate tokens/s across the ladder:
+
+| engine | c1 | c2 | c4 | c8 | verdict |
+|---|---|---|---|---|---|
+| llama.cpp | 240 | 498 | 585 | 697 | non-decreasing ✓ |
+| ollama | 295 | 449 | 408 | 497 | rises; c2→c4 dip |
+| vLLM | 119 | 144 | 275 | 520 | non-decreasing ✓ |
+
+llama.cpp and vLLM are strictly non-decreasing. ollama rises overall but
+dips at c=4 (449→408): its 2-slot ceiling plus the fix's §6.9.1 slot-wait
+plateau total throughput at ~2 slots instead of over-admitting. The
+original run showed the same dip (506→485), so this is the ceiling behavior
+surfacing, not a regression.
+
+### Honesty ledger (anything new this run)
+
+1. **Pinned bursts now WAIT at stated ceilings instead of over-admitting**
+   — the §6.9.1 behavior the review flagged. Observed mechanism:
+   `awaitLocalSlot` holds the attempt while `pairInFlight` carries the
+   ceiling's claims (a waiting request drops its own claim and retakes it
+   after). The cost surfaces as TTFB inflation, recorded per level:
+   llama.cpp c8 TTFB p50 1545 ms (4-slot ceiling); ollama c4 1294 ms / c8
+   2067 ms, max 3100 ms (2-slot ceiling); vLLM stays 29→73→61 ms (32 slots,
+   no wait). This is correct behavior, recorded honestly.
+2. **Intermittent llama.cpp c=8 all-429.** filler1 and filler2 each hit
+   llama.cpp c=8 = 0/8 with all eight answering 429 in ~13 ms; the graded
+   pass got 8/8 OK @ 697 t/s. This is §6.9 `saturatedVerdict` →
+   `nodeKnownFull` (`SlotsInUse ≥ SlotsTotal` on a fresh ≤10 s engine
+   record) firing before attempt 1 when the engine's capacity record still
+   reads full as c=8 arrives. It is **pre-existing timing-dependent
+   behavior, NOT introduced by the fix** — `e787a6b9` touches only the
+   `pairInFlight` ledger and `/v1/capacity`'s `in_flight_pair`, not
+   `nodeKnownFull`/`saturatedVerdict`/`SlotsInUse`. Recorded as data: the
+   4-slot engine intermittently rejects the whole c=8 burst rather than
+   holding it.
+3. **Gap-check drops rose to 83** (original CP2: 24). The P-B6 gap check
+   ("engine and PAIR disagree about in-flight requests") drops deep samples
+   whose `pairInFlight` at finish disagrees with the engine's stated counter
+   by >1 — the same finding-B mechanism (the ledger does not reflect true
+   concurrency), now dropping more samples because more deep traffic ran.
+4. **Emissions still 0** (`modelPriorityEmissions: 0` for the whole window)
+   — demand-gated emission, frameless raw bursts. The unknown-estimate
+   fraction stays UNKNOWN; no decisions were made to sample.
+5. ollama's model was not resident at run start; the warmup load is
+   disclosed. LM Studio never force-loaded (UNKNOWN). No prompt or response
+   content appears in any record — counts, timings, ids only.
+
+### Corroborating hourly capture (16:07 UTC tick, first against the fixed build)
+
+The requester expected the post-swap hourly `estimates-*.ndjson` rows to
+show populated buckets. The honest result: the 16:07:05 UTC tick — the
+first hourly capture against the `e787a6b9` build, written right after the
+clean pair — shows the live surface is still bucket-1-only:
+
+```json
+{"capturedAt":"2026-12-27T16:07:05.451Z","estimates":{
+  "llamacpp":{"mradermacher/Qwen2.5-0.5B-GGUF:Q4_K_M":{"2b6564aa…":{"samplesPerBucket":[55,0,0,0,0],"soloRate":219.3,"contention":0,"usable":true,…}}},
+  "ollama":{"qwen2.5-coder:0.5b":{"2b6564aa…":{"samplesPerBucket":[90,0,0,0,0],"soloRate":254.3,"contention":0,"usable":true,…}}},
+  "vllm":{"kjarni-ai/Qwen2.5-0.5B-Instruct":{"2b6564aa…":{"samplesPerBucket":[36,0,0,0,0],"soloRate":94.9,"contention":0,"usable":true,…}}}}}
+```
+
+`launchd.out` confirms the run (`… capacity=4 … estimates=1`) and
+`state.json` advanced to `2026-12-27T16:07:05.451Z`. The hourly store now
+records the drift the fix was meant to cure — and it is still there.
+
+### Disposition
+
+The fix loop resolved neither the engagement gap (PRIMARY UNKNOWN —
+bucket labeling still floors to 1 on live bursts) nor the prediction
+optimism (error p50 unchanged). Checkpoint 2 is not passed. Block two
+remains stopped. The next diagnostic step is to instrument the observation
+seed (log `pairInFlight` at `startObservation` and at each
+`shiftPairLocked` for a live burst) to find why the barrier test labels
+bucket ≥2 while live staggered arrival labels bucket 1 — the fix's own test
+is the map to that gap.
