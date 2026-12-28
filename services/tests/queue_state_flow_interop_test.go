@@ -11,12 +11,22 @@
 // from engine occupancy now arrive as the proxy's own truth, with stated
 // zeroes distinguishable from silence.
 //
-// The burst is sized against the ceiling of 1: the second and third joiners
-// genuinely wait in awaitLocalSlot, so the wait EMA on the wire is measured,
-// not assumed. The old-consumer tolerance pin rides alongside: notifications
-// for a method a scheduler has never heard of (which is exactly what this one
-// is for a pre-R2A-22 intake during a rolling upgrade) must leave the process
-// healthy, answering, and unmodified in its other stores.
+// The burst is sized against the ceiling of 1, and its sequencing is gated:
+// request 1 goes first, and the joiners are fired only once the proxy's own
+// first statement says InFlightPair >= 1 — proof the slot is held. Each
+// joiner's first awaitLocalSlot read then provably sees the pair occupied,
+// polls at the 250 ms production interval, and folds a real admission wait,
+// so the wait EMA on the wire is measured, not assumed. (A lockstep burst
+// would leave that to goroutine luck inside a microsecond check-then-act
+// window the product deliberately does not close.) Should the product's own
+// 250 ms emit floor coalesce a folded wait away before it reaches the wire,
+// one restatement request — fired only after the burst has drained with the
+// wait still unstated — puts it back on the wire (see the completion case
+// below). The old-consumer tolerance
+// pin rides alongside: notifications for a method a scheduler has never heard
+// of (which is exactly what this one is for a pre-R2A-22 intake during a
+// rolling upgrade) must leave the process healthy, answering, and unmodified
+// in its other stores.
 package tests
 
 import (
@@ -35,9 +45,10 @@ import (
 	"nvpair-shared/schedulerwire"
 )
 
-// queueStateBurst is how many concurrent requests the burst drives. Three is
-// the minimum that produces a second waiter while the ceiling holds one slot,
-// and small enough that the whole burst finishes in a few stream holds.
+// queueStateBurst is how many requests the burst drives. Three is the minimum
+// that produces a second waiter while the ceiling holds one slot — request 1
+// plus the two joiners the gate fires — and small enough that the whole burst
+// finishes in a few stream holds.
 const queueStateBurst = 3
 
 // queueStateCapacity stamps the serving node with a stated slot pool of 1 and
@@ -89,21 +100,50 @@ func TestProxy_QueueStateOfADrivenBurstReachesTheScheduler(t *testing.T) {
 	// The manual node's add (with its capacity record) was answered inside
 	// the helper, so the ceiling is in place before the burst starts.
 
+	// Request 1 goes first, alone: the gate below needs its in-flight edge.
+	// Every request signals its own completion — deferred so a failed request
+	// still counts, because the restatement trigger needs every request
+	// accounted for, not every request successful. The buffer holds every
+	// request the burst can spawn, including the one restatement below.
 	var wg sync.WaitGroup
-	for range queueStateBurst {
-		wg.Go(func() { postQueueStateRequest(t, facadePort) })
+	completed := make(chan struct{}, queueStateBurst+1)
+	post := func() {
+		defer func() { completed <- struct{}{} }()
+		postQueueStateRequest(t, facadePort)
 	}
-	wg.Wait()
+	spawn := func() { wg.Go(post) }
+	spawn()
 
 	// Collect every queue-state statement the burst produced, relaying each
 	// to the scheduler exactly as the broker would — verbatim params, same
-	// order — until the drained pair's final zero arrives.
+	// order — with one gate in the middle. The first statement with
+	// InFlightPair >= 1 is the proxy's own proof that request 1 holds the
+	// slot; the joiners are fired only then, while request 1's stream hold
+	// still covers their first check, so each joiner's first awaitLocalSlot
+	// read provably sees the pair occupied, polls at the 250 ms production
+	// interval, and folds a real admission wait. A lockstep burst leaves that
+	// to goroutine luck inside a microsecond check-then-act window the
+	// product deliberately does not close.
+	//
+	// The stop is a zero accepted only once a measured wait has been stated
+	// (by this statement or an earlier one), not the first zero: request 1's
+	// drain zero lands on a 250 ms-floor retry tick that can fire before the
+	// joiners' folded wait reaches the wire. Stopping at the first zero would
+	// collect a burst whose measured wait never got stated; holding the loop
+	// until a zero arrives with a wait stated keeps the wait-carrying
+	// statements — and the drained zero that proves the pair emptied — on the
+	// wire. If a folded wait never reaches the wire at all, the restatement
+	// driver in the completion case below fires one more request to state it.
 	var (
-		states    []schedulerwire.QueueState
-		sawZero   bool
-		collector = time.After(15 * time.Second)
+		states     []schedulerwire.QueueState
+		gated      bool
+		waitStated bool
+		restated   bool
+		doneCount  int
+		finalZero  bool
+		collector  = time.After(15 * time.Second)
 	)
-	for !sawZero {
+	for !finalZero {
 		select {
 		case msg, ok := <-proxyMsgs:
 			require.True(t, ok, "proxy stream closed before the queue drained")
@@ -118,11 +158,40 @@ func TestProxy_QueueStateOfADrivenBurstReachesTheScheduler(t *testing.T) {
 			writeRawFrame(t, schedulerIn,
 				`{"jsonrpc":"2.0","method":"`+schedulerwire.MethodQueueState+`","params":`+string(msg.Params)+`}`)
 			states = append(states, state)
-			sawZero = state.InFlightPair == 0
+			if state.WaitEmaMs != nil {
+				waitStated = true
+			}
+			if !gated {
+				if state.InFlightPair >= 1 {
+					gated = true
+					for range queueStateBurst - 1 {
+						spawn()
+					}
+				}
+				continue
+			}
+			finalZero = state.InFlightPair == 0 && waitStated
+		case <-completed:
+			doneCount++
+			// Restatement driver — the one deviation from a pure three-request
+			// burst. The burst is over but no measured wait ever reached the
+			// wire: the product's 250 ms emit floor can coalesce a joiner's
+			// dispatch edge away (its retry tick finds the pair already drained),
+			// so a wait the proxy DID fold goes unstated and the pair falls
+			// silent. Every request has returned, so the pair is quiet; one more
+			// request is admitted at once and its dispatch edge restates the
+			// folded wait, giving the zero-then-wait stop above a final zero to
+			// land on. One shot only — a pair the wire already carried needs no
+			// second driving.
+			if doneCount == queueStateBurst && !waitStated && !restated {
+				restated = true
+				spawn()
+			}
 		case <-collector:
 			require.FailNow(t, "no final zero arrived within the window", "states so far: %+v", states)
 		}
 	}
+	wg.Wait()
 
 	require.NotEmpty(t, states, "a driven burst must produce at least one statement")
 	var maxInFlight int
@@ -156,7 +225,21 @@ func TestProxy_QueueStateOfADrivenBurstReachesTheScheduler(t *testing.T) {
 			sawWait = true
 		}
 	}
-	assert.True(t, sawWait, "a burst against a ceiling of 1 folded no measured wait at all")
+	// A failure here self-reports its signature — every statement's seq,
+	// in-flight count, and wait EMA — so a future flake needs no debug
+	// session to tell "nobody waited" from "the wait never reached the wire".
+	statementDump := func() string {
+		var lines []string
+		for _, state := range states {
+			wait := "nil"
+			if state.WaitEmaMs != nil {
+				wait = fmt.Sprintf("%.1f", *state.WaitEmaMs)
+			}
+			lines = append(lines, fmt.Sprintf("seq=%d inFlight=%d waitEmaMs=%s", state.Seq, state.InFlightPair, wait))
+		}
+		return strings.Join(lines, "; ")
+	}
+	assert.True(t, sawWait, "a burst against a ceiling of 1 folded no measured wait at all; statements: %s", statementDump())
 
 	// The scheduler, fed only through the relay-shaped frames above, now
 	// believes the queue: stated zero present (not absent), ceiling carried,
