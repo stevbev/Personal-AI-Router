@@ -6,11 +6,13 @@ package main
 // The queue-state store (ruling R2A-22, part 2 of 2): the scheduler keeps what
 // the proxies state about their admission queues — in-flight counts, stated
 // slot ceilings, measured wait EMAs — per (engine, host, model), and surfaces
-// it beside the estimates for the drives to cite. The estimator's
-// admission-wait term reads it at ranking time (R2A-23, task 18); the intake
-// itself remains store-only — a statement prices the next scheduled recompute,
-// it never wakes one — and the recompute pin below is the proof that
-// discipline holds. Frame emission still reads nothing.
+// it beside the estimates for the drives to cite. The surface is DIAGNOSTIC-
+// ONLY (ruling R2A-26): the estimator's admission-wait term that briefly read
+// it (R2A-23) was retired after drive 6 proved the factor structurally cannot
+// fire under admission control — the plan doc's drive-6 record — and the
+// admission policy (§6.9.1) owns queue cost. The intake remains store-only: a
+// statement moves no price and wakes no recompute, and the recompute pin below
+// is the proof that discipline holds. Frame emission still reads nothing.
 //
 // The doctrine the pins guard, in order of how each drove a live drive to
 // burn: absent is not zero at every layer (no-statement stays a missing key
@@ -344,115 +346,4 @@ func TestHandleMessage_QueueStateNotificationStoresWithoutRecompute(t *testing.T
 			"%s re-emitted its ranking; queue state must not move node-wide ranks", engine)
 	}
 	assert.Empty(t, recorder.modelFrames(t, "llamacpp", "big.gguf"), "queue state minted a constrained frame")
-}
-
-// TestPredictedSeconds_RestartedProxyConvergesAfterWindow pins R2A-25's
-// convergence doctrine at the estimator level — the store-level half is
-// TestQueueState_ExpiredEntryAcceptsAnySeq. A proxy restarted mid-drive
-// re-sequences from 1, and until its first statement lands the scheduler's
-// belief about the queue is the last statement the old process left. The pin
-// walks that handoff through pricing:
-//
-//   - inside the window the pre-restart deep count is a believed fact and
-//     the wait prices it; the restarted proxy's Seq-1 restatement is vetoed
-//     by the believed entry's Seq (R2A-22's replay protection) and moves
-//     nothing;
-//   - past the window the old count is absent to every reader: the
-//     estimator prices the execution alone, never a stale-count wait
-//     (R2A-25: no fresh QueueState ⇒ factor 1);
-//   - the restarted proxy's next statement — still a low Seq, but the
-//     expired entry no longer vetoes — is accepted and the price converges
-//     to the new truth.
-func TestPredictedSeconds_RestartedProxyConvergesAfterWindow(t *testing.T) {
-	manager := NewManager(NewCodec(nopRW{}), time.Second)
-	base := time.Unix(1_700_000_000, 0)
-	storeOllamaShapeSurface(t, manager, base)
-	ceiling := 2
-
-	// The pre-restart proxy left a deep queue stated: ledger 8 against
-	// ceiling 2 (q=6, the seven joiners' waits {0,0,1,1,2,2,3}τ, mean 9/7τ,
-	// factor 16/7).
-	require.True(t, manager.applyQueueStateAt(schedulerwire.QueueState{
-		Engine: "llamacpp", Model: "big.gguf", HostUUID: "uuid-a",
-		InFlightPair: 8, Ceiling: &ceiling, Seq: 40, EmittedAtUnixMs: base.UnixMilli(),
-	}, base))
-
-	// Inside the window the believed deep count prices: 7.600 × 16/7 s at
-	// seven in flight. The restarted proxy's first (drained) restatement is
-	// vetoed by the believed entry's Seq — the price does not budge.
-	priced, ok := manager.predictedSecondsAt("llamacpp", "big.gguf", "uuid-a", 7, 400, 0, 400, base)
-	require.True(t, ok)
-	assert.InDelta(t, 7.600*16.0/7.0, priced, 1e-9, "the believed pre-restart statement prices the wait")
-	assert.False(t, manager.applyQueueStateAt(schedulerwire.QueueState{
-		Engine: "llamacpp", Model: "big.gguf", HostUUID: "uuid-a",
-		InFlightPair: 1, Ceiling: &ceiling, Seq: 1, EmittedAtUnixMs: base.Add(time.Second).UnixMilli(),
-	}, base.Add(time.Second)), "the restarted proxy's low Seq is vetoed while the old entry is believed")
-	priced, ok = manager.predictedSecondsAt("llamacpp", "big.gguf", "uuid-a", 7, 400, 0, 400, base.Add(time.Second))
-	require.True(t, ok)
-	assert.InDelta(t, 7.600*16.0/7.0, priced, 1e-9, "the veto leaves the believed truth pricing")
-
-	// Past the window the old count is absent to every reader: the
-	// estimator prices the execution alone — never a stale-count wait.
-	expired := base.Add(queueStateFreshness + time.Millisecond)
-	priced, ok = manager.predictedSecondsAt("llamacpp", "big.gguf", "uuid-a", 7, 400, 0, 400, expired)
-	require.True(t, ok)
-	assert.InDelta(t, 7.600, priced, 1e-9, "an expired count prices no wait — absence is factor 1")
-
-	// The restarted proxy's next statement — Seq 2, still low — is accepted
-	// (the expired entry stopped vetoing) and the price converges to the
-	// new truth: ledger 5 against ceiling 2 (q=3, the four joiners' waits
-	// {0,0,1,1}τ, mean 1/2τ, factor 1.5) prices 11.400 s.
-	require.True(t, manager.applyQueueStateAt(schedulerwire.QueueState{
-		Engine: "llamacpp", Model: "big.gguf", HostUUID: "uuid-a",
-		InFlightPair: 5, Ceiling: &ceiling, Seq: 2, EmittedAtUnixMs: expired.UnixMilli(),
-	}, expired), "after expiry the restarted proxy re-establishes truth")
-	priced, ok = manager.predictedSecondsAt("llamacpp", "big.gguf", "uuid-a", 7, 400, 0, 400, expired)
-	require.True(t, ok)
-	assert.InDelta(t, 11.400, priced, 1e-9, "the price converges to the restarted proxy's stated truth")
-}
-
-// TestStatus_QueueStates_AgreeWithThePricedWait is task 18's consistency
-// pin: the queueStates section and the estimator's wait term must read ONE
-// stored fact. One fixture — a fitted surface and one stored statement —
-// and the audit re-prices the wait from the surface's own published fields:
-// the execution alone (priced past the window, where the statement is absent
-// to the estimator) times the factor of the surface's inFlightPair and
-// ceiling reproduces the priced seconds exactly. A drive-6 reading can cite
-// the surface as the explanation of the price, and a price can be audited
-// against the surface; neither can explain the other wrongly.
-func TestStatus_QueueStates_AgreeWithThePricedWait(t *testing.T) {
-	manager := NewManager(NewCodec(nopRW{}), time.Second)
-	now := time.Now()
-	storeOllamaShapeSurface(t, manager, now)
-	ceiling := 2
-	require.True(t, manager.applyQueueStateAt(schedulerwire.QueueState{
-		Engine: "llamacpp", Model: "big.gguf", HostUUID: "uuid-a",
-		InFlightPair: 7, Ceiling: &ceiling, Seq: 1, EmittedAtUnixMs: now.UnixMilli(),
-	}, now))
-
-	// The estimator prices the statement while it is fresh: 7.600 s of
-	// execution at six in flight, doubled by the expected-joiner factor of
-	// ledger 7 against ceiling 2 (q=5, the six joiners' waits
-	// {0,0,1,1,2,2}τ, mean 1τ).
-	priced, ok := manager.predictedSecondsAt("llamacpp", "big.gguf", "uuid-a", 6, 400, 0, 400, now)
-	require.True(t, ok)
-	assert.InDelta(t, 15.200, priced, 1e-9, "the stored statement prices into the estimate")
-
-	// The surface publishes the very facts the price consumed.
-	byHost := manager.status().QueueStates["llamacpp"]["big.gguf"]
-	require.Contains(t, byHost, "uuid-a", "the fresh statement is on the surface")
-	surface := byHost["uuid-a"]
-	assert.Equal(t, 7, surface.InFlightPair, "the surface's ledger is the ledger the wait priced")
-	require.NotNil(t, surface.Ceiling, "the stated ceiling is on the surface")
-	assert.Equal(t, 2, *surface.Ceiling, "the surface's ceiling is the divisor the wait priced")
-
-	// The audit: the execution alone — priced past the window, where the
-	// statement is absent to the estimator — times the factor of the
-	// surface's own facts reproduces the priced seconds.
-	expired := now.Add(queueStateFreshness + time.Millisecond)
-	exec, ok := manager.predictedSecondsAt("llamacpp", "big.gguf", "uuid-a", 6, 400, 0, 400, expired)
-	require.True(t, ok)
-	assert.InDelta(t, 7.600, exec, 1e-9, "past the window the statement is absent to the estimator")
-	assert.InDelta(t, exec*expectedJoinerWaitFactor(surface.InFlightPair, surface.Ceiling), priced, 1e-9,
-		"the surface's facts reproduce the price exactly — one stored fact, two readers")
 }

@@ -238,6 +238,11 @@ capacity record states (absent when none does), the EMA of the admission waits
 sequence. Absent is not zero anywhere on this channel: no stated ceiling and
 no observed wait mean the keys are not there.
 
+The scheduler consumes these statements as a DIAGNOSTIC surface — the
+admission-queue measurement record that evidences how proxies engage under
+load — not as a pricing input (ruling R2A-26: the estimator prices execution
+cost alone, and the admission policy owns queue cost).
+
 Cadence (ruling P-B10): statements are edge-triggered on ledger and stated-
 ceiling changes, throttled to a minimum 250 ms per pair (the admission loop's
 own re-read quantum — the queue peak a ladder prices lives at least one

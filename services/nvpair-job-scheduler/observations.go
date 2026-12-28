@@ -121,7 +121,7 @@ type obsTokenPriors struct {
 // must never be read as "zero rate". fitted records whether the P-B2 gate
 // let the contention fit run at all: a zero contention with fitted false is
 // "fit off, every concurrency prices at the solo rate", not a measured
-// zero-penalty curve, and R2A-17/R2A-20 read the difference.
+// zero-penalty curve, and R2A-17 reads the difference.
 type modelEstimate struct {
 	rateTps      float64
 	soloRate     float64
@@ -292,7 +292,7 @@ func estimateSoloRate(buckets [observationBucketCount]obsBucket) (tps float64, o
 // estimateContentionMinSamples samples total are spread across at least two
 // such buckets. Below the gates it returns 0 with fitted false: the solo
 // rate serves every concurrency, so thin data never predicts better than
-// solo — and R2A-17/R2A-20 must not read the gated zero as a measured
+// solo — and R2A-17 must not read the gated zero as a measured
 // curve. A fitted slope below zero — deeper concurrency measured faster
 // than solo, which is noise rather than physics — clamps up to the ruled
 // c_fit ≥ 0 for the same reason. The anchor bucket sits at x = 0 and
@@ -374,73 +374,6 @@ func contentionMultiplier(buckets [observationBucketCount]obsBucket, soloRate fl
 	return running // clamped above the last populated bucket
 }
 
-// expectedJoinerWaitFactor is R2A-20's expected-joiner admission wait. When
-// the proxy's ledger overflows the stated slot ceiling, a joining request does
-// not pay the deepest position's worst case (R2A-16's k·τ); it pays the
-// EXPECTED wait of a competitor whose queue position the wire never states —
-// re-parameterized (rulings R2A-23/24) onto the proxy's queue-state truth.
-//
-// Five live drives proved engine occupancy cannot serve as queue state (the
-// checkpoint-2 drive-5 record: occupancy collapses to a deepest-position zero,
-// misfires ×4.5 on a transient stated-full slot, and never fires on the 2.5x
-// overflow it exists to price), so the wait's inputs now come from what the
-// proxies state about their admission queues: the live per-pair dispatch count
-// InFlightPair and the stated slot Ceiling, read from a FRESH stored QueueState
-// for the same (engine, node, model) key. The SHAPE is unchanged — R2A-20's
-// N-uniform FIFO expectation, proven right when given the true wave structure —
-// only the inputs change.
-//
-// q = max(0, InFlightPair − Ceiling) is the queue depth: the requests already
-// past the stated ceiling. The joiner queues behind them, its position unknown
-// and uniform over the N = q + 1 joiners (the q already queued plus the joining
-// request). The engine releases in waves of Ceiling parallel servers — the
-// TOTAL-slot rate, the wave-release physics R2A-23 names: the shipped shape's
-// freeSlots divisor was itself an occupancy compromise. A competitor at
-// position p is released in wave ⌈p/Ceiling⌉ and waits (⌈p/Ceiling⌉−1)·τ; with
-// no position statement the expected wait is the mean of those quanta over the
-// N joiners. Drive 4 measured exactly this release (llama c8 waits 0/1τ at a
-// ceiling of 4, ollama c8 waits 0/1/2/3τ at a ceiling of 2 — task-10-report
-// §12.5/§12.7), and drive 5 confirmed the expectation matches the measured means
-// when given the true ledger rather than an inferred one.
-//
-// The factor is bounded [1, 1+q]: never below the no-wait price, and never above
-// R2A-16's old k·τ worst case with k = q — the deepest queued joiner's wait,
-// which the mean over positions never reaches because the earlier joiners'
-// shorter waits balance it (at Ceiling 1, q 1 the deepest position waits 1τ
-// against k = 1τ, and the mean is exactly k). It stays 1 until the load
-// overflows the ceiling by at least one wave (q + 1 ≤ Ceiling ⇒ every joiner
-// waits 0), then is strictly increasing in q and non-increasing in Ceiling, so
-// ranking never sees a deeper queue price cheaper.
-//
-// Ceiling is the store's statement shape: a nil ceiling — or one below one,
-// which the store normalizes away (queuestate.go rejects a non-positive stated
-// ceiling as no statement) — is no statement, and the factor stays 1: never a
-// division by zero, never a guessed wait from assumed capacity. The guard sits
-// here, where every caller is covered, as defense in depth over the store's own
-// normalization. A stated-zero InFlightPair is a present fact, not an absence:
-// q = 0, factor 1. waitEmaMs is NEVER a pricing input — one canonical source,
-// the formula — it is the drive-6 engagement diagnostic and cross-check only
-// (documented at the store's readers in queuestate.go).
-func expectedJoinerWaitFactor(inFlightPair int, ceiling *int) float64 {
-	if ceiling == nil || *ceiling < 1 {
-		return 1
-	}
-	c := *ceiling
-	queued := inFlightPair - c
-	if queued < 0 {
-		queued = 0
-	}
-	if queued == 0 {
-		return 1
-	}
-	joiners := queued + 1
-	waitQuanta := 0
-	for position := 1; position <= joiners; position++ {
-		waitQuanta += (position+c-1)/c - 1 // ⌈p/C⌉ − 1, integer ceil division
-	}
-	return 1 + float64(waitQuanta)/float64(joiners)
-}
-
 // estimatePrefillRate derives the key's prompt-processing rate from the
 // solo bucket's paired sums: prompt tokens per time-to-first-token. An
 // engine emits the first token only after processing the prompt, so ttfb is
@@ -458,41 +391,35 @@ func estimatePrefillRate(buckets [observationBucketCount]obsBucket) (tps float64
 }
 
 // predictedSeconds prices one request at (engine, model) on one host with
-// §6.5's decode math over the fit, plus the R2A-23/24 expected-joiner admission
-// wait:
+// §6.5's decode math over the fit — the EXECUTION cost, which per ruling
+// R2A-26 is all the estimator owns:
 //
 //	execution = max(prompt_est − cache_est, 0)/prefill
 //	           + output_est/decode_rate(expected_concurrency + 1)
 //
 //	decode_rate(c) = soloRate/contention_multiplier(c)
 //
-//	predicted = execution × expected_joiner_wait_factor(in_flight_pair, ceiling)
+//	predicted = execution
 //
 // The multiplier is R2A-17's clamped curve — the populated buckets' measured
 // multipliers joined piecewise-linearly, clamped outside the populated range
-// — not the linear line extrapolated off the end. The wait factor is sourced
-// from the proxy's queue-state truth (R2A-23): this function reads a FRESH
-// stored QueueState for the same (engine, node, model) key and prices the
-// EXPECTED wait of an unknown-position joiner in the FIFO wave release (the mean
-// of ⌈p/Ceiling⌉−1 wave quanta over the q+1 joiners behind a queue of depth
-// q = max(0, InFlightPair − Ceiling)), not the deepest position's k·τ — drive 4
-// priced every overflow row at k and missed the zero-wait wave-1 rows by up to
-// +513%, while this expectation matches the measured wave waits exactly. No
-// fresh QueueState — absent, expired, or tuple-mismatched — is no statement:
-// the factor stays 1 and the price is the execution alone, never a guessed wait
-// from engine occupancy (the five-drive finding that retired the occupancy feed)
-// and never a stale-count wait. A surface that never cleared the P-B2 fit gate
-// also keeps the factor at 1: the wait term only rides a known, fitted estimate.
+// — not the linear line extrapolated off the end. There is no admission-wait
+// term: the wait lineage (R2A-16..20, re-sourced onto queue truth by
+// R2A-23) was retired under R2A-26 after drive 6 proved the factor
+// structurally cannot fire under admission control — 0 of 36 priced rows,
+// the mechanisms mutually exclusive (the plan doc's drive-6 record). The
+// admission policy (§6.9.1) owns queue cost; the estimator prices execution
+// alone and never reads the queue-state store — that store ships as a
+// diagnostic/engagement-evidence surface (queuestate.go).
 // The load penalty of §6.5 is zero here — its C1–C4 terms live in the
 // comparator (coldLoadPenaltySeconds and the C4 strict penalty in models.go)
 // and layer on top of this value. The result is degraded but ordered toward
 // the unknown band per P-B4, and never negative: every term is non-negative
 // by construction (cached work discounts at most to zero, counts clamp at
-// zero, the multiplier never drops below the solo anchor, and the wait
-// factor is ≥ 1). ok=false is the unknown verdict: no key, no solo anchor,
-// no prefill rate where uncached prompt work needs one, or age past the
-// P-B4 boundary — unknowns rank after estimated hosts and must never read
-// as zero seconds.
+// zero, the multiplier never drops below the solo anchor). ok=false is the
+// unknown verdict: no key, no solo anchor, no prefill rate where uncached
+// prompt work needs one, or age past the P-B4 boundary — unknowns rank after
+// estimated hosts and must never read as zero seconds.
 func (m *Manager) predictedSeconds(engine, model string, host string, expectedConcurrency int, promptEst, cacheEst, outputEst int) (secs float64, ok bool) {
 	return m.predictedSecondsAt(engine, model, host, expectedConcurrency, promptEst, cacheEst, outputEst, time.Now())
 }
@@ -541,28 +468,6 @@ func (m *Manager) predictedSecondsLocked(engine, model string, host string, expe
 	// from the linear term extrapolated past the fit's range.
 	decodeRate := estimate.soloRate / contentionMultiplier(stored.buckets, estimate.soloRate, estimate.fitted, decodeConcurrency)
 	secs += float64(max(outputEst, 0)) / decodeRate
-	// R2A-23/24: the admission wait, expected-value priced from the proxy's
-	// queue-state truth. The execution priced above is the request's own
-	// window; when it joins a queue the proxy states as deep, it pays the
-	// EXPECTED wait of a joiner at an unknown position — the mean of the FIFO
-	// wave waits the batched release actually produces (drive 4's measured
-	// means), not the deepest position's k·τ worst case. The term reads the
-	// SAME freshness window as everything else here: one `now` governs the
-	// observation's age and the queue statement's freshness, so a ranking can
-	// never pair a stale fit with a stale queue or vice versa. It fires only
-	// on a fitted surface WITH a fresh QueueState: no statement — absent,
-	// expired, or tuple-mismatched — is no wait, never zero-slots-full from
-	// engine occupancy (the five-drive finding), and an unfitted surface has
-	// no curve for the wait to ride. Both stay at the execution alone. The
-	// stated-zero InFlightPair is a present fact that prices q = 0 — no wait —
-	// which is a statement, not the absence this branch guards. Staleness
-	// stays last and scales the whole: the curve degrades execution×wait
-	// together, the product the task-14 review banked.
-	if estimate.fitted {
-		if queue, queued := m.freshQueueStateLocked(engine, host, model, now); queued {
-			secs *= expectedJoinerWaitFactor(queue.inFlightPair, queue.ceiling)
-		}
-	}
 	if age > estimateStalenessGrowthStart {
 		secs *= 1 + estimateStalenessPenaltyCap*float64(age-estimateStalenessGrowthStart)/float64(estimateStalenessGrowthStart)
 	}

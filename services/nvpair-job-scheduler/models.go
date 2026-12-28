@@ -403,12 +403,11 @@ func (m *Manager) rankModelOwnersLocked(engine, model string, live []modelOwner,
 		state, ok := m.telemetry[o.host]
 		pressure := effectiveGPUPressure(state, ok, now)
 		free := -1
-		// R2A-23 retired the occupancy feed to the admission wait: free slots
-		// now serve ONLY the tie-break chain below (with its -1 unstated
-		// sentinel), never the prediction. The wait reads the proxy's stated
-		// queue state inside predictedSecondsLocked, so an owner whose
-		// occupancy screams overflow with no stored QueueState prices the
-		// execution alone — the five-drive failure, inverted into a guard.
+		// R2A-26: the estimator owns execution cost alone — there is no
+		// admission-wait term for occupancy to feed. Free slots serve ONLY
+		// the tie-break chain below (with its -1 unstated sentinel), never
+		// the prediction; the proxy's queue-state store is diagnostic-only
+		// (queuestate.go).
 		if o.record.SlotsTotal != nil && o.record.SlotsInUse != nil {
 			free = *o.record.SlotsTotal - *o.record.SlotsInUse
 		}
@@ -419,9 +418,6 @@ func (m *Manager) rankModelOwnersLocked(engine, model string, live []modelOwner,
 		//
 		// R2A-10 holds: expectedConcurrency is InFlightEngine alone — the
 		// occupancy truth for the contention multiplier and the execution term.
-		// The admission wait no longer rides it (R2A-23): the wait's queue
-		// depth and release divisor come from the proxy's stated queue state,
-		// read inside predictedSecondsLocked under the same freshness window.
 		expectedConcurrency := 0
 		if o.row.InFlightEngine != nil {
 			expectedConcurrency = *o.row.InFlightEngine

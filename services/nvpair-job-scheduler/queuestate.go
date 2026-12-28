@@ -16,16 +16,18 @@ import (
 // per-pair dispatch count, the stated slot ceiling, and the measured wait
 // EMA. It exists because queue truth is proxy-local: five live drives proved
 // it cannot be inferred from engine occupancy (the checkpoint-2 drive-5
-// record), so the proxies now ship it (ruling R2A-22).
+// record), so the proxies ship it (ruling R2A-22).
 //
-// The estimator reads this store (ruling R2A-23): the admission-wait term in
-// predictedSecondsLocked is re-sourced onto it — the five live drives proved
-// engine occupancy cannot serve as queue state, so the wait's queue depth and
-// release divisor now come from the proxy's stated ledger truth. The intake
-// itself remains store-only: it deliberately reports no change so it cannot
-// even wake a recompute pass — a fresh statement prices the NEXT recompute,
-// and the reads are the estimator's wait term, the freshness-gated accessor,
-// and the scheduler:get-status surface. Frame emission still does not read it.
+// The store is DIAGNOSTIC-ONLY (ruling R2A-26): the estimator prices
+// execution cost alone — the admission-wait term that briefly read this store
+// (R2A-23) was retired after drive 6 proved the factor structurally cannot
+// fire under admission control (0 of 36 priced rows; the plan doc's drive-6
+// record) — and the admission policy (§6.9.1) owns queue cost. What remains
+// is the measurement surface that produced that boundary proof and stays
+// ops-visible: the freshness-gated accessor (diagnostic readers and tests
+// only — no production pricing reader) and the scheduler:get-status surface.
+// The intake remains store-only: it deliberately reports no change so it
+// cannot even wake a recompute pass. Frame emission does not read it.
 //
 // What the pins in queuestate_test.go hold:
 //
@@ -96,8 +98,8 @@ func (m *Manager) applyQueueState(params json.RawMessage) bool {
 // (a rejected or stale payload says false and changes nothing). The intake
 // remains store-only per ruling: nothing here moves a ranking-relevant value
 // and it treats the verdict as final rather than as a recompute trigger —
-// the estimator's wait term reads the store at ranking time (R2A-23), so a
-// fresh statement prices the next pass without the intake ever waking one.
+// the store is diagnostic-only (R2A-26): no pricing reader exists, so a
+// fresh statement moves no price and the intake never wakes a pass for one.
 func (m *Manager) applyQueueStateAt(state schedulerwire.QueueState, seenAt time.Time) bool {
 	// T2's guard, verbatim in force: a tuple missing any piece belongs to no
 	// key, and folding it would attribute queue truth to a phantom host or
@@ -118,10 +120,10 @@ func (m *Manager) applyQueueStateAt(state schedulerwire.QueueState, seenAt time.
 	}
 	// A stated ceiling at or below zero is no statement: it is the unknown
 	// the producer side already calls it (the proxy's freshSlotCeiling reads
-	// a stated zero as "no bound"). Unknown never constrains: a stored zero
-	// here would become exactly the phantom bound the five-drive finding
-	// retired, and expectedJoinerWaitFactor's own ceiling<1 guard sits
-	// beneath this normalization as defense in depth.
+	// a stated zero as "no bound"). Storing a zero here would publish
+	// exactly the phantom bound the five-drive finding retired; the
+	// normalization keeps the surface's stated-zero-versus-absent
+	// distinction honest at the fact level.
 	if state.Ceiling != nil && *state.Ceiling > 0 {
 		ceiling := *state.Ceiling
 		entry.ceiling = &ceiling
@@ -152,9 +154,9 @@ func (m *Manager) applyQueueStateAt(state schedulerwire.QueueState, seenAt time.
 // queueStateAt returns the statement for one triple that is still fresh at
 // now. Absent and stale are deliberately indistinguishable — never a zero
 // read as an idle opinion — the observationEstimates rule at queue cadence.
-// waitEmaMs rides along for the drive-6 engagement diagnostic and the
-// cross-check against the formula's expectation; it is NEVER a pricing input
-// (R2A-24: one canonical source, expectedJoinerWaitFactor's formula).
+// Diagnostic only (R2A-26): no production pricing reader exists — the
+// estimator owns execution cost alone — and waitEmaMs rides along as the
+// drive-engagement diagnostic and wall cross-check, never a pricing input.
 func (m *Manager) queueStateAt(engine, host, model string, now time.Time) (queueStateEntry, bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -162,9 +164,9 @@ func (m *Manager) queueStateAt(engine, host, model string, now time.Time) (queue
 }
 
 // freshQueueStateLocked is queueStateAt for a caller that already holds m.mu.
-// Its pricing caller is predictedSecondsLocked, which reads only inFlightPair
-// and ceiling: waitEmaMs is the diagnostic EMA, never an input to the price
-// (R2A-24).
+// R2A-26: no pricing caller exists — the status surface reads the store
+// through queueStatesSurfaceLocked, and every other caller is a diagnostic
+// reader or a test.
 func (m *Manager) freshQueueStateLocked(engine, host, model string, now time.Time) (queueStateEntry, bool) {
 	entry, ok := m.queueStates[queueStateKey{engine: engine, host: host, model: model}]
 	if !ok || now.Sub(entry.seenAt) > queueStateFreshness {

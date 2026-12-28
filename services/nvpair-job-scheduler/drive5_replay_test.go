@@ -9,30 +9,36 @@ import (
 	"github.com/stretchr/testify/assert"
 )
 
-// Drive-5 c8 ladder replay fixture (task 18, ruling R2A-23). Drive 5 is the
-// drive where the occupancy feed died: its per-request grading state
-// (transient free slots {llamacpp 1, ollama 0, vllm 28} at dispatch —
-// task-10-report §13.8) is not the engines' stated capacity, and the old
-// shape priced whatever occupancy happened to state at dispatch. Against a
-// 4-wave ladder ollama's F=0 guard priced no wait at all (−47.9% mean);
-// llamacpp's F=1 priced 4.5× for a release the stated ceiling of 4 covers
-// in two waves (+241.7%). This fixture replays drive-5's c8 arms through
-// the re-sourced wait and attributes each arm's shift to the two changes
-// R2A-23 makes: the release divisor (free slots → the TOTAL-slot ceiling)
-// and the joiner set (N = I+1 competitors → q+1 joiners).
+// Drive-5 c8 ladder replay fixture (task 18, ruling R2A-23; the production
+// C-column retired under R2A-26, task 19). Drive 5 is the drive where the
+// occupancy feed died: its per-request grading state (transient free slots
+// {llamacpp 1, ollama 0, vllm 28} at dispatch — task-10-report §13.8) is not
+// the engines' stated capacity, and the old shape priced whatever occupancy
+// happened to state at dispatch. Against a 4-wave ladder ollama's F=0 guard
+// priced no wait at all (−47.9% mean); llamacpp's F=1 priced 4.5× for a
+// release the stated ceiling of 4 covers in two waves (+241.7%). This
+// fixture replays drive-5's c8 arms as the ATTRIBUTION record for that
+// failure: column A (the retired occupancy feed at its grading state) and
+// column B (the same joiner set given the TRUE divisor) differ only in the
+// divisor, and together they pin the arithmetic of why occupancy could not
+// serve as queue state — the five-drive finding that produced the
+// queue-state diagnostic surface.
+//
+// The C column — the production factor at the level's queue truth — retired
+// under R2A-26 with the term itself: the estimator prices execution cost
+// alone (the drive-6 record in
+// docs/superpowers/plans/2026-12-27-pair-routing-stage3-block2a-estimator.md
+// proved the factor structurally cannot fire under admission control). The
+// C numbers (llamacpp −8.9%, ollama +19.1%, vllm 0.0 — the re-sourced
+// shape's means, all inside the bar) live in the task-18 report, not here.
 //
 // Method — ARITHMETIC replay, no synthesized surface. Drive 5 ran against
 // live engines whose fitted surfaces this repo does not carry as a fixture,
 // so the execution term is anchored in the MEASURED no-wait realization:
 // the mean of the wave-1 walls (rows whose TTFB carries no slot wait). The
-// wait term is the production factor over the level's queue truth, and
-// price = anchor × f(InFlightPair = 8, Ceiling) — the dispatch ledger
-// counts the full burst, the same wave-membership convention drive-4's
-// replay pins. An earlier attempt synthesized an observation surface to
-// price through the full estimator and failed the anchor check (the
-// synthesized fit did not reproduce the measured no-wait realization); the
-// arithmetic replay isolates the wait term — the term under test — and
-// pins it against the walls.
+// columns are anchor × retiredWaitFactor(competitors, divisor) — historical
+// counterfactual arithmetic over the recorded walls, pricing nothing the
+// scheduler ships.
 //
 // Wave membership is derived from the walls themselves: TTFB carries the
 // slot wait, so a row's wave is visible in its TTFB before its wall is
@@ -66,12 +72,13 @@ var (
 // retiredWaitFactor is the OLD shape's arithmetic — N competitors against a
 // divisor it was handed — kept here ONLY as the attribution counterfactual:
 // column A (the retired occupancy feed at its grading state) and column B
-// (the same joiner set given the TRUE divisor) differ only in the divisor,
-// and B versus the production factor isolates the joiner-set swap. It is
-// not a pricing path: R2A-23 retired the occupancy feed, and
-// expectedJoinerWaitFactor is the only wait the scheduler prices. A
-// non-positive divisor is the old shape's no-statement guard (ollama's F=0
-// priced nothing at all — the failure the five drives ended).
+// (the same joiner set given the TRUE divisor) differ only in the divisor.
+// It is not a pricing path and never was: R2A-26 retired the wait term
+// outright, so no wait of any shape exists in the scheduler anymore — this
+// is historical arithmetic over recorded walls, pinning the failure that
+// motivated the queue-state diagnostic surface. A non-positive divisor is
+// the old shape's no-statement guard (ollama's F=0 priced nothing at all —
+// the failure the five drives ended).
 func retiredWaitFactor(competitors, divisor int) float64 {
 	if divisor < 1 {
 		return 1
@@ -83,31 +90,24 @@ func retiredWaitFactor(competitors, divisor int) float64 {
 	return 1 + float64(waitQuanta)/float64(competitors)
 }
 
-// TestPredictedSeconds_Drive5C8ReplayGradesOnMeanError replays drive-5's
-// c8 arms under the re-sourced wait. The gate is R2A-20's unchanged one —
-// the MEAN relative error within ±25% (drive4ArmBar) — and the three
-// columns' means are pinned to the derivation below so the attribution
-// table is live arithmetic, not documentation.
-//
-// The columns, under identical true facts (ledger 8, ceiling C):
+// TestDrive5AttributionTheOccupancyFeedFailedAtItsGradingState replays
+// drive-5's c8 arms as the attribution record (the C column retired under
+// R2A-26 — see the fixture doc). The two columns' means are pinned to the
+// derivation below so the attribution table is live arithmetic, not
+// documentation:
 //
 //	A — old shape at the grading state: N = I+1 = 8 competitors, divisor
 //	    the transient free slots at dispatch. The retired feed's numbers.
 //	B — divisor alone: the same N = 8, divisor the TRUE ceiling. A→B is
 //	    the divisor change by itself.
-//	C — new shape at the queue truth: the production factor, q+1 joiners,
-//	    divisor C. B→C is the joiner-set swap.
 //
 // Attribution (the report's table): on drive 4 the rest-state free slots
 // EQUAL the ceiling, so divisor-alone ≡ old there and the entire shift is
 // the input swap. Drive 5 is where the divisor correction matters — the
 // grading state was transient occupancy, not capacity: llamacpp's A→B
-// drops +241.7% → +13.9% (the divisor alone rescues it), ollama's B→C
-// drops +30.3% → +19.1% (the joiner-set swap is what brings ollama inside
-// the bar — the full re-source, both changes together).
-func TestPredictedSeconds_Drive5C8ReplayGradesOnMeanError(t *testing.T) {
-	const bar = drive4ArmBar
-
+// drops +241.7% → +13.9% (the divisor alone rescues it), ollama's A prices
+// −47.9% because its F=0 guard priced nothing against a four-wave ladder.
+func TestDrive5AttributionTheOccupancyFeedFailedAtItsGradingState(t *testing.T) {
 	for _, level := range []struct {
 		engine   string
 		walls    []float64
@@ -116,22 +116,21 @@ func TestPredictedSeconds_Drive5C8ReplayGradesOnMeanError(t *testing.T) {
 		gradingF int       // transient free slots at dispatch (task-10-report §13.8)
 		wantA    float64   // old shape @ grading state — the retired feed's mean
 		wantB    float64   // divisor alone — old joiner set, true divisor
-		wantC    float64   // new shape @ queue truth — the production factor
 	}{
 		{
 			engine: "llamacpp", walls: drive5LlamaC8Walls,
 			wave1: []float64{1.511, 1.549, 1.506, 1.506}, ceiling: 4, gradingF: 1,
-			wantA: 2.41681091, wantB: 0.13893697, wantC: -0.08885042,
+			wantA: 2.41681091, wantB: 0.13893697,
 		},
 		{
 			engine: "ollama", walls: drive5OllamaC8Walls,
 			wave1: []float64{1.033, 1.029}, ceiling: 2, gradingF: 0,
-			wantA: -0.47883496, wantB: 0.30291259, wantC: 0.19123437,
+			wantA: -0.47883496, wantB: 0.30291259,
 		},
 		{
 			engine: "vllm", walls: drive5VLLMC8Walls,
 			wave1: drive5VLLMC8Walls, ceiling: 32, gradingF: 28,
-			wantA: 0.0, wantB: 0.0, wantC: 0.0,
+			wantA: 0.0, wantB: 0.0,
 		},
 	} {
 		// The anchor: the measured no-wait realization — the mean of the
@@ -151,11 +150,9 @@ func TestPredictedSeconds_Drive5C8ReplayGradesOnMeanError(t *testing.T) {
 			assert.InDelta(t, 3.938625, anchor, 1e-9, "vllm waited nowhere: every wall is a wave-1 realization")
 		}
 
-		// The three columns over identical true facts (ledger 8).
-		ceiling := level.ceiling
+		// The two attribution columns over identical true facts (ledger 8).
 		fA := retiredWaitFactor(8, level.gradingF)
-		fB := retiredWaitFactor(8, ceiling)
-		fC := expectedJoinerWaitFactor(8, &ceiling)
+		fB := retiredWaitFactor(8, level.ceiling)
 
 		meanOf := func(f float64) float64 {
 			prices := make([]float64, len(level.walls))
@@ -164,17 +161,13 @@ func TestPredictedSeconds_Drive5C8ReplayGradesOnMeanError(t *testing.T) {
 			}
 			return meanError(rowErrors(prices, level.walls))
 		}
-		meanA, meanB, meanC := meanOf(fA), meanOf(fB), meanOf(fC)
+		meanA, meanB := meanOf(fA), meanOf(fB)
 
-		t.Logf("%-9s c8: A old@grading f=%.4f %+8.3f%% | B divisor-alone f=%.4f %+8.3f%% | C new f=%.4f %+8.3f%% GATES ±25%%",
-			level.engine, fA, meanA*100, fB, meanB*100, fC, meanC*100)
+		t.Logf("%-9s c8: A old@grading f=%.4f %+8.3f%% | B divisor-alone f=%.4f %+8.3f%%",
+			level.engine, fA, meanA*100, fB, meanB*100)
 
-		// The attribution table is live arithmetic: all three columns pinned.
+		// The attribution table is live arithmetic: both columns pinned.
 		assert.InDelta(t, level.wantA, meanA, 1e-6, "%s: the old shape at its grading state prices %+.3f%%", level.engine, level.wantA*100)
 		assert.InDelta(t, level.wantB, meanB, 1e-6, "%s: divisor alone moves it to %+.3f%%", level.engine, level.wantB*100)
-		assert.InDelta(t, level.wantC, meanC, 1e-6, "%s: the re-sourced wait prices %+.3f%%", level.engine, level.wantC*100)
-
-		// The gate: the shipped shape, mean relative error within ±25%.
-		assert.InDelta(t, 0.0, meanC, bar, "%s: the re-sourced wait's mean within ±25%%", level.engine)
 	}
 }
