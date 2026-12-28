@@ -125,6 +125,18 @@ func streamingUsageEngine(t *testing.T) (*httptest.Server, func() (string, int64
 // where a completed request's scheduler:observation shows up.
 func startUsageProxy(t *testing.T, enginePort int, args ...string) (int, <-chan jsonrpc.Message) {
 	t.Helper()
+	port, msgs, _ := startUsageProxyWithStdin(t, enginePort, nil, args...)
+	return port, msgs
+}
+
+// startUsageProxyWithStdin is startUsageProxy with two extra handles and one
+// extra degree of freedom: it also returns the proxy's stdin (so a caller can
+// push more than the canned startup), and it can replace the canned manual
+// node's fields — AddManual replaces an existing entry wholesale, so a test
+// that wants the node to state, say, a slot ceiling re-adds it with the
+// capacity field set.
+func startUsageProxyWithStdin(t *testing.T, enginePort int, nodeOverrides map[string]any, args ...string) (int, <-chan jsonrpc.Message, io.WriteCloser) {
+	t.Helper()
 	cmd := exec.Command(proxyBin, args...)
 	stdin, err := cmd.StdinPipe()
 	require.NoError(t, err, "proxy stdin pipe")
@@ -151,20 +163,24 @@ func startUsageProxy(t *testing.T, enginePort int, args ...string) (int, <-chan 
 		}
 	})
 
+	node := map[string]any{
+		"id":        "stream-engine",
+		"host":      "127.0.0.1",
+		"port":      enginePort,
+		"addresses": []string{"127.0.0.1"},
+		"models":    []string{streamingUsageModel},
+	}
+	for key, value := range nodeOverrides {
+		node[key] = value
+	}
 	sendLine(t, stdin, map[string]any{
 		"jsonrpc": "2.0",
 		"id":      2,
 		"method":  "ollama:node/add-manual",
-		"params": map[string]any{
-			"id":        "stream-engine",
-			"host":      "127.0.0.1",
-			"port":      enginePort,
-			"addresses": []string{"127.0.0.1"},
-			"models":    []string{streamingUsageModel},
-		},
+		"params":  node,
 	})
 	waitForResponse(t, msgs, 15*time.Second)
-	return port, msgs
+	return port, msgs, stdin
 }
 
 // postStreamingUsage sends one streaming chat-completion request to the

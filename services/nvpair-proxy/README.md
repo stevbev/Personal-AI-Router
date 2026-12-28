@@ -225,6 +225,35 @@ nvpair-proxy --ipc /tmp/nvpair-proxy.sock
 nvpair-proxy --ipc \\.\pipe\nvpair-proxy
 ```
 
+### Queue-state publication
+
+Queue truth — what is actually queued behind this proxy's own admission
+bound — is local to this process, and the scheduler cannot infer it from
+engine occupancy. So the proxy publishes it: one unaddressed
+`scheduler:queue-state` notification per `(engine, node, model)` statement,
+which the broker relays verbatim to the scheduler. Each statement carries the
+live per-pair dispatch-ledger count, the slot ceiling the node's fresh
+capacity record states (absent when none does), the EMA of the admission waits
+`awaitLocalSlot` actually imposed on the pair, and a per-key monotonic
+sequence. Absent is not zero anywhere on this channel: no stated ceiling and
+no observed wait mean the keys are not there.
+
+Cadence (ruling P-B10): statements are edge-triggered on ledger and stated-
+ceiling changes, throttled to a minimum 250 ms per pair (the admission loop's
+own re-read quantum — the queue peak a ladder prices lives at least one
+request of the ~1–5 s drive request life, and 250 ms samples that 4–20×
+over), plus a 5 s heartbeat re-stating every live pair so the consumer's
+freshness window (ruling P-B11: heartbeat + two missed beats) never lapses on
+busy traffic. A drained pair emits exactly one final zero count and then goes
+quiet — that stated zero is how the scheduler learns the queue emptied, and
+its expiry is how the scheduler learns the proxy itself went silent.
+
+Privacy: the payload is counts, one optional number, and the keying tuple.
+Nothing a request contained can ride it. Emission never perturbs a request:
+all of it runs on one dedicated goroutine fed by a coalescing signal, and a
+broker link that will not take a statement loses that statement, not the
+request.
+
 ## JSON-RPC 2.0 Protocol
 
 The control channel is identical for every engine; only the broker's relay

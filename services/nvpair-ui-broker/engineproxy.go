@@ -570,9 +570,10 @@ func (b *Broker) forwardDefaultEngineProxyNotification(profile engineProxyProfil
 // took the method.
 //
 // Every route here reads the engine out of the payload — a workload record
-// carries its own Engine, a node-activity report is about a peer, and a
-// request observation carries the engine that served it — so none needs to
-// know which facade emitted it. That is exactly why they must be handled once
+// carries its own Engine, a node-activity report is about a peer, a request
+// observation carries the engine that served it, and a queue-state statement
+// names its triple's engine — so none needs to know which facade emitted it.
+// That is exactly why they must be handled once
 // per process: dispatching them through each engine's handler in turn would
 // file every workload and fold every sample twice.
 func (b *Broker) routeProcessScopedProxyNotification(method string, params json.RawMessage) bool {
@@ -588,6 +589,9 @@ func (b *Broker) routeProcessScopedProxyNotification(method string, params json.
 		return true
 	case method == schedulerwire.MethodObservation:
 		b.relayObservationToScheduler(params)
+		return true
+	case method == schedulerwire.MethodQueueState:
+		b.relayQueueStateToScheduler(params)
 		return true
 	}
 	return false
@@ -619,6 +623,35 @@ func (b *Broker) relayObservationToScheduler(params json.RawMessage) {
 		}
 		slog.Warn("relay observation to scheduler failed",
 			"engine", observed.Engine, "model", observed.Model, "host_uuid", observed.HostUUID, "err", err)
+	}
+}
+
+// relayQueueStateToScheduler forwards one proxy admission-queue statement to
+// the scheduler verbatim, fire-and-forget: the scheduler's own intake
+// validates the payload and owns all freshness. Same shape and same reasons
+// as relayObservationToScheduler — no replay baseline (a restarted scheduler
+// starts knowing no queue, which is the shipped fresh-start-is-unknowns
+// doctrine) and no feed lock (statements replace per key by their own
+// sequence, so interleaving with a respawned scheduler's ramp-up is harmless
+// and one statement racing a closed pipe costs one stale reading that the
+// next heartbeat replaces).
+func (b *Broker) relayQueueStateToScheduler(params json.RawMessage) {
+	scheduler := b.getScheduler()
+	if scheduler == nil {
+		return
+	}
+	if err := scheduler.Notify(schedulerwire.MethodQueueState, params); err != nil {
+		var state schedulerwire.QueueState
+		if decodeErr := json.Unmarshal(params, &state); decodeErr != nil {
+			slog.Warn("relay queue state to scheduler failed", "err", err, "decode_err", decodeErr)
+			return
+		}
+		// Operational metadata only (repo logging rule): counts and keying,
+		// never anything the queued requests contained — there is nothing
+		// else on the payload to leak.
+		slog.Warn("relay queue state to scheduler failed",
+			"engine", state.Engine, "model", state.Model, "host_uuid", state.HostUUID,
+			"in_flight_pair", state.InFlightPair, "seq", state.Seq, "err", err)
 	}
 }
 

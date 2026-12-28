@@ -10,6 +10,7 @@ import "slices"
 const (
 	MethodTelemetry     = "scheduler:telemetry"
 	MethodObservation   = "scheduler:observation"
+	MethodQueueState    = "scheduler:queue-state"
 	MethodModelPriority = "schedule:model-priority"
 	MaxGPUPressure      = 3
 )
@@ -160,4 +161,45 @@ type Observation struct {
 	OutputTokens int    `json:"outputTokens"`
 	CachedTokens *int   `json:"cachedTokens,omitempty"`
 	ColdLoad     bool   `json:"coldLoad"`
+}
+
+// QueueState is the payload of the scheduler:queue-state notification: one
+// (engine, node, model) admission queue as the proxy that owns it measured it
+// (ruling R2A-22). The proxy is the only component that knows this truth —
+// five live drives proved the estimator cannot infer queue state from engine
+// occupancy — so the shape carries the ledger reading, the stated bound, and
+// the waits the proxy actually imposed, keyed by the same ExactID spellings
+// the proxy's dispatch ledger uses.
+//
+// Absent is not zero through the whole channel, which is what the two
+// pointers are for: Ceiling nil means no fresh capacity record stated a slot
+// pool (not "a pool of zero"), and WaitEmaMs nil means this proxy has observed
+// no admission wait for this pair inside its statement window (not "waits of
+// zero"). InFlightPair has no pointer because it is never unknown while an
+// entry is being stated: a drained pair's final emission says inFlightPair 0,
+// and that stated zero is how the scheduler learns the queue emptied — until
+// its own freshness window expires the entry and it reads as absent.
+//
+// Seq is monotonic per key for the emitting proxy process, so a scheduler
+// never applies a delayed duplicate over a newer fact; EmittedAtUnixMs is the
+// proxy's wall time at emission, for humans and drive logs — the scheduler's
+// freshness verdict uses its own receipt stamp, never this one.
+type QueueState struct {
+	Engine   string `json:"engine"`
+	Model    string `json:"model"` // capacity-row (native) name, ExactID spelling
+	HostUUID string `json:"hostUuid"`
+	// InFlightPair is this proxy's live per-pair dispatch ledger count, exact
+	// at emit.
+	InFlightPair int `json:"inFlightPair"`
+	// Ceiling is the slot ceiling the node's fresh capacity record stated
+	// (SlotsTotal); nil is no statement.
+	Ceiling *int `json:"ceiling,omitempty"`
+	// WaitEmaMs is the smoothed admission wait this proxy imposed on this
+	// pair, in milliseconds; nil is no wait observed (or none recent).
+	WaitEmaMs *float64 `json:"waitEmaMs,omitempty"`
+	// Seq is monotonic per (engine, node, model) key per emitting proxy
+	// process. A restarted proxy restarts at 1; the scheduler's own freshness
+	// window bounds how long its predecessor's entries can delay it.
+	Seq             uint64 `json:"seq"`
+	EmittedAtUnixMs int64  `json:"emittedAtUnixMs"`
 }

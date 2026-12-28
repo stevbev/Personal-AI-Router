@@ -50,8 +50,8 @@ type Manager struct {
 	// universe (set of discovered ids), the workload catalog, GPU telemetry,
 	// per-host engine capacity with its receipt stamps, the per-key
 	// constrained-order hysteresis and emission state, the last-emitted
-	// order per engine, and the proxy observation store with its per-model
-	// token priors.
+	// order per engine, the proxy observation store with its per-model
+	// token priors, and the proxy queue-state store.
 	mu         sync.Mutex
 	interval   time.Duration
 	nodes      map[string]bool
@@ -76,6 +76,12 @@ type Manager struct {
 	// observationIdleTTL.
 	observations   map[obsKey]obsBuckets
 	obsTokenPriors map[schedulerwire.ModelKey]obsTokenPriors
+	// queueStates stores each proxy's per-triple admission-queue statements
+	// (in-flight count, stated ceiling, measured wait EMA) for the freshness
+	// window, keyed by (engine, host, model) with a per-key monotonic Seq
+	// (see queuestate.go, ruling R2A-22). Store-only this round: the status
+	// surface and the accessor read it; ranking does not.
+	queueStates map[queueStateKey]queueStateEntry
 
 	// recomputeMu serializes event, timer, and forced recomputes through their
 	// notifications. An older timer result therefore cannot be emitted after a
@@ -106,6 +112,7 @@ func NewManager(codec *Codec, interval time.Duration) *Manager {
 		emittedModels:  make(map[schedulerwire.ModelKey]modelFrame),
 		observations:   make(map[obsKey]obsBuckets),
 		obsTokenPriors: make(map[schedulerwire.ModelKey]obsTokenPriors),
+		queueStates:    make(map[queueStateKey]queueStateEntry),
 		tickCh:         make(chan struct{}, 1),
 	}
 }
@@ -206,6 +213,12 @@ func (m *Manager) handleMessage(msg *Message) {
 				changed = m.applyTelemetry(msg.Params)
 			case schedulerwire.MethodObservation:
 				changed = m.applyObservation(msg.Params)
+			case schedulerwire.MethodQueueState:
+				// Store-only: the verdict gates nothing. Queue truth
+				// informs no ranking until the estimator is re-sourced
+				// onto it, so this intake must not even wake a recompute
+				// pass (queuestate.go, ruling R2A-22).
+				m.applyQueueState(msg.Params)
 			default:
 				slog.Debug("ignoring notification", "method", msg.Method)
 			}

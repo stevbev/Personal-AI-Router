@@ -459,11 +459,11 @@ type Proxy struct {
 	externalLoads map[externalNodeKey]*externalLoadEntry
 
 	// pairTouch stamps the last time each dispatch key's ledgers were
-	// written — a dispatch counted against it (notePairDispatchLocked) or a
-	// TTFB sample recorded for it (notePairTtfb). reapLedgers reads it to
-	// decide which observations have gone idle. Production writers always
-	// stamp, so a key present without a stamp is reaped rather than kept
-	// forever.
+	// written — a dispatch counted against it (notePairDispatchLocked), a
+	// TTFB sample recorded for it (notePairTtfb), or an admission wait
+	// folded for it (noteSlotWait). reapLedgers reads it to decide which
+	// observations have gone idle. Production writers always stamp, so a key
+	// present without a stamp is reaped rather than kept forever.
 	pairTouch map[dispatchPair]time.Time
 
 	// observing holds the in-flight requests whose completion may become an
@@ -475,6 +475,27 @@ type Proxy struct {
 	// is what lets a concurrency fold land in the same critical section as the
 	// count change it measures.
 	observing map[uint64]*requestObservation
+
+	// slotWaits holds the measured admission waits this proxy imposed per
+	// (engine, node, model) — how long a request actually sat in
+	// awaitLocalSlot before a slot freed (see queuestate.go). It feeds the
+	// scheduler:queue-state wait statement and rotates out with the other
+	// per-pair ledgers in reapLedgers.
+	slotWaits map[dispatchPair]slotWaitEma
+
+	// queueEmit is the queue-state emitter's per-pair bookkeeping: the
+	// sequence it has emitted, what the last statement said, and whether the
+	// drained pair's final zero has gone out (see queuestate.go). Written
+	// only by the emitter goroutine under priorityMu; the ledger and capacity
+	// writers merely wake it through queueWake.
+	queueEmit map[dispatchPair]queueEmitState
+
+	// queueWake is the coalescing edge signal from the ledger and capacity
+	// writers to the emitter goroutine. The send is never blocking and the
+	// pass reads live truth rather than counting events, so a dropped ping
+	// defers a statement to the next wake at worst and a request path never
+	// waits on the emitter.
+	queueWake chan struct{}
 
 	// appliedPriorityAt is when appliedPriorityGeneration was applied, so a
 	// reader can tell a stale dump from a fresh one. Written and read under
@@ -540,10 +561,11 @@ type Proxy struct {
 // enableFacade, so nothing is listening when this returns.
 func NewProxy(codec *Codec) *Proxy {
 	return &Proxy{
-		codec:    codec,
-		runID:    newRunID(),
-		activity: nodeactivity.NewReporter(activityReportInterval),
-		snapshot: newRoutingSnapshotReporter(routingSnapshotInterval),
+		codec:     codec,
+		runID:     newRunID(),
+		activity:  nodeactivity.NewReporter(activityReportInterval),
+		snapshot:  newRoutingSnapshotReporter(routingSnapshotInterval),
+		queueWake: make(chan struct{}, 1),
 	}
 }
 
@@ -633,6 +655,11 @@ func (p *Proxy) Run(ctx context.Context) error {
 	// writers: it only deletes idle cells, so no request path pays for the
 	// bound, and it never dials an engine.
 	go p.runLedgerReaper(ctx)
+
+	// The admission-queue truth stream (queuestate.go): one goroutine owns
+	// the passes, the ledger writers only ping it, and every write it makes
+	// is to the broker link — a request path can never be delayed by it.
+	go p.runQueueStateEmitter(ctx)
 
 	// No facade is brought up here: the process serves the JSON-RPC channel
 	// first and binds only when the broker enables an engine. A bind failure is
@@ -2916,6 +2943,8 @@ func (p *Proxy) awaitLocalSlot(ctx context.Context, nodeID string, key scheduler
 	// a value that could change under it mid-wait (the same discipline the
 	// discovery watcher follows).
 	pollEvery := slotWaitPollInterval
+	entry := time.Now()
+	polls := 0
 	for {
 		p.priorityMu.RLock()
 		// ExactID-only invariant: pairInFlight is keyed by the request's model
@@ -2925,12 +2954,22 @@ func (p *Proxy) awaitLocalSlot(ctx context.Context, nodeID string, key scheduler
 		inFlight := p.pairInFlight[dispatchPair{engine: key.Engine, nodeID: nodeID, model: key.Model}]
 		p.priorityMu.RUnlock()
 		if inFlight < ceiling {
+			if polls > 0 {
+				// This pair made the request wait and then admitted it: that
+				// is the measured admission wait the queue-state wire
+				// publishes (queuestate.go). A first-check pass imposes no
+				// wait and folds nothing, and a wait that ended in ctx's
+				// error is bounded by the deadline, not the queue — neither
+				// belongs in the number.
+				p.noteSlotWait(dispatchPair{engine: key.Engine, nodeID: nodeID, model: key.Model}, time.Since(entry))
+			}
 			return nil
 		}
 		t := time.NewTimer(pollEvery)
 		select {
 		case <-t.C:
 			t.Stop()
+			polls++
 		case <-ctx.Done():
 			t.Stop()
 			return ctx.Err()
@@ -3536,6 +3575,10 @@ func (p *Proxy) notePairDispatchLocked(engine, nodeID, model string) {
 	// The count just moved, so every live observation of this cell folds what it
 	// measured at the old count and re-stamps at the new one (observation.go).
 	p.shiftPairLocked(key, 1, time.Now())
+	// The queue-state emitter wakes on any ledger move; the send never blocks
+	// and the pass re-reads truth, so this costs the dispatch path a channel
+	// check (queuestate.go).
+	p.signalQueueEmitter()
 }
 
 // stampPairTouchLocked records that key's ledgers were written at now, which
@@ -3557,11 +3600,13 @@ func (p *Proxy) clearPairDispatchLocked(engine, nodeID, model string) {
 	if p.pairInFlight[key] <= 1 {
 		// Deleted rather than left at zero, matching priorityReservations.
 		delete(p.pairInFlight, key)
-		p.shiftPairLocked(key, -1, time.Now())
-		return
+	} else {
+		p.pairInFlight[key]--
 	}
-	p.pairInFlight[key]--
 	p.shiftPairLocked(key, -1, time.Now())
+	// A cell that just emptied is the drained-pair edge: the emitter decides
+	// whether the fall is a new statement or the final zero (queuestate.go).
+	p.signalQueueEmitter()
 }
 
 // ledgerReapInterval is how often reapLedgers sweeps the idle dispatch
@@ -3580,11 +3625,12 @@ var ledgerReapInterval = 5 * time.Minute
 var ledgerIdleTTL = time.Hour
 
 // reapLedgers bounds the per-key measurement ledgers (amendment 5):
-// pairInFlight cells at zero go, and observedPeakPair / ttfbEmas entries
-// untouched for ledgerIdleTTL go with them. A pair with a live pairInFlight
-// count is never reaped — resolution 4.1's bound is that a live peak never
-// rotates out — and neither modelReservations nor priorityReservations is
-// touched: the reaper owns the measurement ledgers only.
+// pairInFlight cells at zero go, and observedPeakPair / ttfbEmas / slotWaits /
+// queueEmit entries untouched for ledgerIdleTTL go with them. A pair with a
+// live pairInFlight count is never reaped — resolution 4.1's bound is that a
+// live peak never rotates out — and neither modelReservations nor
+// priorityReservations is touched: the reaper owns the measurement ledgers
+// only.
 //
 // §6.7's external-load sweep rides this tick too (externalload.go): it reads
 // discovery before priorityMu is taken, because the ledger lock is never held
@@ -3618,15 +3664,13 @@ func (p *Proxy) reapLedgers(now time.Time) {
 			delete(p.ttfbEmas, key)
 		}
 	}
+	// The queue-state stores (wait EMAs, emission bookkeeping) rotate on this
+	// same tick: they are per-pair measurements like these, and the drained
+	// pair's final zero has long gone out before an hour of silence.
+	p.reapSlotWaitsLocked(now)
 	p.reapObservationsLocked(now)
 	for key := range p.pairTouch {
-		if _, live := p.pairInFlight[key]; live {
-			continue
-		}
-		if _, peak := p.observedPeakPair[key]; peak {
-			continue
-		}
-		if _, ema := p.ttfbEmas[key]; ema {
+		if p.keepsPairTouchLocked(key) {
 			continue
 		}
 		delete(p.pairTouch, key)
@@ -4270,6 +4314,11 @@ func (p *Proxy) handleMessage(msg *Message) {
 		// subscribes, so the next snapshot supersedes anything missed here.
 		if f := p.facadeFor(engine); f != nil {
 			f.replaceSubscribed(msg.Params)
+			// A relayed record is the only way a node's stated slot ceiling
+			// changes at runtime: wake the queue-state emitter so a stated
+			// ceiling change is an edge, not a heartbeat-delayed fact
+			// (queuestate.go).
+			p.signalQueueEmitter()
 		}
 		return
 	}
@@ -4470,6 +4519,9 @@ func (p *Proxy) handleMessage(msg *Message) {
 		if err := p.codec.Respond(msg.ID, map[string]bool{"added": added}); err != nil {
 			log.Printf("failed to respond to node/add-manual: %v", err)
 		}
+		// A manual entry can state a ceiling the relay never will (a direct
+		// capacity record), so the emitter re-reads its pairs.
+		p.signalQueueEmitter()
 		if added {
 			log.Printf("manual node added: %s (%s:%d)", node.ID, node.Addresses[0], node.Port)
 			_ = f.notify("node/discovered", node.withPrimaryIP())

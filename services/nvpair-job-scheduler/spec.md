@@ -164,9 +164,10 @@ capacity, model locality, latency, and affinity can grow later behind the same
 ## 6. Inputs and Outputs
 
 **Inputs** (Broker → scheduler over `stdin`/`--ipc`): JSON-RPC requests (§7.0) and
-four fanned notification streams — `workloads:*` (workload picture),
+five fanned notification streams — `workloads:*` (workload picture),
 `scheduler:telemetry` (GPU utilization), `scheduler:observation` (completed
-inference, relayed from the proxy), and `discovery:nodes-changed` (node
+inference, relayed from the proxy), `scheduler:queue-state` (admission-queue
+truth, relayed from the proxy), and `discovery:nodes-changed` (node
 universe), self-accumulated into in-memory views.
 
 It reads only `id`, `engine`, `runId`, `state`, `originatedFrom`, `scheduledOn`
@@ -210,7 +211,7 @@ Requests (Broker → scheduler):
 
 | Method | Params | Result |
 |--------|--------|--------|
-| `scheduler:get-status` | — | `{ interval_ms, engines: { ollama: EngineSchedule, lmstudio: EngineSchedule, llamacpp: EngineSchedule, vllm: EngineSchedule }, capacity: { <hostUuid>: { <engine>: EngineCapacity } }, estimates: { <engine>: { <model>: { <hostUuid>: ObservationEstimate } } } }` |
+| `scheduler:get-status` | — | `{ interval_ms, engines: { ollama: EngineSchedule, lmstudio: EngineSchedule, llamacpp: EngineSchedule, vllm: EngineSchedule }, capacity: { <hostUuid>: { <engine>: EngineCapacity } }, estimates: { <engine>: { <model>: { <hostUuid>: ObservationEstimate } } }, queueStates: { <engine>: { <model>: { <hostUuid>: QueueStateSurface } } } }` |
 | `scheduler:get-interval` | — | `{ interval_ms }` |
 | `scheduler:set-interval` | `{ interval_ms }` | `{ interval_ms }` — live; clamped to the floor (§7.5); effective next tick |
 | `scheduler:tick` | — | `{ ticked: true }` — force an immediate recompute + re-emit (tests/debug) |
@@ -244,6 +245,30 @@ host with observation samples still inside the freshness window.
 `usable: false` entries stay visible: what the scheduler believes includes
 believing too little. Past the freshness window a key is absent, never zeroed.
 
+`queueStates` is the admission-queue measurement surface (ruling R2A-22): per
+`(engine, model)` every host whose newest proxy statement is still inside the
+queue freshness window (15 s — the proxy's heartbeat plus two missed beats,
+ruling P-B11). A statement is the proxy's ledger truth, not an inference.
+
+```json
+{
+  inFlightPair: number      // the proxy's live per-pair dispatch count; a present 0 is a stated-empty queue
+  ceiling?: number          // the slot ceiling the node stated; absent = no statement, never zero
+  waitEmaMs?: number        // ms, the proxy's measured admission-wait EMA; absent = no wait observed
+  seq: number               // per-key monotonic per emitting proxy process
+  seenAt: number            // epoch ms, this scheduler's receipt stamp (the freshness anchor)
+  emittedAtUnixMs: number   // epoch ms, the proxy's wall time at emission (clock cross-check only)
+}
+```
+
+Stated zero versus silence is the whole point of this section and stays
+distinguishable at every level: a drained pair's final zero surfaces as a
+present `inFlightPair: 0` until its window closes, an unstated ceiling or an
+unobserved wait surfaces as an absent key, and a pair never heard from (or
+whose proxy died) is absent from the map — never a zeroed opinion. Intake is
+store-only this round: no ranking, comparator, or frame emission reads it,
+and a queue-state notification triggers no recompute.
+
 Notifications:
 
 | Method | Direction | Params | Meaning |
@@ -253,6 +278,7 @@ Notifications:
 | `workloads:upsert` / `workloads:remove` | Broker → scheduler | (WM shapes) | Workload stream (§6). |
 | `scheduler:telemetry` | Broker → scheduler | `{ hostUuid, gpuUtilizationPercent, telemetryValid, msSince }` | Compact maximum-GPU telemetry stream (§6). |
 | `scheduler:observation` | Broker → scheduler (relayed verbatim from the proxy) | `{ engine, model, hostUuid, bucket, wallMs, ttfbMs, promptTokens, outputTokens, cachedTokens?, coldLoad }` | One clean completed request per notification; concurrency-bucketed timing and token integers only, no prompt/content/request ID. Folds into the in-memory estimate store (fresh 10 min, idle-dropped 1 h); the rate fit reads it and publishes per-key verdicts on `scheduler:get-status`. |
+| `scheduler:queue-state` | Broker → scheduler (relayed verbatim from the proxy) | `{ engine, model, hostUuid, inFlightPair, ceiling?, waitEmaMs?, seq, emittedAtUnixMs }` | One proxy admission-queue statement per notification (ruling R2A-22): the ledger count, the node's stated slot ceiling (absent = none stated), the proxy's measured wait EMA (absent = none observed), a per-key monotonic sequence. Counts and the keying tuple only. Folds into the in-memory queue store (fresh 15 s, ruled P-B11); store-only — nothing in ranking reads it yet — and published per-key on `scheduler:get-status` (the `queueStates` section above). |
 | `discovery:nodes-changed` | Broker → scheduler | `[AvailableNode]` | Node-universe stream (§6). |
 
 ### 7.1 The `node/set-priority` proxy contract (delivered by the Broker)
@@ -433,9 +459,12 @@ side.
   *changes* log at `info`.
 - **Status** (via `scheduler:get-status`): current interval; each engine's last
   emitted ranks and emission time; the currently-fresh engine-capacity records
-  per host; and the `estimates` section — per `(engine, model)`, per host, the
+  per host; the `estimates` section — per `(engine, model)`, per host, the
   observation sample counts, fitted solo rate and contention, usable verdict,
-  and last-seen stamp (the Checkpoint 2 measurement surface).
+  and last-seen stamp (the Checkpoint 2 measurement surface); and the
+  `queueStates` section — per `(engine, model)`, per host, the proxy's
+  admission-queue statements (ruling R2A-22; stated zero and absence kept
+  distinct).
 - **Alerts** (errors pipeline): a workload, telemetry, or discovery stream gone
   silent far longer than expected. Proxy-reachability alerting belongs to the
   Broker.

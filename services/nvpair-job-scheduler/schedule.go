@@ -235,18 +235,26 @@ func (m *Manager) status() statusResult {
 			LastSeen:         fit.lastSeen.UnixMilli(),
 		}
 	}
+	// The queueStates section — ruling R2A-22's measurement surface — nests
+	// exactly like estimates and applies the same freshness verdict: a pair
+	// whose newest statement aged past the window is absent, and a still-
+	// fresh stated zero stays visible as a zero. Absent and stated-zero must
+	// stay distinguishable here or a live drive cannot cite the difference.
+	queueStates := m.queueStatesSurfaceLocked(now)
 	return statusResult{
-		IntervalMs: m.interval.Milliseconds(),
-		Engines:    engines,
-		Capacity:   capacity,
-		Estimates:  estimates,
+		IntervalMs:  m.interval.Milliseconds(),
+		Engines:     engines,
+		Capacity:    capacity,
+		Estimates:   estimates,
+		QueueStates: queueStates,
 	}
 }
 
 // statusResult is the scheduler:get-status response shape.
 type statusResult struct {
-	IntervalMs int64                                                `json:"interval_ms"`
-	Engines    map[string]EngineSchedule                            `json:"engines"`
-	Capacity   map[string]map[string]noderec.EngineCapacity         `json:"capacity"`
-	Estimates  map[string]map[string]map[string]ObservationEstimate `json:"estimates"`
+	IntervalMs  int64                                                `json:"interval_ms"`
+	Engines     map[string]EngineSchedule                            `json:"engines"`
+	Capacity    map[string]map[string]noderec.EngineCapacity         `json:"capacity"`
+	Estimates   map[string]map[string]map[string]ObservationEstimate `json:"estimates"`
+	QueueStates map[string]map[string]map[string]QueueStateSurface   `json:"queueStates"`
 }

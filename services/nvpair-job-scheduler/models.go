@@ -546,6 +546,10 @@ func (m *Manager) emitModelPriorities(now time.Time, force bool) {
 	// alongside the liveDemandKeysAt prune below: bounded by time, not by
 	// demand, and needing no pass of its own.
 	m.sweepObservationsAt(now)
+	// The queue-state store sweeps on the same pass and the same rule, with
+	// its own shorter window (P-B11): the emit loop is the tick both stores
+	// already rotate on (queuestate.go).
+	m.sweepQueueStatesAt(now)
 	// The re-entry holds' orphan sweep (ruling P-B8) rides the same pass: a
 	// hold whose row left the capacity snapshots is never evaluated again,
 	// so only this sweep can free it.
