@@ -16,6 +16,7 @@ import (
 	"io"
 	"log/slog"
 	"maps"
+	"math"
 	"net/http"
 	"slices"
 	"strconv"
@@ -298,6 +299,23 @@ func (s engineCapacitySample) toWire(engine string) noderec.EngineCapacity {
 // matched by their name with the label set stripped, and every matching
 // series counts. A body with no parseable match yields found=false, which
 // keeps the counter nil rather than 0.
+//
+// A sample that is not affirmatively finite — NaN or either infinity — states
+// nothing for the whole family: the sum comes back found=false, never as
+// int(NaN) or int(Inf), an implementation-defined integer. The Prometheus
+// format explicitly allows NaN samples and ParseFloat accepts them, so the
+// test is stated positively (parsed > math.Inf(-1) && parsed < math.Inf(+1))
+// for the same totality scanKVCachePct's range guard states: NaN fails every
+// comparison and is rejected by construction, and both infinities fail the
+// one leg they cannot pass — every float64 is either affirmatively finite or
+// rejected, with no third category to slip through.
+//
+// The rejection is all-or-nothing on purpose: a gauge family emitting garbage
+// gives no warrant to trust its siblings, so the first non-finite sample ends
+// the scan and the finite remainder is never summed into a stated figure. The
+// poisoning stays inside the family — another gauge in the same body still
+// states — and the sum itself gets the same test: finite addends that
+// overflow to an infinity state nothing either.
 func scanGauge(body []byte, name string) (value float64, found bool) {
 	for line := range bytes.Lines(body) {
 		trimmed := strings.TrimSpace(string(line))
@@ -319,8 +337,17 @@ func scanGauge(body []byte, name string) (value float64, found bool) {
 		if err != nil {
 			continue
 		}
+		if !(parsed > math.Inf(-1) && parsed < math.Inf(+1)) {
+			// Not a count the engine could state: one bad sample ends
+			// the family's statement, finite siblings and all.
+			return 0, false
+		}
 		value += parsed
 		found = true
+	}
+	if found && !(value > math.Inf(-1) && value < math.Inf(+1)) {
+		// Finite addends overflowed the sum; an infinite sum states nothing.
+		return 0, false
 	}
 	return value, found
 }

@@ -413,6 +413,49 @@ func TestReadEngineCapacity_KeepsDeferredCountersSeparateFromSlotUsage(t *testin
 	requireReported(t, "SlotsInUse", sample.SlotsInUse, 2)
 }
 
+// The deferred gauge is the only fact /metrics contributes to the llama.cpp
+// sample (R13), and the reader sums it across models into the engine's queue
+// fact. A non-finite sample states nothing: the queue stays unknown under the
+// same all-or-nothing discipline a missing or timed-out metrics read already
+// follows, while the /slots facts stand, because the slot rows are the usage
+// authority.
+func TestReadEngineCapacity_KeepsTheQueueUnknownWhenTheDeferredGaugeStatesNothing(t *testing.T) {
+	sweepWithDeferred := func(t *testing.T, deferred string) engineCapacitySample {
+		t.Helper()
+		ex := llamaTestExecutor(t, "llamacpp")
+		ex.client = capacityTransport(t, map[string]capacityRoute{
+			"/models":               ok(modelsDoc(llamaQwen)),
+			"/slots" + q(llamaQwen): ok(slotsJSON(8, 2, 4096)),
+			"/metrics" + q(llamaQwen): ok("# HELP llamacpp:requests_deferred Number of requests deferred\n" +
+				"# TYPE llamacpp:requests_deferred gauge\n" +
+				"llamacpp:requests_deferred " + deferred + "\n"),
+		}, nil)
+		markRunning(t, ex, "llamacpp", nil)
+
+		sample, err := ex.readEngineCapacity(context.Background(), "llamacpp", 8123, false)
+		require.NoError(t, err)
+		return sample
+	}
+
+	t.Run("a NaN deferred sample states no queue", func(t *testing.T) {
+		sample := sweepWithDeferred(t, "NaN")
+		requireUnknown(t, "QueueLength (NaN is not a count; stating it would state int(NaN))", sample.QueueLength)
+		requireReported(t, "SlotsInUse (the slot rows are the usage authority)", sample.SlotsInUse, 2)
+	})
+
+	t.Run("a positive-infinite deferred sample states no queue", func(t *testing.T) {
+		sample := sweepWithDeferred(t, "+Inf")
+		requireUnknown(t, "QueueLength (+Inf is not a count)", sample.QueueLength)
+		requireReported(t, "SlotsInUse (the slot rows are the usage authority)", sample.SlotsInUse, 2)
+	})
+
+	t.Run("a negative-infinite deferred sample states no queue", func(t *testing.T) {
+		sample := sweepWithDeferred(t, "-Inf")
+		requireUnknown(t, "QueueLength (-Inf is not a count)", sample.QueueLength)
+		requireReported(t, "SlotsInUse (the slot rows are the usage authority)", sample.SlotsInUse, 2)
+	})
+}
+
 // TestReadEngineCapacity_ReportsNoEngineUsageWhenAModelStatusIsUnrecognized
 // guards the version-bump direction: a status.value outside the recorded set
 // (server-models.h:52-62) is a model whose running-ness the reader cannot
@@ -781,6 +824,48 @@ func TestEngineCapacitySampleToWire_CarriesTheSlotsSourceVerbatim(t *testing.T) 
 	assert.Empty(t, byName["untag"].SlotsSource, "a row that states nothing stays unstated")
 }
 
+// scanGauge is the shared /metrics parser: the vLLM reader takes its running
+// and waiting counts from it, and the llama.cpp reader its deferred count. A
+// sample that is not affirmatively finite — NaN or either infinity — states
+// nothing for the whole family: the Prometheus format explicitly allows NaN
+// samples, ParseFloat accepts them, and int(NaN) or int(Inf) is an
+// implementation-defined integer, never a stated count. A gauge family
+// emitting garbage gives no warrant to trust its siblings, so one non-finite
+// sample poisons the family — the finite remainder is never summed into a
+// stated figure — while the poisoning stays inside the family: another gauge
+// in the same body still states.
+func TestScanGauge_StatesNothingForANonFiniteSample(t *testing.T) {
+	const gauge = "test_gauge"
+
+	accept := func(name string, body string, want float64) {
+		t.Run(name, func(t *testing.T) {
+			value, found := scanGauge([]byte(body), gauge)
+			require.True(t, found, "a family of finite samples states its sum")
+			assert.Equal(t, want, value)
+		})
+	}
+	reject := func(name string, body string) {
+		t.Run(name, func(t *testing.T) {
+			value, found := scanGauge([]byte(body), gauge)
+			require.False(t, found, "a non-finite sample states nothing, never int(%v)", value)
+			assert.Equal(t, float64(0), value, "the unstated family carries no value")
+		})
+	}
+
+	// Acceptance first: the finite family still sums, with labelled series
+	// matched by name and the label set stripped.
+	accept("a finite family sums every matching series", "test_gauge{model=\"a\"} 2.0\ntest_gauge 3.0\n", 5.0)
+
+	// Rejections: NaN and both infinities, alone and among finite siblings,
+	// and a finite family whose sum overflows.
+	reject("a NaN sample states nothing", "test_gauge NaN\n")
+	reject("a positive-infinite sample states nothing", "test_gauge +Inf\n")
+	reject("a negative-infinite sample states nothing", "test_gauge -Inf\n")
+	reject("a finite sibling does not redeem a NaN sample", "test_gauge{model=\"a\"} 2.0\ntest_gauge{model=\"b\"} NaN\n")
+	reject("a family of NaN and both infinities states nothing", "test_gauge NaN\ntest_gauge +Inf\ntest_gauge -Inf\n")
+	reject("a sum that overflows to infinity states nothing", "test_gauge 1.7976931348623157e308\ntest_gauge 1.7976931348623157e308\n")
+}
+
 func TestReadEngineCapacity_TakesVLLMUsageFromMetricsAndTheCeilingFromLaunchArgs(t *testing.T) {
 	ex := llamaTestExecutor(t, "vllm")
 	// The honest asymmetry: for vLLM the ceiling is PAIR's own claim (only
@@ -1004,6 +1089,71 @@ func TestReadVLLMCapacity_KeepsKVCachePctUnknownUnlessTheGaugeStates(t *testing.
 		requireUnknown(t, "KVCachePct (the gauge never answered)", sample.Models["svc/qwen"].KVCachePct)
 		require.NotNil(t, sample.Enabled, "the ON fact comes from managed state, not the gauge")
 		require.NotNil(t, sample.Models["svc/qwen"].ServingModel, "the inventory row stands without /metrics")
+	})
+}
+
+// The count gauges feed the engine's stated usage and queue facts — the same
+// facts the scheduler ranks saturated owners on and the pre-dispatch verdicts
+// read — so a non-finite sample states nothing for its family, exactly as it
+// does for the KV percentage. The poisoning stays inside the family: a NaN
+// running gauge leaves the waiting gauge's queue fact standing, and vice
+// versa. The inventory row and the ON fact stand.
+func TestReadVLLMCapacity_KeepsCountFactsUnknownUnlessTheGaugesState(t *testing.T) {
+	const inventory = `{"object":"list","data":[{"id":"svc/qwen","object":"model"}]}`
+	metricsWith := func(running, waiting string) map[string]capacityRoute {
+		return map[string]capacityRoute{
+			"/v1/models": ok(inventory),
+			"/metrics": ok("# TYPE vllm:num_requests_running gauge\n" +
+				"vllm:num_requests_running{model_name=\"svc/qwen\"} " + running + "\n" +
+				"# TYPE vllm:num_requests_waiting gauge\n" +
+				"vllm:num_requests_waiting{model_name=\"svc/qwen\"} " + waiting + "\n"),
+		}
+	}
+
+	t.Run("a NaN running sample states no usage", func(t *testing.T) {
+		ex := llamaTestExecutor(t, "vllm")
+		markRunning(t, ex, "vllm", nil)
+		ex.client = capacityTransport(t, metricsWith("NaN", "2.0"), nil)
+		sample, err := ex.readEngineCapacity(context.Background(), "vllm", 8000, false)
+		require.NoError(t, err)
+		require.Len(t, sample.Models, 1, "the inventory row stands without the gauge")
+		requireUnknown(t, "SlotsInUse (NaN is not a count; stating it would state int(NaN))", sample.SlotsInUse)
+		requireUnknown(t, "Models[svc/qwen].InFlightEngine (the running gauge is the row's count)", sample.Models["svc/qwen"].InFlightEngine)
+		requireReported(t, "QueueLength (the waiting family answered on its own)", sample.QueueLength, 2)
+	})
+
+	t.Run("a NaN waiting sample states no queue", func(t *testing.T) {
+		ex := llamaTestExecutor(t, "vllm")
+		markRunning(t, ex, "vllm", nil)
+		ex.client = capacityTransport(t, metricsWith("3.0", "NaN"), nil)
+		sample, err := ex.readEngineCapacity(context.Background(), "vllm", 8000, false)
+		require.NoError(t, err)
+		requireReported(t, "SlotsInUse (the running family answered on its own)", sample.SlotsInUse, 3)
+		require.Len(t, sample.Models, 1, "the inventory row stands without the gauge")
+		requireReported(t, "Models[svc/qwen].InFlightEngine (the running gauge still states)", sample.Models["svc/qwen"].InFlightEngine, 3)
+		requireUnknown(t, "QueueLength (NaN is not a count; stating it would state int(NaN))", sample.QueueLength)
+	})
+
+	t.Run("a positive-infinite running sample states no usage", func(t *testing.T) {
+		ex := llamaTestExecutor(t, "vllm")
+		markRunning(t, ex, "vllm", nil)
+		ex.client = capacityTransport(t, metricsWith("+Inf", "2.0"), nil)
+		sample, err := ex.readEngineCapacity(context.Background(), "vllm", 8000, false)
+		require.NoError(t, err)
+		require.Len(t, sample.Models, 1, "the inventory row stands without the gauge")
+		requireUnknown(t, "SlotsInUse (+Inf is not a count)", sample.SlotsInUse)
+		requireUnknown(t, "Models[svc/qwen].InFlightEngine (the running gauge is the row's count)", sample.Models["svc/qwen"].InFlightEngine)
+		requireReported(t, "QueueLength (the waiting family answered on its own)", sample.QueueLength, 2)
+	})
+
+	t.Run("a negative-infinite waiting sample states no queue", func(t *testing.T) {
+		ex := llamaTestExecutor(t, "vllm")
+		markRunning(t, ex, "vllm", nil)
+		ex.client = capacityTransport(t, metricsWith("3.0", "-Inf"), nil)
+		sample, err := ex.readEngineCapacity(context.Background(), "vllm", 8000, false)
+		require.NoError(t, err)
+		requireReported(t, "SlotsInUse (the running family answered on its own)", sample.SlotsInUse, 3)
+		requireUnknown(t, "QueueLength (-Inf is not a count)", sample.QueueLength)
 	})
 }
 
