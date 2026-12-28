@@ -262,12 +262,17 @@ function buildRow(capturedAt, seq, outcome) {
     return row
 }
 
-/** One stdout line of operational metadata — counts only, never a body. */
+/**
+ * One stdout line of operational metadata — counts only, never a body.
+ * The verb is 'captured': the snapshot exists in memory here, whether the
+ * append that follows lands it or not. 'recorded' is reserved for the line
+ * printed only after the append succeeded.
+ */
 function summarizeRow(row) {
-    if (row.error !== undefined) return `recorded seq=${row.seq} error=${row.error}`
+    if (row.error !== undefined) return `captured seq=${row.seq} error=${row.error}`
     const count = section => (isPlainObject(row.status[section]) ? Object.keys(row.status[section]).length : 'absent')
     return (
-        `recorded seq=${row.seq} capturedAt=${row.capturedAt} ` +
+        `captured seq=${row.seq} capturedAt=${row.capturedAt} ` +
         `estimates=${count('estimates')} queueStates=${count('queueStates')}` +
         (row.partial === true ? ' partial=true' : '')
     )
@@ -311,6 +316,7 @@ async function recordLoop(options) {
                 // One appendFileSync per row: the whole document goes out in
                 // one write, so a crash can never leave a half row.
                 appendFileSync(options.out, JSON.stringify(row) + '\n')
+                console.log(`recorded seq=${row.seq}`)
                 stats.written += 1
                 if (row.partial === true) stats.partial += 1
                 if (row.error !== undefined) stats.errored += 1
@@ -462,18 +468,27 @@ async function selftest() {
             const child = spawn(process.execPath, [scriptPath, '--status-in', reqFile, '--status-out', outFile, '--out', childOut, '--interval', '0.2'], { stdio: 'ignore' })
             const exited = new Promise(r => child.once('exit', code => r(code)))
             const deadline = Date.now() + 10_000
-            let lines = []
             for (;;) {
+                let seen = 0
                 try {
-                    lines = readFileSync(childOut, 'utf8').split('\n').filter(l => l !== '')
+                    seen = readFileSync(childOut, 'utf8').split('\n').filter(l => l !== '').length
                 } catch {
-                    lines = []
+                    seen = 0
                 }
-                if (lines.length >= 2 || Date.now() > deadline) break
+                if (seen >= 2 || Date.now() > deadline) break
                 await sleep(100)
             }
             child.kill(signal)
             const code = await exited
+            // Read the feed only AFTER the writer has closed: whatever is on
+            // disk then is the final flush, so a parseable tail proves the
+            // shutdown left the last row intact (a mid-run poll could miss it).
+            let lines = []
+            try {
+                lines = readFileSync(childOut, 'utf8').split('\n').filter(l => l !== '')
+            } catch {
+                lines = []
+            }
             let parsed = null
             try {
                 parsed = lines.map(l => JSON.parse(l))
@@ -483,9 +498,10 @@ async function selftest() {
             return { code, lines, parsed }
         }
         const termRun = await childRun('SIGTERM', 'feed-term.ndjson')
-        check(`SIGTERM mid-loop: exit 0, rows parse, at least two recorded`, termRun.code === 0 && termRun.parsed !== null && termRun.lines.length >= 2)
+        check('SIGTERM mid-loop: exit 0; feed re-read after exit parses fully (>= 2 rows incl. the final flush)',
+            termRun.code === 0 && termRun.parsed !== null && termRun.lines.length >= 2)
         const intRun = await childRun('SIGINT', 'feed-int.ndjson')
-        check('SIGINT mid-loop: exit 0 and a parseable feed', intRun.code === 0 && intRun.parsed !== null && intRun.lines.length >= 1)
+        check('SIGINT mid-loop: exit 0 and a fully parseable post-exit feed', intRun.code === 0 && intRun.parsed !== null && intRun.lines.length >= 1)
 
         return checks
     } finally {

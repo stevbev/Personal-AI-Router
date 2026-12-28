@@ -50,6 +50,9 @@ import { pathToFileURL } from 'node:url'
 
 const STALENESS_PENALTY_START_MS = 5 * 60 * 1000
 const KEY_SEPARATOR = ''
+// The recorder's pinned error kinds (routing-telemetry-record.mjs): the only
+// error strings this report ever echoes; anything else aggregates as 'other'.
+const ERROR_KINDS = new Set(['unreachable', 'no-response', 'rpc-error', 'malformed'])
 const CONTENTION_TRAP_SENTENCE =
     'the status `contention` field is the least-squares slope, NOT the operative clamped multiplier used when pricing'
 
@@ -156,7 +159,12 @@ function loadFeed(patterns) {
             }
             if (typeof row.error === 'string') {
                 stats.errorRows += 1
-                stats.errorKinds.set(row.error, (stats.errorKinds.get(row.error) ?? 0) + 1)
+                // Bounded echo: only the recorder's four pinned kinds are ever
+                // shown. Any other error string is foreign input (hand-edited
+                // feed, other writer) and is tallied as 'other' — its text
+                // never reaches the report.
+                const kind = ERROR_KINDS.has(row.error) ? row.error : 'other'
+                stats.errorKinds.set(kind, (stats.errorKinds.get(kind) ?? 0) + 1)
                 continue
             }
             const ts = typeof row.capturedAt === 'string' ? Date.parse(row.capturedAt) : Number.NaN
@@ -237,6 +245,19 @@ function driftPct(first, latest) {
     return ((latest - first) / Math.abs(first)) * 100
 }
 
+/**
+ * first->mid and mid->latest segment drifts for one fit field, beside the
+ * first->latest percentage. A segment is null (rendered n/a) when its two
+ * ends are the same snapshot, so a one- or two-observation fit never prints
+ * a misleading +0.0%.
+ */
+function segmentDrifts(first, mid, latest, field) {
+    return [
+        mid.index === first.index ? null : driftPct(first.fit[field], mid.fit[field]),
+        latest.index === mid.index ? null : driftPct(mid.fit[field], latest.fit[field])
+    ]
+}
+
 function analyzeEstimates(series, snapshots) {
     const fittedIndices = []
     for (const [index, fit] of series.entries()) if (fit !== null && fit.usable) fittedIndices.push(index)
@@ -253,6 +274,8 @@ function analyzeEstimates(series, snapshots) {
         gapRuns: [],
         soloDriftPct: null,
         contentionDriftPct: null,
+        soloDriftSegmentPcts: [],
+        contentionDriftSegmentPcts: [],
         agesMs: [],
         penaltyRampHits: 0,
         clockSkew: 0
@@ -265,6 +288,8 @@ function analyzeEstimates(series, snapshots) {
     analysis.latestFitted = pick(fittedIndices[fittedIndices.length - 1])
     analysis.soloDriftPct = driftPct(analysis.firstFitted.fit.soloRate, analysis.latestFitted.fit.soloRate)
     analysis.contentionDriftPct = driftPct(analysis.firstFitted.fit.contention, analysis.latestFitted.fit.contention)
+    analysis.soloDriftSegmentPcts = segmentDrifts(analysis.firstFitted, analysis.midFitted, analysis.latestFitted, 'soloRate')
+    analysis.contentionDriftSegmentPcts = segmentDrifts(analysis.firstFitted, analysis.midFitted, analysis.latestFitted, 'contention')
 
     const nonFittedBetween = []
     for (let index = fittedIndices[0] + 1; index < fittedIndices[fittedIndices.length - 1]; index++) {
@@ -404,11 +429,13 @@ function renderEstimates(analysis, lines) {
     )
     lines.push(
         `      soloRate first -> mid -> latest: ${fmtNum(analysis.firstFitted.fit.soloRate)} -> ${fmtNum(analysis.midFitted.fit.soloRate)} -> ` +
-            `${fmtNum(analysis.latestFitted.fit.soloRate)} tok/s (first->latest ${fmtPct(analysis.soloDriftPct)})`
+            `${fmtNum(analysis.latestFitted.fit.soloRate)} tok/s (first->mid ${fmtPct(analysis.soloDriftSegmentPcts[0])}, ` +
+            `mid->latest ${fmtPct(analysis.soloDriftSegmentPcts[1])}, first->latest ${fmtPct(analysis.soloDriftPct)})`
     )
     lines.push(
         `      contention first -> mid -> latest: ${fmtNum(analysis.firstFitted.fit.contention, 4)} -> ${fmtNum(analysis.midFitted.fit.contention, 4)} -> ` +
-            `${fmtNum(analysis.latestFitted.fit.contention, 4)} (first->latest ${fmtPct(analysis.contentionDriftPct)})`
+            `${fmtNum(analysis.latestFitted.fit.contention, 4)} (first->mid ${fmtPct(analysis.contentionDriftSegmentPcts[0])}, ` +
+            `mid->latest ${fmtPct(analysis.contentionDriftSegmentPcts[1])}, first->latest ${fmtPct(analysis.contentionDriftPct)})`
     )
     lines.push(
         `      sample age at capture: median ${fmtMs(median(analysis.agesMs))}, max ${fmtMs(analysis.agesMs.length === 0 ? null : Math.max(...analysis.agesMs))}, ` +
@@ -474,19 +501,22 @@ function render(feed, keys, nowMs) {
     if (feed.snapshots.length === 0) {
         lines.push('')
         lines.push('No snapshot documents found in the given feeds — nothing to analyze.')
-        return lines.join('\n')
-    }
-
-    lines.push('')
-    lines.push('== per (engine, model, node) ==')
-    for (const entry of keys) {
+    } else {
         lines.push('')
-        lines.push(`* ${entry.engine} / ${entry.model} / ${entry.node}`)
-        if (entry.estimates !== null) renderEstimates(entry.estimates, lines)
-        else lines.push('    estimates: never appeared in this feed')
-        renderQueue(entry.queue, lines)
+        lines.push('== per (engine, model, node) ==')
+        for (const entry of keys) {
+            lines.push('')
+            lines.push(`* ${entry.engine} / ${entry.model} / ${entry.node}`)
+            if (entry.estimates !== null) renderEstimates(entry.estimates, lines)
+            else lines.push('    estimates: never appeared in this feed')
+            renderQueue(entry.queue, lines)
+        }
     }
 
+    // The honesty footer runs on EVERY render — an empty or all-garbage feed
+    // is exactly where an operator most needs the trap warning and the
+    // gradeable/not-gradeable claims stated. With no snapshots every named
+    // total simply reads as zero.
     const totalViolations = keys.reduce((sum, entry) => sum + (entry.queue === null ? 0 : entry.queue.violations.length), 0)
     const singleRuns = keys.reduce((sum, entry) => sum + (entry.queue === null ? 0 : entry.queue.violationRuns.filter(r => r.length === 1).length), 0)
     const sustainedRuns = keys.reduce((sum, entry) => sum + (entry.queue === null ? 0 : entry.queue.violationRuns.filter(r => r.length >= 2).length), 0)
@@ -587,16 +617,22 @@ function selftest() {
             row(10, { interval_ms: 2000 }),
             JSON.stringify({ capturedAt: iso(11 * hour), seq: 12, partial: true, missing: ['estimates', 'queueStates'], status: { interval_ms: 2000 } })
         ]
-        // Planted noise: an unparseable literal-NaN document and a recorder
-        // error row. Neither may reach the series or crash anything.
+        // Planted noise: an unparseable literal-NaN document, a recorder
+        // error row, and a FOREIGN error string that must never be echoed
+        // back — it may only aggregate into other=1.
         const plantedBadLine =
             '{"capturedAt":"2026-12-28T05:30:00.000Z","seq":99,"status":{"estimates":{"x":{"y":{"z":{"samplesPerBucket":[NaN],"soloRate":NaN,"usable":true,"lastSeen":0}}}}}}'
         const plantedErrorRow = JSON.stringify({ capturedAt: iso(5.5 * hour), seq: 13, error: 'no-response' })
+        const plantedForeignErrorRow = JSON.stringify({
+            capturedAt: iso(5.75 * hour),
+            seq: 14,
+            error: 'some other writer wrote /home/operator/private/path plus 128+ bytes of free-form detail that must not be echoed back by any honest report at all'
+        })
 
         // Two day files, read back through one glob so glob expansion is
         // itself under test.
         writeFileSync(join(dir, 'estimator-2026-12-28a.ndjson'), `${rows.slice(0, 6).join('\n')}\n${plantedBadLine}\n`)
-        writeFileSync(join(dir, 'estimator-2026-12-28b.ndjson'), `${rows.slice(6).join('\n')}\n${plantedErrorRow}\n`)
+        writeFileSync(join(dir, 'estimator-2026-12-28b.ndjson'), `${rows.slice(6).join('\n')}\n${plantedErrorRow}\n${plantedForeignErrorRow}\n`)
 
         const feed = loadFeed([join(dir, 'estimator-2026-12-28*.ndjson')])
         const nowMs = t0 + 12 * hour
@@ -606,9 +642,10 @@ function selftest() {
         console.log('')
 
         check('feed: 12 snapshots across 2 glob-matched files', feed.snapshots.length === 12 && feed.stats.files.length === 2)
-        check('feed: literal-NaN line skipped, error row tallied, partial tallied',
-            feed.stats.skippedLines === 1 && feed.stats.errorRows === 1 &&
-            feed.stats.errorKinds.get('no-response') === 1 && feed.stats.partialRows === 1)
+        check('feed: literal-NaN line skipped, pinned+foreign error rows tallied, partial tallied',
+            feed.stats.skippedLines === 1 && feed.stats.errorRows === 2 &&
+            feed.stats.errorKinds.get('no-response') === 1 && feed.stats.errorKinds.get('other') === 1 &&
+            feed.stats.partialRows === 1)
 
         const keyA = keys.find(entry => entry.node === 'host-1')
         check('estimates: 6/12 fitted, 1 observed-unfit, coverage gap of 2 found once',
@@ -616,6 +653,9 @@ function selftest() {
             keyA.estimates.gapRuns.length === 1 && keyA.estimates.gapRuns[0].length === 2)
         check('estimates: first fitted idx0 (seq 1), drift 40->47 = +17.5%',
             keyA.estimates.firstFitted.seq === 1 && Math.abs(keyA.estimates.soloDriftPct - 17.5) < 0.01)
+        check('estimates: segment drifts printed beside the total (40->41 +2.5%, 41->47 +14.6%)',
+            Math.abs(keyA.estimates.soloDriftSegmentPcts[0] - 2.5) < 0.01 &&
+            Math.abs(keyA.estimates.soloDriftSegmentPcts[1] - 14.6341) < 0.01)
         check('estimates: staleness cut sees the planted 4 s ages, no ramp hits',
             keyA.estimates.agesMs.length === 6 && Math.max(...keyA.estimates.agesMs) === 4_000 && keyA.estimates.penaltyRampHits === 0)
         check('queue: 9 statements, 2 stated zeros, 3 waitEma>0 (max 120)',
@@ -636,17 +676,30 @@ function selftest() {
         const keyC = keys.find(entry => entry.node === 'hub-9')
         check('planted NaN-shaped values degrade to n/a: fitted but null rates, no age, drift n/a',
             keyC.estimates.fitted === 1 && keyC.estimates.soloDriftPct === null && keyC.estimates.agesMs.length === 0 && keyC.estimates.clockSkew === 0)
+        check('a one-observation fit prints no misleading segment percentages (both null, never +0.0%)',
+            keyC.estimates.soloDriftSegmentPcts.every(pct => pct === null) &&
+            keyC.estimates.contentionDriftSegmentPcts.every(pct => pct === null))
 
         check('report prints the contention trap sentence every run', text.includes('least-squares slope, NOT the operative clamped multiplier'))
         check('report prints the honest-scope claims', text.includes('NOT GRADEABLE from this feed') && text.includes('predicted-vs-realized') && text.includes('unknown-band ordering'))
         check('report distinguishes single (WATCH) from sustained (REPORT)', text.includes('WATCH') && text.includes('SUSTAINED sequence'))
+        check('bounded error echo: foreign error string never printed, only other=<count>',
+            !text.includes('must not be echoed') && !text.includes('/home/operator/') && text.includes('other=1'))
 
-        // A feed of nothing but garbage still reports, it does not crash.
+        // A feed of nothing but garbage still reports, it does not crash —
+        // and it still carries the honesty footer, which is exactly where an
+        // operator needs it.
         const allBad = join(dir, 'all-bad.ndjson')
         writeFileSync(allBad, 'not json at all\n{also broken\n')
         const emptyFeed = loadFeed([allBad])
         const emptyText = render(emptyFeed, analyze(emptyFeed.snapshots, nowMs), nowMs)
         check('all-garbage feed: no snapshots, still a clean report', emptyFeed.snapshots.length === 0 && emptyText.includes('nothing to analyze'))
+        check('empty feed still prints the contention trap + named-check footer (honesty on EVERY run)',
+            emptyText.includes('least-squares slope, NOT the operative clamped multiplier') &&
+            emptyText.includes('NOT GRADEABLE from this feed') &&
+            emptyText.includes('in-flight-over-ceiling: 0 flagged') &&
+            emptyText.includes('== anomaly footer (named checks) ==') &&
+            emptyText.includes('recorder health'))
 
         return checks
     } finally {
