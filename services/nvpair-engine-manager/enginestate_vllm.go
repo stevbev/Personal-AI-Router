@@ -167,10 +167,14 @@ func (e *Executor) readVLLMCapacity(ctx context.Context, engine string, port int
 // series must match: vLLM is one model per process, and a percentage never
 // sums the way a count does, so scanGauge's every-series-counts rule would
 // invent a figure no single worker stated. No match, more than one match, or
-// a fraction outside [0, 1] states nothing: found=false, which keeps the
-// counter nil rather than zero — the same hostility to not-a-percentage
-// figures statedContext states for context lengths. A stated 0.0 is a fact
-// and reports found=true.
+// a sample that is not a fraction in [0, 1] states nothing: found=false,
+// which keeps the counter nil rather than zero — the same hostility to
+// not-a-percentage figures statedContext states for context lengths. The
+// range test is stated positively (value >= 0 && value <= 1) because the
+// Prometheus format explicitly allows NaN samples: NaN fails every
+// comparison, so the positive form rejects it by construction, while an
+// exclusion-form guard (value < 0 || value > 1) states it. A stated 0.0 is
+// a fact and reports found=true.
 func scanKVCachePct(body []byte) (pct int, found bool) {
 	var value float64
 	matches := 0
@@ -197,7 +201,7 @@ func scanKVCachePct(body []byte) (pct int, found bool) {
 		matches++
 		value = parsed
 	}
-	if matches != 1 || value < 0 || value > 1 {
+	if matches != 1 || !(value >= 0 && value <= 1) {
 		return 0, false
 	}
 	return int(math.Round(value * 100)), true

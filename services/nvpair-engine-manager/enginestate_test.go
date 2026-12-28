@@ -897,9 +897,11 @@ func TestReadVLLMCapacity_StatesEngineStateAndKVCachePct(t *testing.T) {
 
 // The KV figure is the only fact that goes unknown when the gauge does not
 // state it honestly: a stated zero is a fact, a fraction outside [0, 1] is
-// corruption, several labelled series are ambiguous (a percentage never sums
-// the way a count does), and an unreadable /metrics states nothing. In every
-// case the row and the ON fact stand.
+// corruption, a NaN or infinite sample is not a fraction at all (the
+// Prometheus format explicitly allows NaN, and ParseFloat accepts it),
+// several labelled series are ambiguous (a percentage never sums the way a
+// count does), and an unreadable /metrics states nothing. In every case the
+// row and the ON fact stand.
 func TestReadVLLMCapacity_KeepsKVCachePctUnknownUnlessTheGaugeStates(t *testing.T) {
 	const inventory = `{"object":"list","data":[{"id":"svc/qwen","object":"model"}]}`
 	metricsWith := func(value string) map[string]capacityRoute {
@@ -936,6 +938,46 @@ func TestReadVLLMCapacity_KeepsKVCachePctUnknownUnlessTheGaugeStates(t *testing.
 		sample, err := ex.readEngineCapacity(context.Background(), "vllm", 8000, false)
 		require.NoError(t, err)
 		requireUnknown(t, "KVCachePct (-0.2 is not a percentage of anything)", sample.Models["svc/qwen"].KVCachePct)
+	})
+
+	// The Prometheus format explicitly allows NaN and infinite samples, and
+	// ParseFloat accepts them, so they reach the guard as real values. NaN
+	// fails every comparison and int(NaN) is implementation-defined, so a
+	// guard that only excludes out-of-range figures would state garbage.
+	t.Run("a NaN sample states nothing", func(t *testing.T) {
+		ex := llamaTestExecutor(t, "vllm")
+		markRunning(t, ex, "vllm", nil)
+		ex.client = capacityTransport(t, metricsWith("NaN"), nil)
+		sample, err := ex.readEngineCapacity(context.Background(), "vllm", 8000, false)
+		require.NoError(t, err)
+		requireUnknown(t, "KVCachePct (NaN is not a fraction; stating it would state int(NaN))", sample.Models["svc/qwen"].KVCachePct)
+	})
+
+	t.Run("a positive-infinite sample states nothing", func(t *testing.T) {
+		ex := llamaTestExecutor(t, "vllm")
+		markRunning(t, ex, "vllm", nil)
+		ex.client = capacityTransport(t, metricsWith("+Inf"), nil)
+		sample, err := ex.readEngineCapacity(context.Background(), "vllm", 8000, false)
+		require.NoError(t, err)
+		requireUnknown(t, "KVCachePct (+Inf is not a percentage of anything)", sample.Models["svc/qwen"].KVCachePct)
+	})
+
+	t.Run("a negative-infinite sample states nothing", func(t *testing.T) {
+		ex := llamaTestExecutor(t, "vllm")
+		markRunning(t, ex, "vllm", nil)
+		ex.client = capacityTransport(t, metricsWith("-Inf"), nil)
+		sample, err := ex.readEngineCapacity(context.Background(), "vllm", 8000, false)
+		require.NoError(t, err)
+		requireUnknown(t, "KVCachePct (-Inf is not a percentage of anything)", sample.Models["svc/qwen"].KVCachePct)
+	})
+
+	t.Run("an unparseable sample states nothing", func(t *testing.T) {
+		ex := llamaTestExecutor(t, "vllm")
+		markRunning(t, ex, "vllm", nil)
+		ex.client = capacityTransport(t, metricsWith("not-a-number"), nil)
+		sample, err := ex.readEngineCapacity(context.Background(), "vllm", 8000, false)
+		require.NoError(t, err)
+		requireUnknown(t, "KVCachePct (a sample that does not parse is not a percentage)", sample.Models["svc/qwen"].KVCachePct)
 	})
 
 	t.Run("several labelled series are ambiguous, not summed", func(t *testing.T) {
