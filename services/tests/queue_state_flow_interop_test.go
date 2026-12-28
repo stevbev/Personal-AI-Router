@@ -143,6 +143,22 @@ func TestProxy_QueueStateOfADrivenBurstReachesTheScheduler(t *testing.T) {
 		finalZero  bool
 		collector  = time.After(15 * time.Second)
 	)
+	// statementDump renders each collected statement's seq, in-flight count,
+	// and wait EMA as readable text. The collector timeout below is the real
+	// "a folded wait never reached the wire" failure path — the loop's stop
+	// condition only fires once a wait HAS been stated — so a timeout reports
+	// with these values instead of raw pointers.
+	statementDump := func() string {
+		var lines []string
+		for _, state := range states {
+			wait := "nil"
+			if state.WaitEmaMs != nil {
+				wait = fmt.Sprintf("%.1f", *state.WaitEmaMs)
+			}
+			lines = append(lines, fmt.Sprintf("seq=%d inFlight=%d waitEmaMs=%s", state.Seq, state.InFlightPair, wait))
+		}
+		return strings.Join(lines, "; ")
+	}
 	for !finalZero {
 		select {
 		case msg, ok := <-proxyMsgs:
@@ -188,7 +204,7 @@ func TestProxy_QueueStateOfADrivenBurstReachesTheScheduler(t *testing.T) {
 				spawn()
 			}
 		case <-collector:
-			require.FailNow(t, "no final zero arrived within the window", "states so far: %+v", states)
+			require.FailNow(t, "no final zero arrived within the window", "states so far: %s", statementDump())
 		}
 	}
 	wg.Wait()
@@ -216,30 +232,15 @@ func TestProxy_QueueStateOfADrivenBurstReachesTheScheduler(t *testing.T) {
 
 	// The final statement before the zero: two joiners paid real admission
 	// waits against a ceiling of 1, so the wait EMA they folded is stated and
-	// positive on at least the later statements.
-	var sawWait bool
+	// positive on at least the later statements. A burst that folded no wait
+	// cannot reach here — the collect loop stops only once a wait is stated,
+	// and the collector timeout above is that failure path.
 	for _, state := range states {
 		if state.WaitEmaMs != nil {
 			require.Positive(t, *state.WaitEmaMs,
 				"the ceiling made joiners wait at slotWaitPollInterval resolution, so the EMA is measured, not zero")
-			sawWait = true
 		}
 	}
-	// A failure here self-reports its signature — every statement's seq,
-	// in-flight count, and wait EMA — so a future flake needs no debug
-	// session to tell "nobody waited" from "the wait never reached the wire".
-	statementDump := func() string {
-		var lines []string
-		for _, state := range states {
-			wait := "nil"
-			if state.WaitEmaMs != nil {
-				wait = fmt.Sprintf("%.1f", *state.WaitEmaMs)
-			}
-			lines = append(lines, fmt.Sprintf("seq=%d inFlight=%d waitEmaMs=%s", state.Seq, state.InFlightPair, wait))
-		}
-		return strings.Join(lines, "; ")
-	}
-	assert.True(t, sawWait, "a burst against a ceiling of 1 folded no measured wait at all; statements: %s", statementDump())
 
 	// The scheduler, fed only through the relay-shaped frames above, now
 	// believes the queue: stated zero present (not absent), ceiling carried,

@@ -251,7 +251,12 @@ over), plus a 5 s heartbeat re-stating every live pair so the consumer's
 freshness window (ruling P-B11: heartbeat + two missed beats) never lapses on
 busy traffic. A drained pair emits exactly one final zero count and then goes
 quiet — that stated zero is how the scheduler learns the queue emptied, and
-its expiry is how the scheduler learns the proxy itself went silent.
+its expiry is how the scheduler learns the proxy itself went silent. Known
+limitation (R2A-22): on an already-drained pair an edge that opens and closes
+within one throttle floor (e.g. a wait folded just after the booked final
+zero) has no carrier until the next dispatch restates the live state — the
+drain's silence is contractual and no statement is ever false; only
+restatement timing is affected.
 
 Privacy: the payload is counts, one optional number, and the keying tuple.
 Nothing a request contained can ride it. Emission never perturbs a request:
