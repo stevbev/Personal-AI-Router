@@ -1317,3 +1317,295 @@ point (drive 1 VOID, drive 2 VOID, drive 3 engaged-but-inaccurate, drive 4
 wait-envelope-wrong, drive 5 expected-joiner-still-mispriced-under-batched-
 release), so per the debugging discipline: STOP. The requester's re-disposition is
 required before any further drive. Block two stays stopped.
+
+---
+
+## Checkpoint 2 re-run record (drive 6)
+
+Dated 2026-12-27/28, build `ca0776ab` (task 17/18: queue-truth wire; the admission
+wait prices from DEPLOYED proxy queue state). Full evidence, per-row traces, and
+the gate ledger are in the task-10 report §14; this record is the append-only
+summary the plan carries.
+
+### Setup (evidence in the report §14.2)
+
+The drive-5 broker (6510) was dead at drive start (machine up three days, no
+reboot; all engines down). Rebuilt at `ca0776ab` (fingerprint `2ed2f45d6d00…`,
+13 binaries); `cli-bin` backed up to `cli-bin-pre-cp2drive6` (14 files) and
+`broker-out7` to `broker-out7.pre-drive6` before the swap. New broker (95695,
+wrapper 95692) via the `tail -f -n +1 broker-in |` bridge, cwd `desktop/cli-bin`,
+stdout → broker-out7, stderr → broker-err10 (new drop-log generation). Verified:
+exactly ONE broker, 10/10 workers, engines children of the NEW engine-manager
+(llama 95706 + model server 96524, ollama 95707 + its runner 98176, vllm 95775
+max-num-seqs 32), 4/4 facades 200, scheduler answers the FIFO. Capacity surfaces:
+llamacpp `slotsTotal 4` ENGINE-STATED (after model load + sweep catch-up), vllm
+`32` operator-declared, ollama ceiling STRUCTURALLY NIL (wire gap below). Passes:
+filler1 (engagement proof) 05:57:59–05:59:24 UTC, then filler2 + graded
+back-to-back 06:03:45–06:05:07 / 06:05:07–06:06:26 UTC, aligned so the hourly
+soak tick catches fresh samples; BOTH samplers live across passes (capacity-
+sampler5 + the new 500 ms queue-sampler6 over `scheduler:get-status`). The
+06:07:04 UTC tick captured fresh USABLE surfaces for all three engines, matching
+the grader's reconstruction exactly (llamacpp [24,15,0,17,0] solo 269.67,
+ollama [24,30,0,24,12] solo 305.28, vllm [24,18,0,12,7] solo 120.04).
+
+### The grader mirror (commit + arm count)
+
+`mirror6.mjs` is an exact port of `predictedSecondsLocked` +
+`expectedJoinerWaitFactor` @ `ca0776ab`: the `freeSlots` param is GONE, the wait
+reads a queue statement (`{inFlightPair, ceiling}`), the divisor is the TOTAL-slot
+ceiling, `q = max(0, InFlightPair − Ceiling)`, `factor = 1 + mean(⌈p/Ceiling⌉−1)`
+over the N = q+1 joiners, nil/below-one ceiling = no statement (guard INSIDE the
+factor), staleness composes last. Validated against the estimator's own fixture
+arms at this commit — **1,822 arms PASS (exit 0; re-run this session)**: unit pins
+(wave quanta 9.3333/11.400/13.680/15.200/17.3714, boundary 6.700 ×2,
+unstated/statedZero/stale 7.600, no-double-count 26.600, non-positive-ceiling +
+factor guards, degradation ×4, gated ×6, spec 6.200 + staleness, gentle clamp ×8),
+the drive-4 replay oracle (read-back slopes 0.1611/0.0634/0.2429, per-level means,
+combined pins 0.01978/−0.07594/0.00227, exec fidelity, llama c4 byte-identical,
+vllm never-fires), the drive-5 replay columns (anchors 1.518/1.031/3.938625;
+A/B/C: llama 2.4168/0.1389/−0.0889, ollama −0.4788/0.3029/+0.1912, vllm 0/0/0),
+and the envelope sweep (nil/0/−1 × I 0..48 = 147 invariants; C 1..32 × I 0..48 =
+1,536; the 8 exact rationals incl. **f(8,2) = 16/7 — the ollama-c8 proof arm**
+and f(3,2) = 1, the q=1 watch boundary). The Go suite is green at `ca0776ab`.
+The driver's embedded old-linear `predicted` column is ignored and that ignore is
+disclosed.
+
+### The method: per-request QUEUE-STATE pricing
+
+Every graded row is priced at the `inFlightPair`/`ceiling` of the nearest
+queueStates sample AT-OR-BEFORE its ranking (dispatch) time — the 500 ms
+queue-sampler6's rows, correlated by request id over the broker FIFO. The
+scheduler's queue store holds stated rows for `queueStateFreshness` = 15 s
+(P-B11), so a sub-second-old sample IS the store row the scheduler read at
+ranking time. Queue depth is NEVER reconstructed from walls. `freeSlots` is gone
+from the pricing path (mirror6 signature; fixture-pinned) — drive-5's F=0-collapse
+and F=1-misfire mechanisms no longer exist in code. `expectedConcurrency` (c−1)
+drives ONLY the decode contention curve (R2A-10 untouched); the wait reads the
+queue statement alone. `promptEst` = engine-stated promptTokens, `cacheEst` = 0,
+`outputEst` = 256. Error = (predicted − actual)/actual; actual = wallMs/1000.
+Data quality: 0 rows priced without a preceding statement; sample gaps 253–934 ms
+— ZERO notes at the surface's declared 1000 ms interval; 32/36 rows exceed the
+sampler's 500 ms poll interval, explained by the sampler's own RPC round-trip (row
+ts = request-write time; data = response time) — no missed-poll evidence (0 rpc
+failures; seq monotone across polls; 'empty' markers only between bursts).
+`waitEmaMs` is recorded for the engagement diagnostic ONLY and never prices
+(R2A-24: one canonical source, the formula).
+
+### Before → after, across all six drives (per engine: mean AND p50 per level)
+
+Error = (predicted − actual)/actual. Drives 1–2 are VOID (no engagement surface;
+raw records deleted — per-level unrecoverable, only the combined p50 as recorded,
+in fractions). Drive 3 = old-linear @ frozen-midpoint. Drive 4 = R2A-16 wait @
+rest-capacity F. Drive 5 = R2A-20 expected-joiner @ per-request occupancy state.
+Drive 6 = R2A-23 expected-joiner @ per-request DEPLOYED QUEUE STATE.
+
+llama.cpp:
+
+| drive | c4 mean | c4 p50 | c8 mean | c8 p50 | combined mean | combined p50 |
+|---|---|---|---|---|---|---|
+| 1 (VOID) | n/a | n/a | n/a | n/a | n/a | −0.308 |
+| 2 (VOID) | n/a | n/a | n/a | n/a | n/a | −0.285 |
+| 3 | −7.19% | −6.50% | +1.43% | +36.10% | −2.88% | −6.50% |
+| 4 | −1.30% | −0.74% | +186.17% | +298.68% | +92.44% | +66.18% |
+| 5 | +18.45% | +44.71% | +221.69% | +235.23% | +120.07% | +104.18% |
+| **6** | **−15.14% (n=4)** | **−2.77%** | **UNGRADEABLE (8× 429 pre-dispatch)** | **—** | **−15.14% (n=4)** | **−2.77%** |
+
+ollama:
+
+| drive | c4 mean | c4 p50 | c8 mean | c8 p50 | combined mean | combined p50 |
+|---|---|---|---|---|---|---|
+| 1 (VOID) | n/a | n/a | n/a | n/a | n/a | −0.528 |
+| 2 (VOID) | n/a | n/a | n/a | n/a | n/a | −0.522 |
+| 3 | −43.01% | −52.60% | −40.96% | −43.40% | −41.99% | −52.60% |
+| 4 | +23.44% | +3.18% | +218.89% | +205.92% | +121.16% | +90.72% |
+| 5 | −8.91% | −16.80% | −40.66% | −43.03% | −24.79% | −43.03% |
+| **6** | **−34.41%** | **−46.32%** | **−45.19%** | **−47.41%** | **−39.80%** | **−47.03%** |
+
+vLLM:
+
+| drive | c4 mean | c4 p50 | c8 mean | c8 p50 | combined mean | combined p50 |
+|---|---|---|---|---|---|---|
+| 1 (VOID) | n/a | n/a | n/a | n/a | n/a | −0.361 |
+| 2 (VOID) | n/a | n/a | n/a | n/a | n/a | −0.365 |
+| 3 | −3.25% | −1.90% | +43.20% | +43.20% | +19.97% | +43.20% |
+| 4 | +0.78% | +0.86% | −0.38% | −0.38% | +0.20% | +0.58% |
+| 5 | −3.37% | −2.90% | −6.33% | −6.33% | −4.85% | −3.93% |
+| **6** | **−0.27%** | **−0.11%** | **−0.27%** | **−0.27%** | **−0.27%** | **−0.27%** |
+
+### The graded metrics, with verdicts (R2A-20)
+
+**PRIMARY — per-engine combined c≥4 MEAN within ±25%, zero unknowns:**
+
+| engine | combined mean | combined p50 | unknowns | verdict |
+|---|---|---|---|---|
+| llama.cpp | −15.14% (n=4) | −2.77% | 0 | **UNGRADEABLE at c8** — all 8 c8 requests answered 429 pre-dispatch; the n=4 is c4 wave-1 only, survivor-biased; the gate's quantity (c4+c8) was not faithfully measured |
+| ollama | −39.80% | −47.03% | 0 | **FAIL** |
+| vLLM | −0.27% | −0.27% | 0 | **PASS** |
+
+**Per-level escalation check (stated either way):** TWO per-level means fall
+outside ±25% and are recorded for the requester — **ollama c4 (−34.41%)** and
+**ollama c8 (−45.19%)**. llama c4 (−15.14%, n=4) and both vLLM levels (−0.27%)
+are within. llama c8 has no level mean (no rows — the level produced no
+dispatchable requests).
+
+**Gate-scope ratification facts (both carried, per the drive instruction):**
+(1) R2A-20's letter says "per engine per level at c≥4"; the shipped oracle
+(`drive4_replay_test.go`/`observations_test.go`) and the drive instructions grade
+the per-engine COMBINED mean — a disclosed deviation, PENDING requester
+ratification at this record. (2) Per-level means are recorded (mean AND p50 per
+level, printed above); ANY per-level mean outside ±25% is printed as an
+ESCALATION line — stated either way, transparency, not a pass, not a hide.
+
+**Attribution correction (verified before carrying):** the task text's
+"+221.69 ollama c8" is a MISLABEL — +221.69% is drive-5 LIVE **llama.cpp** c8
+(the F=1 misfire); drive-5 live ollama c8 was −40.66% (the F=0 collapse). The
+verified fixture facts: drive-4 occupancy ollama c8 +32.9% re-derives to
+**+21.55%** under queue truth (`drive4_replay_test.go:317-318`); drive-5 replay
+column C (new shape @ queue truth): llama c8 **−8.89%** (ceiling 4), ollama c8
+**+19.12%** (ceiling 2), vllm 0 (`drive5_replay_test.go:120-134`). The mislabeled
+pairing is flagged, not propagated.
+
+### Engagement: the factor could not fire — the mechanisms are mutually exclusive
+
+The requirement: the expected-joiner factor must fire FROM QUEUE TRUTH with
+observable values; ollama c8 should apply the ~16/7 ≈ 2.29 class factor (q=6,
+C=2); drive-5's F=0-collapses-to-1 case must be visibly impossible; per-row
+factors cited from queueStates rows + decision traces at commit time.
+
+**Result: the factor fired on 0 of 36 priced rows.** Per-row citations (IFL,
+ceiling, q, factor, trigger, wait, EMA) are in `grade6-final.txt`; the scheduler
+logs only priority ordering, so the decision trace is the grader-side mirror6
+reconstruction (disclosed). The structural finding, with code citations:
+
+- **Mechanism 1 — admission control caps the ledger at the ceiling.**
+  `awaitSlotFor` (proxy.go:1947-1978) DROPS a request's own claim during the
+  admission wait and retakes it after ("counting a request's own reservation
+  would deadlock a ceiling-1 owner against itself"). Waiting requests are
+  invisible to the ledger, so `inFlightPair ≤ Ceiling` structurally → q = 0 →
+  factor 1 on every stated-ceiling engine. The real wait exists and is measured:
+  llamacpp filler1-c8 carried `waitEmaMs 1501 ms` (seq 34) with walls to 3458 ms
+  vs c4 max 1741 ms — invisible to the priced input.
+- **Mechanism 2 — backpressure rejects deep-queue requests before they queue.**
+  The engine-stated `SlotsTotal` is DOUBLE-DUTY: it feeds both the queue ceiling
+  and `nodeKnownFull` (proxy.go), which answers 429 BEFORE attempt 1 when a
+  fresh record states `SlotsInUse ≥ SlotsTotal`. This drive it rejected every
+  deep-queue request in the graded pass — llamacpp c4 wave-2 ×4 (23:05:25.028)
+  and c8 ×8 (23:05:25.540) — plus fill2-c8 ×8 (23:04:06.440-442): 20 rejections,
+  all via the single-owner path (ZERO saturated-frame emissions in the log).
+  Requests rejected pre-dispatch never join the queue — the very surface the
+  wait prices is destroyed by the ceiling that enables it. filler1's identical
+  levels passed (a timing race in capacity-record freshness at burst arrival —
+  not fully derived, disclosed).
+- **Mechanism 3 — the ollama ceiling is structurally nil on the live wire.**
+  The engine-manager's ollama reader states no engine-level counters
+  (`enginestate_ollama.go:86-88, 352-354`: "InFlightEngine and every engine-
+  level counter stay nil … a figure the engine did not state would be PAIR's
+  number, not the engine's"); `freshSlotCeiling` reads engine-level SlotsTotal
+  ONLY; the scheduler's `applyQueueStateAt` stores what the proxy states and
+  never backfills. So the task's 16/7 expectation is UNREACHABLE live at
+  `ca0776ab`. The ledger premise was CONFIRMED, though: filler1-c8 reached
+  `inFlightPair 8` (05:58:39.258, seq 39) — with no ceiling there is no
+  admission control, so the ledger shows the full burst; f(8,2) = 16/7 ≈ 2.29
+  is pinned in the fixture arms. Only the ceiling statement is missing. Ollama's
+  real waits are engine-internal (np=2 → four waves: walls 1.028/2.056/3.079/
+  4.102 s in the graded c8) — invisible to BOTH the formula (ceiling nil →
+  guard) and the EMA (null on every ollama row: the proxy never admission-waited,
+  stage-1 path).
+- **Mutually exclusive:** stated ceiling ⇒ (admission cap ⇒ q=0) + (backpressure
+  ⇒ 429 pre-queue); nil ceiling ⇒ ledger visible ⇒ guard ⇒ factor 1. On this
+  topology the factor CANNOT fire on any engine. The 16/7 arm is reachable only
+  if a ceiling is stated AND admission control does not cap or reject — neither
+  holds in the deployed code. This is recorded, not tuned away; the reader was
+  not fixed in this drive (out of scope).
+- **Drive-5's F=0-collapses-to-1 case is visibly impossible IN CODE** —
+  `freeSlots` is gone from the pricing path (mirror6 signature; fixture-pinned).
+  The OUTCOME (no wait priced on the deepest load) persists on ollama via the
+  nil-ceiling guard and on llamacpp via 429 + admission cap — new root causes,
+  disclosed, not hidden.
+- vLLM: ceiling 32 stated on 16/16 rows, IFL 1–4 << 32 → q=0 → factor 1 —
+  correct (no queue exists); the R2A-17 clamp is active (multipliers 1.7082 /
+  1.8040). The q=1 shallow-queue watch is NAMED but UNEXERCISED this drive (no
+  q=1 rows occurred: llamacpp q=0, ollama q no-statement, vllm q=0). The
+  EMA-vs-formula disagreement is recorded, not reconciled: llamacpp filler1 EMA
+  1501 ms vs formula 0; ollama EMA null vs walls to 4.10 s.
+
+### SECONDARY (aggregate non-decreasing)
+
+llama 265.1/492.8/512.5/0.0 — DIP at c8 (the 429 level: zero successful
+completions → 0.0 tps; the dip is the rejection, not an engine regression);
+ollama 295.8/497.2/498.2/499.3 (pass); vLLM 120.0/144.6/276.5/523.9 (pass).
+
+### Drops, exclusions, and capacity (observation points)
+
+43 drops in the pass window (llamacpp 14 + vllm 29, all in-flight-disagreement),
+matched one-to-one by completion time ±250 ms, 0 unmatched. 5 pre-drive smoke
+drops (attempt 1-5, "no usage reported", 05:44–05:49 UTC) EXCLUDED by the
+pass-window restriction — the driver was not running outside the window; ids +
+times printed by the grader, disclosed. The 20 llamacpp "errored or truncated"
+exclusions are exactly the 20 429s (fill2-c8 8 + graded-c4 4 + graded-c8 8).
+LM Studio never force-loaded (preflight-only; UNKNOWN rows).
+
+### Honesty ledger
+
+1. Mirror validated BEFORE grading: 1,822 arms @ `ca0776ab`, exit 0 (re-run this
+   session); Go suite green; the driver's old-linear `predicted` column ignored
+   and disclosed.
+2. Pre-drive smoke contamination, two surfaces: (a) the observation store — ~4
+   solo smoke requests folded into bucket-1 before the chain (bounded, same
+   model/engine, <5% shift on the solo anchor; disclosed, not reconciled); (b)
+   the drop log — 5 smoke drops excluded by the pass-window restriction (driver
+   not running outside the window; an unmatched drop INSIDE the window is still
+   FATAL; none occurred).
+3. llama.cpp graded coverage hole: c4 wave-2 (×4) + c8 (×8) answered 429 by
+   deployed backpressure (`nodeKnownFull`) before dispatch. The R2A-20 gate for
+   llama.cpp ran on n=4 (c4 wave-1 only) — survivor-biased, disclosed; the c8
+   level is UNGRADEABLE this drive and the combined figure is NOT presented as a
+   clean pass. filler1's identical levels passed — a capacity-record-freshness
+   race at burst arrival, not fully derived.
+4. The factor fired 0/36 rows — engagement NOT proven. The structural mechanism
+   (admission cap + backpressure rejection + nil ceiling) is recorded with code
+   citations; nothing was tuned to make it fire.
+5. The task's ollama-c8 16/7 expectation: ledger premise CONFIRMED (filler1
+   IFL=8 observed; f(8,2)=16/7 fixture-pinned); ceiling premise FAILED
+   (structural nil — the reader states no engine-level counters). Recorded as a
+   wire gap; the reader was not fixed in this drive (out of scope).
+6. waitEmaMs disagreement recorded, not reconciled (R2A-24): llamacpp filler1
+   EMA 1501 ms vs formula 0; ollama EMA null vs walls to 4.10 s (engine-internal
+   waits invisible to the proxy).
+7. q=1 watch: named, unexercised this drive (no q=1 rows occurred).
+8. Sampler-vs-burst race: ollama graded-c8 rows sampled IFL 0/2/4 mid-ramp — the
+   full burst state was never sampled at-or-before a dispatch; disclosed. (The
+   ceiling is nil regardless, so the factor is 1 either way.)
+9. Data quality: 0 notes at the surface's 1000 ms interval (gaps 253–934 ms);
+   32/36 rows exceed the sampler's 500 ms poll interval, explained by the
+   sampler's RPC round-trip; 0 rpc failures; 0 rows without a preceding
+   statement.
+10. Broker recovery context: the drive-5 broker was dead at drive start (machine
+    up three days); rebuilt + reswapped at `ca0776ab` with backups taken; ONE
+    broker, 10/10 workers, engines managed children of the new engine-manager,
+    4/4 facades 200.
+11. The 429 mechanism is deployed behavior, disclosed as a FINDING — not a
+    grader artifact; the 429'd requests carry no observations (they never
+    dispatched), so the surfaces are unaffected.
+12. No prompt or response content in any record — counts, timings, ids only.
+13. Throwaway T9 tools (mirror6, fixture-check6, queue-sampler6, grade6,
+    drive6-chain) — not shipped.
+14. The 06:07:04 UTC soak tick independently corroborates the reconstructed
+    surfaces: fresh, usable, all three engines, values matching the grader's
+    status-end readout exactly.
+
+### Disposition
+
+Checkpoint 2 is NOT passed. The queue-truth wait (R2A-23) could not engage on
+this topology: the factor fired on 0 of 36 rows, because a stated ceiling arms
+admission control (ledger capped → q=0) and backpressure (deep-queue requests
+429'd pre-dispatch — llama.cpp's entire graded c8 level), while the one engine
+whose ledger shows the full burst (ollama) states no ceiling at all (guard →
+factor 1) and its engine-internal waits (−45.19% c8) go unpriced. vLLM passes
+(−0.27%) on execution-only pricing — correct, since no queue exists at 32 slots.
+This is the sixth data point (drive 1 VOID, drive 2 VOID, drive 3
+engaged-but-inaccurate, drive 4 wait-envelope-wrong, drive 5
+expected-joiner-still-mispriced-under-batched-release, drive 6
+queue-truth-wait-structurally-cannot-fire-under-admission-control), so per the
+debugging discipline: STOP. The requester's re-disposition is required before
+any further drive. Block two stays stopped.
