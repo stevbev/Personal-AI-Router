@@ -14,7 +14,8 @@ import (
 	"nvpair-shared/schedulerwire"
 )
 
-// Drive-4 replay fixture (task 15, ruling R2A-19; re-specced for R2A-20).
+// Drive-4 replay fixture (task 15, ruling R2A-19; re-specced for R2A-20;
+// re-sourced onto proxy queue truth for R2A-23, task 18).
 //
 // Checkpoint 2 drive 4 graded the R2A-16 admission wait and localized its
 // failure to one term at one load state: every overflow row was priced at
@@ -30,6 +31,14 @@ import (
 // the wave arms' per-row p50 errors — so the acceptance gate is now the
 // per-engine MEAN relative error within ±25%, with p50 and per-level
 // statistics recorded as documented spread, never gates.
+//
+// R2A-23 (task 18) re-sourced the wait's inputs: the occupancy-derived
+// freeSlots feed is retired, and the level's queue truth is now stated the
+// way the proxies state it — the dispatch ledger InFlightPair = c (the
+// wave-membership derivation below) against the engine's stated Ceiling,
+// with the release divisor the TOTAL-slot rate. The execution still prices
+// at expectedConcurrency I = c−1 (R2A-10 untouched); the mean-error gates
+// are unchanged.
 //
 // Reconstruction disclosures — the drive's raw NDJSON is a throwaway and is
 // not in the repository, so the fixture is rebuilt from the report's stated
@@ -54,8 +63,12 @@ import (
 //     deepest decode), and 1.0605 s is not reachable. The p50 grade moves
 //     from +205.92% to +205.77% (0.15 pp), inside the replay tolerance.
 //
-// Grading convention (§12.2, verbatim): expectedConcurrency I = c−1;
-// freeSlots = stated capacity at rest {llamacpp 4, ollama 2, vllm 32};
+// Grading convention (§12.2, verbatim where R2A-23 leaves it standing):
+// expectedConcurrency I = c−1 (the execution's contention input); the wait's
+// queue truth is the dispatch ledger InFlightPair = c against the stated
+// Ceiling {llamacpp 4, ollama 2, vllm 32} — the same three numbers the old
+// convention read as rest capacity, now as the proxy's stated total-slot
+// ceiling, with the ledger counting the full burst rather than its peers;
 // promptEst = engine-stated prompt tokens; cacheEst = 0; outputEst = 256;
 // error = (predicted−actual)/actual; p50 = sorted[floor(0.5n)], 0-indexed.
 
@@ -124,26 +137,44 @@ func storeDrive4Surface(t *testing.T, m *Manager, spec drive4Surface, seenAt tim
 	}
 }
 
-// priceRows prices every replayed row at the level's dispatch state
-// (expectedConcurrency I, stated free slots F). Drive-4 graded a flat price
-// per level: all rows of a level share one dispatch state.
-func priceRows(t *testing.T, m *Manager, spec drive4Surface, inFlight, freeSlots int, now time.Time) []float64 {
+// storeQueueTruth folds the level's dispatch-state proxy queue statement: the
+// ledger count InFlightPair = c for the full burst against the engine's stated
+// Ceiling. The ledger reading is the wave-membership derivation: the ladder's
+// c simultaneous requests occupy positions 1..c of the pair's dispatch ledger —
+// ollama c8's four waves of two and llama c8's two waves of four reproduce
+// their measured waits (0/1/2/3τ and 0/1τ) under that ledger exactly, and the
+// task-18 report prices both conventions against the recorded walls.
+func storeQueueTruth(t *testing.T, m *Manager, spec drive4Surface, inFlightPair, ceiling int, now time.Time) {
 	t.Helper()
-	stated := freeSlots
+	require.True(t, m.applyQueueStateAt(schedulerwire.QueueState{
+		Engine: spec.engine, Model: spec.model, HostUUID: spec.host,
+		InFlightPair: inFlightPair, Ceiling: &ceiling, Seq: 1,
+		EmittedAtUnixMs: now.UnixMilli(),
+	}, now), "store the level's queue truth")
+}
+
+// priceRows prices every replayed row at the level's dispatch state: the
+// execution prices at expectedConcurrency I (the peers in flight, R2A-10's
+// untouched input) and the wait prices from the queue truth stored for the
+// key. Drive-4 graded a flat price per level: all rows of a level share one
+// dispatch state.
+func priceRows(t *testing.T, m *Manager, spec drive4Surface, expectedConcurrency int, now time.Time) []float64 {
+	t.Helper()
 	prices := make([]float64, 8)
 	for i := range prices {
-		secs, ok := m.predictedSecondsAt(spec.engine, spec.model, spec.host, inFlight, &stated, drive4PromptEst, 0, drive4OutputEst, now)
+		secs, ok := m.predictedSecondsAt(spec.engine, spec.model, spec.host, expectedConcurrency, drive4PromptEst, 0, drive4OutputEst, now)
 		require.True(t, ok, "the replay surface prices every row")
 		prices[i] = secs
 	}
 	return prices
 }
 
-// execOnlySeconds is the no-wait price: the execution term alone, read with
-// unstated slots (the wait term never fires on a nil statement).
-func execOnlySeconds(t *testing.T, m *Manager, spec drive4Surface, inFlight int, now time.Time) float64 {
+// execOnlySeconds is the no-wait price: the execution term alone, read from a
+// manager with no queue statement stored (the wait term never fires on the
+// absence of a statement — R2A-25).
+func execOnlySeconds(t *testing.T, m *Manager, spec drive4Surface, expectedConcurrency int, now time.Time) float64 {
 	t.Helper()
-	secs, ok := m.predictedSecondsAt(spec.engine, spec.model, spec.host, inFlight, nil, drive4PromptEst, 0, drive4OutputEst, now)
+	secs, ok := m.predictedSecondsAt(spec.engine, spec.model, spec.host, expectedConcurrency, drive4PromptEst, 0, drive4OutputEst, now)
 	require.True(t, ok)
 	return secs
 }
@@ -165,14 +196,6 @@ func meanError(errs []float64) float64 {
 		sum += e
 	}
 	return sum / float64(len(errs))
-}
-
-// p50Error is the median per-row error, sorted, indexed at floor(0.5n) 0-based.
-// R2A-20 RECORDS it as documented spread; it never gates an expected-value model.
-func p50Error(prices, walls []float64) float64 {
-	errs := rowErrors(prices, walls)
-	slices.Sort(errs)
-	return errs[len(errs)/2]
 }
 
 // The recorded walls, in seconds. Drive-4 states ollama c8 and llama c8
@@ -218,59 +241,19 @@ var (
 // Drive-4's reported grades under the OLD model (task-10-report §12.5):
 // ollama c4 +3.18% and c8 +205.92%, llamacpp c4 −0.74% and c8 +298.68%,
 // vLLM c4 +0.86%, c8 −0.38%, combined +0.58% — all per-row p50s. The two
-// c8 grades are the impossible bar: task 15 proved no expected-value shape
+// c8 grades were the impossible bar: task 15 proved no expected-value shape
 // reproduces the wave arms' p50 errors (STOP-AND-REPORT record), so R2A-20
-// retired the p50 gate. The acceptance oracle now grades each engine's
-// combined c≥4 MEAN relative error within ±25% and records the p50s as
-// spread (TestPredictedSeconds_Drive4ReplayGradesOnMeanError).
-//
-// The k=0 llama c4 grade is the one arm the shipped shape still reproduces
-// exactly — the evidence test pins it — so it survives as a constant.
-const drive4LlamaC4P50 = -0.74 // % p50 at k=0, the unchanged arm's grade
+// retired the p50 gate. The acceptance oracle grades each engine's combined
+// c≥4 MEAN relative error within ±25% and records the p50s as spread
+// (TestPredictedSeconds_Drive4ReplayGradesOnMeanError). Task 18 retired the
+// STOP-evidence tests that pinned the old shape's arm-by-arm grades: they
+// pinned numbers the occupancy feed produced, and R2A-23 removed that feed —
+// the record lives in task-15-report and the plan doc, not in live tests.
 
 // expectedJoinerWaitFactor is no longer a test-local helper: R2A-20 ships the
-// shape this fixture derived into observations.go, and the replay and evidence
-// tests below call the production function directly — single-sourced, with no
-// test-local copy left to drift from it.
-
-// queuedJoinerWaitFactor is the queue-relative alternative: the joiner
-// arrives after the I peers and queues behind the q = I−F already queued,
-// its queue position unknown and uniform over {1..q+1}.
-func queuedJoinerWaitFactor(inFlight, freeSlots int) float64 {
-	if inFlight <= freeSlots {
-		return 1
-	}
-	queued := inFlight - freeSlots
-	waitQuanta := 0
-	for p := 1; p <= queued+1; p++ {
-		waitQuanta += (p+freeSlots-1)/freeSlots - 1
-	}
-	return 1 + float64(waitQuanta)/float64(queued+1)
-}
-
-// lastPositionWaitFactor is strict FIFO: the joiner is last of the N
-// competitors — the deepest position the wire state allows.
-func lastPositionWaitFactor(inFlight, freeSlots int) float64 {
-	if inFlight <= freeSlots {
-		return 1
-	}
-	return float64((inFlight + 1 + freeSlots - 1) / freeSlots) // ⌈(I+1)/F⌉ = 1 + (waves−1)
-}
-
-// upperMedianWaitFactor prices the UPPER-median joiner of the N-uniform wait
-// distribution (the "median joiner" reading, upper convention).
-func upperMedianWaitFactor(inFlight, freeSlots int) float64 {
-	if inFlight <= freeSlots {
-		return 1
-	}
-	competitors := inFlight + 1
-	waits := make([]int, competitors)
-	for p := 1; p <= competitors; p++ {
-		waits[p-1] = (p+freeSlots-1)/freeSlots - 1
-	}
-	slices.Sort(waits)
-	return 1 + float64(waits[competitors/2])
-}
+// shape this fixture derived into observations.go, and the replay tests below
+// call the production function directly — single-sourced, with no test-local
+// copy left to drift from it.
 
 // TestPredictedSeconds_Drive4ReplaySurfaceReadsBackTheGradedFit pins the
 // fixture's fidelity to drive-4's fitted surfaces: the bucket counts fold to
@@ -316,58 +299,69 @@ func TestPredictedSeconds_Drive4ReplaySurfaceReadsBackTheGradedFit(t *testing.T)
 }
 
 // TestPredictedSeconds_Drive4ReplayGradesOnMeanError is R2A-20's acceptance
-// oracle for the drive-4 replay fixture. The per-row p50 bar is retired for
-// expected-value models: the PRIMARY grading statistic is the MEAN relative
-// error, mean((predicted−actual)/actual), within ±25%, and p50/median and
-// per-wave quantiles are RECORDED as documented spread — never gates. This
-// is a weaker ongoing fixture-integrity check than the p50 reproduction it
-// replaces: the old oracle pinned drive-4's exact reported grades, while a
-// ±25% band around the mean would let the fixture drift within it unnoticed.
+// oracle for the drive-4 replay fixture, re-sourced onto proxy queue truth by
+// R2A-23 (task 18). The per-row p50 bar is retired for expected-value models:
+// the PRIMARY grading statistic is the MEAN relative error,
+// mean((predicted−actual)/actual), within ±25%, and p50/median and per-wave
+// quantiles are RECORDED as documented spread — never gates. This is a weaker
+// ongoing fixture-integrity check than the p50 reproduction it replaces: the
+// old oracle pinned drive-4's exact reported grades, while a ±25% band around
+// the mean would let the fixture drift within it unnoticed — so the
+// re-derived means are additionally pinned to the task-18 derivation below.
 //
 // Grading scope is a DISCLOSED DEVIATION from R2A-20's letter, pending
 // requester ratification at the drive-5 record. The ruling says "per engine
-// per level at c≥4"; this gate grades the engine's COMBINED c≥4 rows instead,
-// because the literal per-level reading would pin ollama c8's +32.9% level
-// mean — a structurally artifact-laden number from drive-4's static-capacity
-// grading state (task-15-report §"Task 16" §2). The combined scope is also
-// drive 4's own PRIMARY (it graded the 16-row combined, task-10-report
-// §12.5). The level arms below record their mean AND p50 as that spread; the
-// recorded per-level ollama c8 numbers are exactly why the bar moved: its p50
-// row waited 1τ against the 1.5τ expectation (p50 +27.4%) and its per-level
-// mean sits at +32.9%, while the engine's combined mean (+12.8%) — the
-// statistic this gate checks — does not.
+// per level at c≥4"; this gate grades the engine's COMBINED c≥4 rows instead —
+// drive 4's own PRIMARY (it graded the 16-row combined, task-10-report §12.5).
+// The re-sourcing does not move the scope: the per-level numbers moved inside
+// the band (ollama c8's +32.9% level mean — the deviation's original motive
+// under the occupancy feed — re-derives to +21.55% under the queue truth), but
+// the combined scope is the shipped R2A-20 oracle and stays.
+//
+// The level's queue truth is the wave-membership derivation: the dispatch
+// ledger states InFlightPair = c for the full burst against the engine's
+// stated Ceiling, with the release divisor the TOTAL-slot rate. The execution
+// still prices at expectedConcurrency I = c−1 (R2A-10 untouched).
 func TestPredictedSeconds_Drive4ReplayGradesOnMeanError(t *testing.T) {
 	base := time.Unix(1_700_000_000, 0)
 	const bar = drive4ArmBar
 
 	// levelErrors prices one replayed level through the production estimator
-	// at the level's dispatch state (expectedConcurrency I, stated free slots
-	// F) and returns the per-row relative errors under the drive-4 convention.
-	levelErrors := func(t *testing.T, spec drive4Surface, inFlight, freeSlots int, walls []float64) []float64 {
+	// at the level's dispatch state (execution at expectedConcurrency I; the
+	// wait from the stored QueueState: ledger InFlightPair against Ceiling)
+	// and returns the per-row relative errors under the drive-4 convention.
+	levelErrors := func(t *testing.T, spec drive4Surface, expectedConcurrency, inFlightPair, ceiling int, walls []float64) []float64 {
 		t.Helper()
 		m := NewManager(NewCodec(nopRW{}), time.Second)
 		storeDrive4Surface(t, m, spec, base)
-		prices := priceRows(t, m, spec, inFlight, freeSlots, base)
+		storeQueueTruth(t, m, spec, inFlightPair, ceiling, base)
+		prices := priceRows(t, m, spec, expectedConcurrency, base)
 		require.Len(t, prices, len(walls), "the replay surface prices every row")
 		return rowErrors(prices, walls)
 	}
 
-	ollamaC4 := levelErrors(t, drive4Ollama, 3, 2, drive4OllamaC4Walls)
-	ollamaC8 := levelErrors(t, drive4Ollama, 7, 2, drive4OllamaC8Walls)
-	llamaC4 := levelErrors(t, drive4Llama, 3, 4, drive4LlamaC4Walls)
-	llamaC8 := levelErrors(t, drive4Llama, 7, 4, drive4LlamaC8Walls)
-	vllmC4 := levelErrors(t, drive4VLLM, 3, 32, drive4VLLMC4Walls)
-	vllmC8 := levelErrors(t, drive4VLLM, 7, 32, drive4VLLMC8Walls)
+	ollamaC4 := levelErrors(t, drive4Ollama, 3, 4, 2, drive4OllamaC4Walls)
+	ollamaC8 := levelErrors(t, drive4Ollama, 7, 8, 2, drive4OllamaC8Walls)
+	llamaC4 := levelErrors(t, drive4Llama, 3, 4, 4, drive4LlamaC4Walls)
+	llamaC8 := levelErrors(t, drive4Llama, 7, 8, 4, drive4LlamaC8Walls)
+	vllmC4 := levelErrors(t, drive4VLLM, 3, 4, 32, drive4VLLMC4Walls)
+	vllmC8 := levelErrors(t, drive4VLLM, 7, 8, 32, drive4VLLMC8Walls)
 
 	// R2A-20 PRIMARY gate: per engine, the combined c≥4 mean relative error
-	// within ±25%. The combined p50 is recorded alongside as spread.
+	// within ±25%, PLUS the exact re-derived mean (task-18 scratch: the
+	// factors f(4,2) = 4/3, f(8,2) = 16/7, f(8,4) = 6/5 over the fixture's
+	// 1e-9-pinned executions). The combined p50 is recorded alongside as
+	// spread. Under the old occupancy feed the combined means were +12.826 /
+	// +3.141 / +0.227; the re-sourcing moves ollama and llama, and the pins
+	// are what prove the move is the derivation and not a drift.
 	for _, test := range []struct {
 		engine string
 		errs   []float64
+		want   float64
 	}{
-		{"ollama", append(slices.Clone(ollamaC4), ollamaC8...)},
-		{"llamacpp", append(slices.Clone(llamaC4), llamaC8...)},
-		{"vllm", append(slices.Clone(vllmC4), vllmC8...)},
+		{"ollama", append(slices.Clone(ollamaC4), ollamaC8...), 0.01978},
+		{"llamacpp", append(slices.Clone(llamaC4), llamaC8...), -0.07594},
+		{"vllm", append(slices.Clone(vllmC4), vllmC8...), 0.00227},
 	} {
 		mean := meanError(test.errs)
 		sorted := slices.Clone(test.errs)
@@ -376,13 +370,15 @@ func TestPredictedSeconds_Drive4ReplayGradesOnMeanError(t *testing.T) {
 		t.Logf("%-9s combined c≥4 (n=%2d): mean %+7.3f%% GATES ±25%%, p50 %+7.3f%% recorded",
 			test.engine, len(test.errs), mean*100, p50*100)
 		assert.InDelta(t, 0.0, mean, bar, "%s combined mean relative error within ±25%%", test.engine)
+		assert.InDelta(t, test.want, mean, 5e-4, "%s combined mean pins the R2A-23 re-derivation", test.engine)
 	}
 
 	// Per-arm (per-level) spread: both statistics recorded, never gated. The
-	// p50 column is the retired bar — ollama c8 (+27.4%) and llama c8 (+49.5%)
-	// are the REDs the old per-row expectation pinned (task-15 STOP evidence,
-	// kept green by the tests below); the mean column is the statistic R2A-20
-	// keeps, at engine scope.
+	// p50 column is the retired bar — under the re-sourced inputs ollama c4's
+	// p50 (−31.2%) is the one statistic outside ±25%, exactly the class of
+	// number task 15 proved no expected-value model can pin (its p50 row
+	// waited ~1τ against the 4/3 factor's 1/3τ expectation); the mean column
+	// is the statistic R2A-20 keeps, at engine scope.
 	for _, test := range []struct {
 		arm  string
 		errs []float64
@@ -422,242 +418,115 @@ func TestPredictedSeconds_Drive4ReplayGradesOnMeanError(t *testing.T) {
 		}
 	})
 
-	// Structural arms R2A-20 keeps unchanged in spirit.
+	// Structural arms R2A-23 keeps unchanged in spirit.
 	//
-	// llama c4 (I=3 within F=4): k=0 — every row prices the execution alone,
-	// byte-identical to the no-wait price.
-	t.Run("llama c4 k=0 rows stay byte-identical", func(t *testing.T) {
+	// llama c4 (ledger 4 against ceiling 4): depth zero — every row prices the
+	// execution alone, byte-identical to the no-wait price. The old k=0 arm
+	// (I=3 within F=4) was the same state read through occupancy; the queue
+	// truth reaches it as a ledger the ceiling covers.
+	t.Run("llama c4 zero-depth rows stay byte-identical", func(t *testing.T) {
 		m := NewManager(NewCodec(nopRW{}), time.Second)
 		storeDrive4Surface(t, m, drive4Llama, base)
+		storeQueueTruth(t, m, drive4Llama, 4, 4, base)
 		exec := execOnlySeconds(t, m, drive4Llama, 3, base)
-		prices := priceRows(t, m, drive4Llama, 3, 4, base)
+		prices := priceRows(t, m, drive4Llama, 3, base)
 		for i, p := range prices {
-			assert.InDelta(t, exec, p, 1e-12, "row %d: I=3 within F=4 earns no wait", i)
+			assert.InDelta(t, exec, p, 1e-12, "row %d: ledger 4 at ceiling 4 earns no wait", i)
 		}
 	})
 
-	// vLLM (32 stated slots): the wait never fires at c4 or c8 — the price is
+	// vLLM (ceiling 32): the wait never fires at c4 or c8 — the price is
 	// the execution alone, so the clamped multiplier (R2A-17, validated live at
 	// vLLM +0.58%) is untouched by the wait term.
-	t.Run("vllm wait never fires at 32 slots", func(t *testing.T) {
-		m := NewManager(NewCodec(nopRW{}), time.Second)
-		storeDrive4Surface(t, m, drive4VLLM, base)
-		assert.Equal(t, 1.0, expectedJoinerWaitFactor(3, 32), "I=3 within 32 slots: no wait")
-		assert.Equal(t, 1.0, expectedJoinerWaitFactor(7, 32), "I=7 within 32 slots: no wait")
-		for _, inFlight := range []int{3, 7} {
-			exec := execOnlySeconds(t, m, drive4VLLM, inFlight, base)
-			prices := priceRows(t, m, drive4VLLM, inFlight, 32, base)
+	t.Run("vllm wait never fires at ceiling 32", func(t *testing.T) {
+		ceiling := 32
+		assert.Equal(t, 1.0, expectedJoinerWaitFactor(4, &ceiling), "ledger 4 within ceiling 32: no wait")
+		assert.Equal(t, 1.0, expectedJoinerWaitFactor(8, &ceiling), "ledger 8 within ceiling 32: no wait")
+		for _, c := range []int{4, 8} {
+			// A fresh manager per level: one Seq per stored statement, and the
+			// store rejects a non-increasing Seq while the entry is believed.
+			m := NewManager(NewCodec(nopRW{}), time.Second)
+			storeDrive4Surface(t, m, drive4VLLM, base)
+			storeQueueTruth(t, m, drive4VLLM, c, 32, base)
+			exec := execOnlySeconds(t, m, drive4VLLM, c-1, base)
+			prices := priceRows(t, m, drive4VLLM, c-1, base)
 			for i, p := range prices {
-				assert.InDelta(t, exec, p, 1e-12, "c%d row %d: 32 stated slots never overflow", inFlight+1, i)
+				assert.InDelta(t, exec, p, 1e-12, "c%d row %d: ledger %d never overflows ceiling 32", c, i, c)
 			}
 		}
 	})
-}
-
-// TestPredictedSeconds_ExpectedJoinerShapeMissesTheTwoC8Arms is the
-// STOP-AND-REPORT evidence of task 15: the honestly derived expected-joiner
-// shape (expectedJoinerWaitFactor — uniform position over the N = I+1
-// competitors, argued against the drive-4 wave evidence in the report)
-// prices the expected joiner, and still misses arms 2 and 4 of the
-// acceptance fixture. The misses are structural, not arithmetic: the ±25%
-// p50 bar grades whichever row lands fifth-largest, and that row's wave
-// position is state the wire never carries.
-//
-// Arm results under the honest shape:
-//
-//	ollama c4  −22.61%  PASS (the p50 row waited ~1τ; the expected joiner waits 0.5τ)
-//	ollama c8  +27.40%  MISS (the p50 row waited 1τ; the expected joiner waits 1.5τ)
-//	llama  c4  −0.74%   PASS (k=0 — byte-identical to the old price)
-//	llama  c8  +49.51%  MISS (the p50 row waited 0; the expected joiner waits 0.5τ)
-//	vLLM           never fires (32 slots)
-func TestPredictedSeconds_ExpectedJoinerShapeMissesTheTwoC8Arms(t *testing.T) {
-	base := time.Unix(1_700_000_000, 0)
-
-	assert.InDelta(t, 1.5, expectedJoinerWaitFactor(3, 2), 1e-12, "N=4, F=2: waits {0,0,1,1}τ, mean 0.5τ")
-	assert.InDelta(t, 2.5, expectedJoinerWaitFactor(7, 2), 1e-12, "N=8, F=2: waits {0,0,1,1,2,2,3,3}τ, mean 1.5τ")
-	assert.InDelta(t, 1.5, expectedJoinerWaitFactor(7, 4), 1e-12, "N=8, F=4: waits {0,0,0,0,1,1,1,1}τ, mean 0.5τ")
-
-	t.Run("ollama c4 passes at −22.61%", func(t *testing.T) {
-		m := NewManager(NewCodec(nopRW{}), time.Second)
-		storeDrive4Surface(t, m, drive4Ollama, base)
-		exec := execOnlySeconds(t, m, drive4Ollama, 3, base)
-		prices := make([]float64, len(drive4OllamaC4Walls))
-		for i := range prices {
-			prices[i] = exec * expectedJoinerWaitFactor(3, 2)
-		}
-		p50 := p50Error(prices, drive4OllamaC4Walls)
-		assert.InDelta(t, -0.2261, p50, 5e-4, "the honest price undershoots the waited p50 row")
-		assert.LessOrEqual(t, absF(p50), drive4ArmBar, "arm 1 stays inside the bar")
-	})
-
-	t.Run("ollama c8 misses at +27.40%", func(t *testing.T) {
-		m := NewManager(NewCodec(nopRW{}), time.Second)
-		storeDrive4Surface(t, m, drive4Ollama, base)
-		exec := execOnlySeconds(t, m, drive4Ollama, 7, base)
-		prices := make([]float64, len(drive4OllamaC8Walls))
-		for i := range prices {
-			prices[i] = exec * expectedJoinerWaitFactor(7, 2)
-		}
-		p50 := p50Error(prices, drive4OllamaC8Walls)
-		assert.InDelta(t, 0.2740, p50, 5e-4, "the honest price overshoots the 1τ-waited p50 row")
-		assert.Greater(t, absF(p50), drive4ArmBar, "arm 2 misses — this miss is the STOP evidence, pinned")
-	})
-
-	t.Run("llama c4 stays byte-identical", func(t *testing.T) {
-		m := NewManager(NewCodec(nopRW{}), time.Second)
-		storeDrive4Surface(t, m, drive4Llama, base)
-		exec := execOnlySeconds(t, m, drive4Llama, 3, base)
-		oldPrices := priceRows(t, m, drive4Llama, 3, 4, base)
-		for i := range oldPrices {
-			// I=3 within F=4: the honest factor is exactly 1, so every k=0
-			// row's price is bit-identical to the old model's — the arm the
-			// brief requires to stay byte-identical.
-			assert.Equal(t, oldPrices[i], exec*expectedJoinerWaitFactor(3, 4), "row %d: the honest price equals the old price exactly", i)
-		}
-		honest := make([]float64, len(drive4LlamaC4Walls))
-		for i := range honest {
-			honest[i] = exec * expectedJoinerWaitFactor(3, 4)
-		}
-		assert.InDelta(t, drive4LlamaC4P50/100, p50Error(honest, drive4LlamaC4Walls), 5e-4, "the k=0 arm's grade is unchanged")
-	})
-
-	t.Run("llama c8 misses at +49.51%", func(t *testing.T) {
-		m := NewManager(NewCodec(nopRW{}), time.Second)
-		storeDrive4Surface(t, m, drive4Llama, base)
-		exec := execOnlySeconds(t, m, drive4Llama, 7, base)
-		prices := make([]float64, len(drive4LlamaC8Walls))
-		for i := range prices {
-			prices[i] = exec * expectedJoinerWaitFactor(7, 4)
-		}
-		p50 := p50Error(prices, drive4LlamaC8Walls)
-		assert.InDelta(t, 0.4951, p50, 5e-4, "the honest price overshoots the zero-waited p50 row")
-		assert.Greater(t, absF(p50), drive4ArmBar, "arm 4 misses — this miss is the STOP evidence, pinned")
-	})
-
-	t.Run("vllm never fires", func(t *testing.T) {
-		assert.Equal(t, 1.0, expectedJoinerWaitFactor(3, 32), "I=3 within 32 slots: no wait")
-		assert.Equal(t, 1.0, expectedJoinerWaitFactor(7, 32), "I=7 within 32 slots: no wait")
-	})
-}
-
-// TestPredictedSeconds_NoFifoWaveShapeCoversAllFiveReplayArms is the
-// infeasibility geometry behind the STOP: the three arms' factor windows
-// derived from drive-4's own oracle, and the wave-count contradiction that
-// no honest FIFO-derived shape can escape.
-//
-// Arm 1 (ollama c4, I=3 F=2) and arm 4 (llama c8, I=7 F=4) sit at the SAME
-// wave count W = ⌈(I+1)/F⌉ = 2, with half the competitors waiting 1τ —
-// drive 4 measured both. Yet arm 1's oracle demands a factor ≥ 1.4538 (its
-// p50 row waited ~1τ) while arm 4's oracle demands ≤ 1.2542 (its p50 row
-// waited ZERO). Any wait model that is a function of the wave count alone
-// prices both states identically and cannot satisfy both arms. The
-// alternatives are no escape: the queue-relative median fails arm 1, the
-// last-position and upper-median readings fail arms 2 and 4 worse than the
-// honest mean.
-func TestPredictedSeconds_NoFifoWaveShapeCoversAllFiveReplayArms(t *testing.T) {
-	base := time.Unix(1_700_000_000, 0)
-	m := NewManager(NewCodec(nopRW{}), time.Second)
-	storeDrive4Surface(t, m, drive4Ollama, base)
-	storeDrive4Surface(t, m, drive4Llama, base)
-
-	execOllamaC4 := execOnlySeconds(t, m, drive4Ollama, 3, base)
-	execOllamaC8 := execOnlySeconds(t, m, drive4Ollama, 7, base)
-	execLlamaC8 := execOnlySeconds(t, m, drive4Llama, 7, base)
-
-	// The arms' factor windows: |exec·f/wall − 1| ≤ 25% on each arm's p50
-	// row, intersected with the ruled envelope [1, 1+k].
-	ollamaC4P50Wall := 2.035278 // the +3.18% row at the 2.100 price
-	llamaC8P50Wall := 1.447778  // the longest wave-1 wall (the +298.68% row)
-	arm1Lo := 0.75 * ollamaC4P50Wall / execOllamaC4
-	arm1HiRaw := 1.25 * ollamaC4P50Wall / execOllamaC4
-	arm1Hi := min(arm1HiRaw, 2.0) // the 1+k=2 ceiling pin binds (raw 2.4230)
-	arm2Lo := 0.75 * 2.080 / execOllamaC8
-	arm2Hi := min(1.25*2.080/execOllamaC8, 6.0)
-	arm4LoRaw := 0.75 * llamaC8P50Wall / execLlamaC8
-	arm4Lo := max(arm4LoRaw, 1.0) // the floor pin binds (raw 0.7517)
-	arm4Hi := min(1.25*llamaC8P50Wall/execLlamaC8, 4.0)
-
-	assert.InDelta(t, 1.4538, arm1Lo, 5e-4, "arm 1 demands a factor at least this large")
-	assert.InDelta(t, 2.0, arm1Hi, 1e-12, "arm 1's window tops out at the 1+k=2 ceiling pin")
-	assert.InDelta(t, 1.4717, arm2Lo, 5e-4, "arm 2's window floor")
-	assert.InDelta(t, 2.4528, arm2Hi, 5e-4, "arm 2's window ceiling")
-	assert.InDelta(t, 1.0, arm4Lo, 1e-12, "arm 4's window bottoms out at the floor pin")
-	assert.InDelta(t, 1.2542, arm4Hi, 5e-4, "arm 4 demands a factor at most this large")
-	assert.Greater(t, arm1Lo, arm4Hi, "the windows contradict at equal wave count — no g(W) exists")
-
-	// Both overflow arms sit at W = 2 waves.
-	wavesArm1 := (3 + 1 + 2 - 1) / 2 // ⌈(I+1)/F⌉
-	wavesArm4 := (7 + 1 + 4 - 1) / 4
-	assert.Equal(t, 2, wavesArm1, "ollama c4: N=4 through F=2 — two waves")
-	assert.Equal(t, wavesArm1, wavesArm4, "llama c8: N=8 through F=4 — the same two waves")
-
-	// Every honest FIFO-derived reading fails at least one arm.
-	assert.Less(t, queuedJoinerWaitFactor(3, 2), arm1Lo, "queue-relative median prices arm 1 at factor 1 — misses it")
-	assert.Greater(t, lastPositionWaitFactor(7, 2), arm2Hi, "last-position prices arm 2 at factor 4 — misses it")
-	assert.Greater(t, lastPositionWaitFactor(7, 4), arm4Hi, "last-position prices arm 4 at factor 2 — misses it")
-	assert.Greater(t, upperMedianWaitFactor(7, 2), arm2Hi, "upper-median prices arm 2 at factor 3 — misses it")
-	assert.Greater(t, expectedJoinerWaitFactor(7, 2), arm2Hi, "the honest mean prices arm 2 at 2.5 vs the 2.4528 ceiling")
-	assert.Greater(t, expectedJoinerWaitFactor(7, 4), arm4Hi, "the honest mean prices arm 4 at 1.5 vs the 1.2542 ceiling")
-
-	// The envelope and the arms agree that no shape exists inside the ruled
-	// bounds: arm 1's floor exceeds arm 4's ceiling by the full gap.
-	assert.InDelta(t, arm1Lo-arm4Hi, 0.1996, 5e-4, "the contradiction gap, in factor units")
 }
 
 // TestExpectedJoinerWaitFactor_HoldsTheRuledEnvelopeAndMonotonicity pins the
-// honest shape's compliance with R2A-19's ruled properties — it satisfies
-// every property the ruling names; what it cannot satisfy is drive-4's
-// p50 oracle (the test above). The sweep covers the ruling's three
-// requirements across I = 1..16 and every stated capacity the drives' record
-// contains (ollama 2, llamacpp 4, vLLM 32 — F = 1..32), plus the
-// non-positive stated counts a stalled or inconsistent capacity feed can
-// produce (F = 0, −1):
+// re-sourced shape's compliance with the ruled properties — R2A-19's envelope,
+// R2A-24's totality — over the (q, Ceiling) domain the wait now reads:
 //
-//   - bounded: 1 ≤ f ≤ 1+k, never below the no-wait price, never above the
-//     old R2A-16 worst-case envelope;
-//   - monotone: non-decreasing in I, non-increasing in F, strictly
-//     increasing in I once F is exceeded — the F ≥ 1 claims; at F ≤ 0 the
-//     factor is the constant 1, so there is nothing left to be monotone in;
-//   - absent facts: factor 1 at or below stated capacity, and at any
-//     non-positive stated count — a stalled feed's stated-full record or an
-//     inconsistent usage-above-ceiling record is no statement, never a
-//     divisor and never a discount (the trigger is unchanged, so the nil
-//     guard and the fitted gate are untouched).
+//   - bounded: 1 ≤ f ≤ 1+q, never below the no-wait price, never above the
+//     R2A-16 worst-case envelope with k = q; the mean argument is tighter
+//     still (1+q/2, attained exactly at Ceiling 1), and both bounds hold;
+//   - monotone: non-decreasing in InFlightPair — strictly increasing once the
+//     queue overflows the ceiling by a full wave (q ≥ Ceiling; below that
+//     every joiner waits 0 and the factor sits at the constant 1) — and
+//     non-increasing in Ceiling at a fixed ledger, so a deeper queue never
+//     prices cheaper and a wider ceiling never prices dearer;
+//   - totality: a Ceiling below one — nil (no statement), zero, or negative —
+//     makes NO statement: the factor is the constant 1 and no division is
+//     reachable, whatever the ledger says. q = 0 (ledger at or below the
+//     ceiling, including a stated-zero ledger) is a present fact pricing
+//     exactly the execution alone.
 func TestExpectedJoinerWaitFactor_HoldsTheRuledEnvelopeAndMonotonicity(t *testing.T) {
-	// Non-positive stated counts are no statement: a stalled capacity feed
-	// freezes a stated-full record (F=0), and an inconsistent record can
-	// price usage above the ceiling (F<0). Neither may divide, discount, or
-	// panic — the factor is the constant 1 there.
-	for _, freeSlots := range []int{0, -1} {
-		for inFlight := 1; inFlight <= 16; inFlight++ {
-			assert.Equal(t, 1.0, expectedJoinerWaitFactor(inFlight, freeSlots),
-				"I=%d F=%d: a non-positive stated count is no statement — factor 1, no panic", inFlight, freeSlots)
+	// Ceiling absent or non-positive: no statement, no division, no discount.
+	// The store normalizes a non-positive stated ceiling away, and the factor's
+	// own guard is defense in depth beneath it — whichever path a caller takes,
+	// the factor is the constant 1 and no division by zero is reachable.
+	zero, neg := 0, -1
+	for _, ceiling := range []*int{nil, &zero, &neg} {
+		for inFlight := 0; inFlight <= 48; inFlight++ {
+			assert.Equal(t, 1.0, expectedJoinerWaitFactor(inFlight, ceiling),
+				"InFlightPair=%d, ceiling absent/non-positive: no statement — factor 1, no panic", inFlight)
 		}
 	}
-	for freeSlots := 1; freeSlots <= 32; freeSlots++ {
-		for inFlight := 1; inFlight <= 16; inFlight++ {
-			factor := expectedJoinerWaitFactor(inFlight, freeSlots)
-			if inFlight <= freeSlots {
-				assert.Equal(t, 1.0, factor, "I=%d within F=%d: the wait never fires", inFlight, freeSlots)
+
+	for ceiling := 1; ceiling <= 32; ceiling++ {
+		for inFlight := 0; inFlight <= 48; inFlight++ {
+			factor := expectedJoinerWaitFactor(inFlight, &ceiling)
+			queued := max(inFlight-ceiling, 0)
+
+			// q = 0 — the ledger at or below the ceiling, the stated-zero
+			// ledger included — is a present fact: the execution alone.
+			if queued == 0 {
+				assert.Equal(t, 1.0, factor, "InFlightPair=%d within ceiling %d: depth zero, the wait never fires", inFlight, ceiling)
 				continue
 			}
-			assert.GreaterOrEqual(t, factor, 1.0, "I=%d F=%d: never below the no-wait price", inFlight, freeSlots)
-			assert.LessOrEqual(t, factor, 1.0+float64(inFlight-freeSlots), "I=%d F=%d: never above the k·τ envelope", inFlight, freeSlots)
+			assert.GreaterOrEqual(t, factor, 1.0, "InFlightPair=%d C=%d: never below the no-wait price", inFlight, ceiling)
+			assert.LessOrEqual(t, factor, 1.0+float64(queued), "InFlightPair=%d C=%d: never above the k·τ envelope", inFlight, ceiling)
+			assert.LessOrEqual(t, factor, 1.0+float64(queued)/2.0, "InFlightPair=%d C=%d: never above the mean's tighter envelope", inFlight, ceiling)
 
-			deeper := expectedJoinerWaitFactor(inFlight+1, freeSlots)
-			assert.GreaterOrEqual(t, deeper, factor, "I=%d→%d F=%d: non-decreasing in I", inFlight, inFlight+1, freeSlots)
-			assert.Greater(t, deeper, factor, "I=%d→%d F=%d: strictly increasing once F is exceeded", inFlight, inFlight+1, freeSlots)
+			// Non-decreasing in the ledger — strictly increasing once the queue
+			// overflows the ceiling by a full wave (q ≥ Ceiling), the point
+			// past which every added joiner waits at least one full wave's
+			// worth and dilution can no longer flatten the mean.
+			deeper := expectedJoinerWaitFactor(inFlight+1, &ceiling)
+			assert.GreaterOrEqual(t, deeper, factor, "InFlightPair=%d→%d C=%d: non-decreasing in the ledger", inFlight, inFlight+1, ceiling)
+			if queued >= ceiling {
+				assert.Greater(t, deeper, factor, "InFlightPair=%d→%d C=%d: strictly increasing once q ≥ Ceiling", inFlight, inFlight+1, ceiling)
+			}
 
-			wider := expectedJoinerWaitFactor(inFlight, freeSlots+1)
-			assert.LessOrEqual(t, wider, factor, "I=%d F=%d→%d: non-increasing in F", inFlight, freeSlots, freeSlots+1)
+			// Non-increasing in the ceiling at a fixed ledger.
+			wider := ceiling + 1
+			assert.LessOrEqual(t, expectedJoinerWaitFactor(inFlight, &wider), factor, "InFlightPair=%d C=%d→%d: non-increasing in the ceiling", inFlight, ceiling, wider)
 		}
 	}
-}
 
-// absF is |x| for the fraction assertions above.
-func absF(x float64) float64 {
-	if x < 0 {
-		return -x
-	}
-	return x
+	// The exact rationals the unit and replay tables cite — the derivation's
+	// load-bearing values, pinned at the factor level.
+	two, one, four := 2, 1, 4
+	assert.Equal(t, 1.5, expectedJoinerWaitFactor(2, &one), "ledger 2, ceiling 1: q=1, joiners {0,1}τ, mean 1/2")
+	assert.Equal(t, 1.0, expectedJoinerWaitFactor(1, &one), "ledger 1, ceiling 1: q=0")
+	assert.Equal(t, 1.0, expectedJoinerWaitFactor(0, &four), "stated-zero ledger: q=0, a present fact")
+	assert.InDelta(t, 4.0/3.0, expectedJoinerWaitFactor(4, &two), 1e-12, "ledger 4, ceiling 2: q=2, joiners {0,0,1}τ")
+	assert.InDelta(t, 1.0, expectedJoinerWaitFactor(3, &two), 1e-12, "ledger 3, ceiling 2: q=1 inside the ceiling's wave")
+	assert.InDelta(t, 1.5, expectedJoinerWaitFactor(5, &two), 1e-12, "ledger 5, ceiling 2: q=3, joiners {0,0,1,1}τ")
+	assert.InDelta(t, 16.0/7.0, expectedJoinerWaitFactor(8, &two), 1e-12, "ledger 8, ceiling 2: q=6, joiners {0,0,1,1,2,2,3}τ")
+	assert.InDelta(t, 1.2, expectedJoinerWaitFactor(8, &four), 1e-12, "ledger 8, ceiling 4: q=4, joiners {0,0,0,0,1}τ")
 }

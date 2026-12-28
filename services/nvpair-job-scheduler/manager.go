@@ -79,8 +79,10 @@ type Manager struct {
 	// queueStates stores each proxy's per-triple admission-queue statements
 	// (in-flight count, stated ceiling, measured wait EMA) for the freshness
 	// window, keyed by (engine, host, model) with a per-key monotonic Seq
-	// (see queuestate.go, ruling R2A-22). Store-only this round: the status
-	// surface and the accessor read it; ranking does not.
+	// (see queuestate.go, ruling R2A-22). The estimator's admission-wait term
+	// reads it (R2A-23); the status surface and the accessor read it too. The
+	// intake stays store-only: a statement prices the next recompute, it never
+	// wakes one.
 	queueStates map[queueStateKey]queueStateEntry
 
 	// recomputeMu serializes event, timer, and forced recomputes through their
@@ -214,10 +216,12 @@ func (m *Manager) handleMessage(msg *Message) {
 			case schedulerwire.MethodObservation:
 				changed = m.applyObservation(msg.Params)
 			case schedulerwire.MethodQueueState:
-				// Store-only: the verdict gates nothing. Queue truth
-				// informs no ranking until the estimator is re-sourced
-				// onto it, so this intake must not even wake a recompute
-				// pass (queuestate.go, ruling R2A-22).
+				// Store-only intake: the verdict gates nothing and must
+				// not even wake a recompute pass — the estimator now
+				// READS the store (ruling R2A-23), so a fresh statement
+				// prices the next scheduled recompute; waking one per
+				// queue heartbeat would put ranking cadence on the
+				// proxies' 5 s emit clock (queuestate.go, R2A-22).
 				m.applyQueueState(msg.Params)
 			default:
 				slog.Debug("ignoring notification", "method", msg.Method)

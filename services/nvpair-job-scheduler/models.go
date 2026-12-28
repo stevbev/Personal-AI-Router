@@ -403,34 +403,30 @@ func (m *Manager) rankModelOwnersLocked(engine, model string, live []modelOwner,
 		state, ok := m.telemetry[o.host]
 		pressure := effectiveGPUPressure(state, ok, now)
 		free := -1
-		// R2A-16 reads free slots as a statement or not at all: unstated slots
-		// are nil — no statement — never zero-slots-full, so the prediction's
-		// admission wait can never fire on an owner that said nothing about
-		// capacity. The tie-break's free keeps its -1 unstated sentinel.
-		var freeSlots *int
+		// R2A-23 retired the occupancy feed to the admission wait: free slots
+		// now serve ONLY the tie-break chain below (with its -1 unstated
+		// sentinel), never the prediction. The wait reads the proxy's stated
+		// queue state inside predictedSecondsLocked, so an owner whose
+		// occupancy screams overflow with no stored QueueState prices the
+		// execution alone — the five-drive failure, inverted into a guard.
 		if o.record.SlotsTotal != nil && o.record.SlotsInUse != nil {
-			stated := *o.record.SlotsTotal - *o.record.SlotsInUse
-			free = stated
-			freeSlots = &stated
+			free = *o.record.SlotsTotal - *o.record.SlotsInUse
 		}
 		// §6.5's expected_concurrency: the owner's current in-flight count for
 		// the model. predictedSeconds prices the request joining that load (it
 		// adds the new request's own +1); the proxy layers its reservations on
 		// top at dispatch. Unstated reads as no known contention.
 		//
-		// R2A-10/R2A-20: expectedConcurrency is InFlightEngine alone — proxy
-		// state never crosses the wire — and the admission wait rides this same
-		// value. When the owner states free slots and this in-flight load
-		// overflows them, the priced seconds come back as execution × the
-		// expected-joiner wait factor — the mean FIFO wave wait over the I+1
-		// competitors, bounded above by the old k·τ worst case — added on top
-		// of the execution term, never folded into it. Unstated slots or no
-		// overflow price exactly the execution.
+		// R2A-10 holds: expectedConcurrency is InFlightEngine alone — the
+		// occupancy truth for the contention multiplier and the execution term.
+		// The admission wait no longer rides it (R2A-23): the wait's queue
+		// depth and release divisor come from the proxy's stated queue state,
+		// read inside predictedSecondsLocked under the same freshness window.
 		expectedConcurrency := 0
 		if o.row.InFlightEngine != nil {
 			expectedConcurrency = *o.row.InFlightEngine
 		}
-		secs, known := m.predictedSecondsLocked(engine, model, o.host, expectedConcurrency, freeSlots, promptEst, 0, outputEst, now)
+		secs, known := m.predictedSecondsLocked(engine, model, o.host, expectedConcurrency, promptEst, 0, outputEst, now)
 		elsewhere := o.servingElsewhere(model)
 		if known {
 			if !elsewhere {

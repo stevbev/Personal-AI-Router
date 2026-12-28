@@ -265,9 +265,11 @@ Stated zero versus silence is the whole point of this section and stays
 distinguishable at every level: a drained pair's final zero surfaces as a
 present `inFlightPair: 0` until its window closes, an unstated ceiling or an
 unobserved wait surfaces as an absent key, and a pair never heard from (or
-whose proxy died) is absent from the map — never a zeroed opinion. Intake is
-store-only this round: no ranking, comparator, or frame emission reads it,
-and a queue-state notification triggers no recompute.
+whose proxy died) is absent from the map — never a zeroed opinion. Intake
+remains store-only: a queue-state notification triggers no recompute and
+frame emission reads nothing — but the estimator's admission-wait term does
+read the store (ruling R2A-23): a fresh statement prices the next scheduled
+recompute's predicted seconds for the same `(engine, node, model)` key.
 
 Notifications:
 
@@ -278,7 +280,7 @@ Notifications:
 | `workloads:upsert` / `workloads:remove` | Broker → scheduler | (WM shapes) | Workload stream (§6). |
 | `scheduler:telemetry` | Broker → scheduler | `{ hostUuid, gpuUtilizationPercent, telemetryValid, msSince }` | Compact maximum-GPU telemetry stream (§6). |
 | `scheduler:observation` | Broker → scheduler (relayed verbatim from the proxy) | `{ engine, model, hostUuid, bucket, wallMs, ttfbMs, promptTokens, outputTokens, cachedTokens?, coldLoad }` | One clean completed request per notification; concurrency-bucketed timing and token integers only, no prompt/content/request ID. Folds into the in-memory estimate store (fresh 10 min, idle-dropped 1 h); the rate fit reads it and publishes per-key verdicts on `scheduler:get-status`. |
-| `scheduler:queue-state` | Broker → scheduler (relayed verbatim from the proxy) | `{ engine, model, hostUuid, inFlightPair, ceiling?, waitEmaMs?, seq, emittedAtUnixMs }` | One proxy admission-queue statement per notification (ruling R2A-22): the ledger count, the node's stated slot ceiling (absent = none stated), the proxy's measured wait EMA (absent = none observed), a per-key monotonic sequence. Counts and the keying tuple only. Folds into the in-memory queue store (fresh 15 s, ruled P-B11); store-only — nothing in ranking reads it yet — and published per-key on `scheduler:get-status` (the `queueStates` section above). |
+| `scheduler:queue-state` | Broker → scheduler (relayed verbatim from the proxy) | `{ engine, model, hostUuid, inFlightPair, ceiling?, waitEmaMs?, seq, emittedAtUnixMs }` | One proxy admission-queue statement per notification (ruling R2A-22): the ledger count, the node's stated slot ceiling (absent = none stated), the proxy's measured wait EMA (absent = none observed), a per-key monotonic sequence. Counts and the keying tuple only. Folds into the in-memory queue store (fresh 15 s, ruled P-B11); the estimator's admission-wait term reads it at ranking time (ruling R2A-23 — the intake itself wakes no recompute), and it is published per-key on `scheduler:get-status` (the `queueStates` section above). |
 | `discovery:nodes-changed` | Broker → scheduler | `[AvailableNode]` | Node-universe stream (§6). |
 
 ### 7.1 The `node/set-priority` proxy contract (delivered by the Broker)

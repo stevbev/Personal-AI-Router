@@ -447,13 +447,13 @@ func TestPredictedSeconds_ClampsContentionPastThePopulatedRange(t *testing.T) {
 	// Inside the populated range the curve interpolates piecewise-linearly:
 	// c=3 (x=2) sits midway between the bucket-2 multiplier (1.05) and the
 	// bucket-4 multiplier (1.15) at 1.10 ⇒ 2.000 + 400/(100/1.10) = 6.400 s.
-	inRange, ok := manager.predictedSecondsAt("llamacpp", "big.gguf", "uuid-a", 2, nil, 400, 0, 400, base)
+	inRange, ok := manager.predictedSecondsAt("llamacpp", "big.gguf", "uuid-a", 2, 400, 0, 400, base)
 	require.True(t, ok)
 	assert.InDelta(t, 6.400, inRange, 1e-9, "c=3 interpolates between the populated multipliers")
 
 	// Past the range: the bucket-4 clamp, strictly below the 7.400 s the
 	// linear extrapolation would charge.
-	clamped, ok := manager.predictedSecondsAt("llamacpp", "big.gguf", "uuid-a", 7, nil, 400, 0, 400, base)
+	clamped, ok := manager.predictedSecondsAt("llamacpp", "big.gguf", "uuid-a", 7, 400, 0, 400, base)
 	require.True(t, ok)
 	assert.InDelta(t, 6.600, clamped, 1e-9, "c=8 prices at the bucket-4 multiplier, clamped")
 	assert.Less(t, clamped, 7.400, "the clamp must stay strictly below the extrapolated 1.35 multiplier")
@@ -461,7 +461,7 @@ func TestPredictedSeconds_ClampsContentionPastThePopulatedRange(t *testing.T) {
 	// Growth beyond the populated range never increases the estimate: every
 	// concurrency past the last populated bucket clamps to the same 1.15.
 	for _, expectedConcurrency := range []int{8, 9, 12} {
-		secs, ok := manager.predictedSecondsAt("llamacpp", "big.gguf", "uuid-a", expectedConcurrency, nil, 400, 0, 400, base)
+		secs, ok := manager.predictedSecondsAt("llamacpp", "big.gguf", "uuid-a", expectedConcurrency, 400, 0, 400, base)
 		require.True(t, ok)
 		assert.InDelta(t, 6.600, secs, 1e-9, "c=%d clamps to the same populated multiplier", expectedConcurrency+1)
 	}
@@ -493,7 +493,7 @@ func TestPredictedSeconds_BelowTheContentionGatePricesEveryConcurrencyAtSolo(t *
 	// Hand-computed solo price: 400/200 = 2.000 s prompt + 400/100 = 4.000 s
 	// decode = 6.000 s, at every concurrency from 1 to 13.
 	for _, expectedConcurrency := range []int{0, 3, 7, 12} {
-		secs, ok := manager.predictedSecondsAt("llamacpp", "big.gguf", "uuid-a", expectedConcurrency, nil, 400, 0, 400, base)
+		secs, ok := manager.predictedSecondsAt("llamacpp", "big.gguf", "uuid-a", expectedConcurrency, 400, 0, 400, base)
 		require.True(t, ok)
 		assert.InDelta(t, 6.000, secs, 1e-9, "c=%d prices at the solo rate while the fit is off", expectedConcurrency+1)
 	}
@@ -527,23 +527,28 @@ func storeOllamaShapeSurface(t *testing.T, manager *Manager, seenAt time.Time) {
 	add(3, schedulerwire.Observation{Bucket: 5, WallMs: 30_400, TTFBMs: 24_800, PromptTokens: 400, OutputTokens: 400})
 }
 
-// TestPredictedSeconds_PricesAdmissionWaitInWaveQuanta is ruling R2A-20 on
-// the ollama-shaped surface: when the in-flight load exceeds the stated free
-// capacity, the joining request pays the EXPECTED wait of a competitor at an
-// unknown queue position — the mean of the FIFO wave waits the engine's
-// batched release produces — not the deepest position's k·τ worst case. The
-// wait is still priced in the drive's measured quantum (one full execution per
-// wave past the first): drive 4's actuals rose in ~1.04 s waves whose period
-// was exactly the request's own priced time, and this fixture's N-uniform
-// expectation matches those measured wave waits exactly.
+// TestPredictedSeconds_PricesAdmissionWaitInWaveQuanta is rulings R2A-23/24 on
+// the ollama-shaped surface: when the proxy's ledger states more in-flight
+// requests than the stated ceiling, the joining request pays the EXPECTED wait
+// of a competitor at an unknown queue position — the mean of the FIFO wave
+// waits the engine's batched release produces — not the deepest position's k·τ
+// worst case. The wait is still priced in the drive's measured quantum (one
+// full execution per wave past the first): drive 4's actuals rose in ~1.04 s
+// waves whose period was exactly the request's own priced time, and this
+// fixture's N-uniform expectation matches those measured wave waits exactly.
+// What changes under R2A-23 is the INPUT: the queue depth q = max(0,
+// InFlightPair − Ceiling) and the release divisor Ceiling come from a FRESH
+// stored QueueState for the same key, never from engine occupancy.
 //
-// The fixture: 2 free slots, expectedConcurrency 3–7, fit from the real
-// intake. The factor at each level is 1 + mean(⌈p/F⌉−1) over the I+1
-// simultaneous competitors — drive 4's wave physics read as FIFO, the
-// expectation that matches the measured means. What the fixture pins is the
-// shape: the wait grows strictly with the overflow, stays inside the old k·τ
-// ceiling, and vanishes to exactly today's estimate at the boundary and when
-// the slots are unstated.
+// The fixture: ceiling 2, the ledger stating InFlightPair = c at level c (the
+// dispatch-state ledger count — the wave-membership derivation the replay
+// fixtures use), expectedConcurrency = c−1 peers pricing the execution, fit
+// from the real intake. The factor at each level is 1 + mean(⌈p/Ceiling⌉−1)
+// over the q+1 joiners — drive 4's wave physics read as FIFO, the expectation
+// that matches the measured means. What the fixture pins is the shape: the wait
+// grows strictly with the overflow, stays inside the old k·τ ceiling, and
+// vanishes to exactly today's estimate at the boundary, at a stated-zero
+// ledger, past the freshness window, and with no queue statement stored.
 func TestPredictedSeconds_PricesAdmissionWaitInWaveQuanta(t *testing.T) {
 	manager := NewManager(NewCodec(nopRW{}), time.Second)
 	base := time.Unix(1_700_000_000, 0)
@@ -553,46 +558,94 @@ func TestPredictedSeconds_PricesAdmissionWaitInWaveQuanta(t *testing.T) {
 	require.True(t, ok, "the fixture's host reads back")
 	require.True(t, estimate.usable, "twelve samples across four buckets clear the gates")
 
-	twoFree := 2
-	// Hand-computed per concurrency (prefill 400/200 = 2.000 s; decode
+	// No queue statement is no wait: with nothing stored the estimate is
+	// exactly today's — the execution alone at the same concurrency — never a
+	// guessed wait from engine occupancy (R2A-25's absence doctrine).
+	unstated, ok := manager.predictedSecondsAt("llamacpp", "big.gguf", "uuid-a", 7, 400, 0, 400, base)
+	require.True(t, ok)
+	assert.InDelta(t, 7.600, unstated, 1e-9, "no stored queue statement prices exactly today's estimate")
+
+	// state stores one proxy queue statement at base with a strictly
+	// increasing Seq, the way a live pair re-states.
+	seq := uint64(0)
+	state := func(inFlightPair int, ceiling *int) {
+		seq++
+		require.True(t, manager.applyQueueStateAt(schedulerwire.QueueState{
+			Engine: "llamacpp", Model: "big.gguf", HostUUID: "uuid-a",
+			InFlightPair: inFlightPair, Ceiling: ceiling, Seq: seq,
+			EmittedAtUnixMs: base.UnixMilli(),
+		}, base), "store the arm's queue truth")
+	}
+	two := 2
+
+	// Hand-computed per level (prefill 400/200 = 2.000 s; decode
 	// 400/(100/multiplier); the curve anchors are (x=0, 1.0), (1, 1.1),
-	// (3, 1.25), (4, 1.4) at x = c − 1, clamped past x = 4; F=2 stated, so
-	// the wait is R2A-20's expected-joiner factor 1 + mean(⌈p/2⌉−1) over the
-	// I+1 simultaneous competitors — NOT R2A-16's k = I−2:
+	// (3, 1.25), (4, 1.4) at x = expectedConcurrency = c − 1, clamped past
+	// x = 4; the proxy states ceiling 2 and ledger InFlightPair = c, so the
+	// wait is R2A-23's expected-joiner factor 1 + mean(⌈p/2⌉−1) over the
+	// q+1 = c−1 joiners — NOT R2A-16's k = I−2:
 	//
-	//	c=4 (I=3): m=1.25 ⇒ exec  7.000; factor 1.5  ⇒ 10.500
-	//	c=5 (I=4): m=1.40 ⇒ exec  7.600; factor 1.8  ⇒ 13.680
-	//	c=6 (I=5): m=1.40 (clamped) ⇒ exec 7.600; factor 2.0   ⇒ 15.200
-	//	c=7 (I=6): clamped ⇒ exec 7.600; factor 16/7 ⇒ 17.371428…
-	//	c=8 (I=7): clamped ⇒ exec 7.600; factor 2.5  ⇒ 19.000
+	//	c=4 (I=3): m=1.25 ⇒ exec  7.000; q=2, f 4/3 ⇒  9.333333…
+	//	c=5 (I=4): m=1.40 ⇒ exec  7.600; q=3, f 1.5 ⇒ 11.400
+	//	c=6 (I=5): m=1.40 (clamped) ⇒ exec 7.600; q=4, f 1.8 ⇒ 13.680
+	//	c=7 (I=6): clamped ⇒ exec 7.600; q=5, f 2.0   ⇒ 15.200
+	//	c=8 (I=7): clamped ⇒ exec 7.600; q=6, f 16/7  ⇒ 17.371428…
 	for _, test := range []struct {
 		expectedConcurrency int
+		inFlightPair        int
 		want                float64
 	}{
-		{3, 10.500}, {4, 13.680}, {5, 15.200}, {6, 7.600 * 16.0 / 7.0}, {7, 19.000},
+		{3, 4, 7.000 * 4.0 / 3.0},
+		{4, 5, 11.400},
+		{5, 6, 13.680},
+		{6, 7, 15.200},
+		{7, 8, 7.600 * 16.0 / 7.0},
 	} {
-		secs, ok := manager.predictedSecondsAt("llamacpp", "big.gguf", "uuid-a", test.expectedConcurrency, &twoFree, 400, 0, 400, base)
+		state(test.inFlightPair, &two)
+		secs, ok := manager.predictedSecondsAt("llamacpp", "big.gguf", "uuid-a", test.expectedConcurrency, 400, 0, 400, base)
 		require.True(t, ok)
 		assert.InDelta(t, test.want, secs, 1e-9, "c=%d prices the expected-joiner admission wait", test.expectedConcurrency+1)
 	}
 
-	// The trigger boundary: at I=2 the in-flight load equals the free
-	// capacity — the request takes a free slot, no wait. c=3 interpolates
-	// between the bucket-2 and bucket-4 multipliers at 1.175 ⇒ exec 6.700.
-	atCapacity, ok := manager.predictedSecondsAt("llamacpp", "big.gguf", "uuid-a", 2, &twoFree, 400, 0, 400, base)
+	// The trigger boundary: a ledger AT the ceiling states depth zero — the
+	// request takes a free slot, no wait. c=3 interpolates between the
+	// bucket-2 and bucket-4 multipliers at 1.175 ⇒ exec 6.700. A ledger one
+	// past the ceiling (q=1) still prices no wait: the q+1 = 2 joiners both
+	// fit the ceiling's wave, so the mean wait is zero — the factor stays 1
+	// until the load overflows the ceiling by a full wave.
+	state(2, &two)
+	atCapacity, ok := manager.predictedSecondsAt("llamacpp", "big.gguf", "uuid-a", 2, 400, 0, 400, base)
 	require.True(t, ok)
-	assert.InDelta(t, 6.700, atCapacity, 1e-9, "in-flight equal to free capacity earns no wait")
+	assert.InDelta(t, 6.700, atCapacity, 1e-9, "a ledger at the ceiling earns no wait")
+	state(3, &two)
+	oneQueued, ok := manager.predictedSecondsAt("llamacpp", "big.gguf", "uuid-a", 2, 400, 0, 400, base)
+	require.True(t, ok)
+	assert.InDelta(t, 6.700, oneQueued, 1e-9, "one queued joiner inside the ceiling's wave earns no wait")
 
-	// Absent slots are no statement, never zero-slots-full: with freeSlots
-	// unstated the estimate degrades to exactly today's — the execution
-	// alone at the same concurrency — never to a guessed wait.
-	unstated, ok := manager.predictedSecondsAt("llamacpp", "big.gguf", "uuid-a", 7, nil, 400, 0, 400, base)
+	// A stated-zero ledger is a PRESENT fact, not an absence: it stores, it
+	// reads back, and it prices q = 0 — the execution alone. The distinction
+	// is the store's: queueStateAt confirms the entry exists with a zero
+	// count, which no-statement cannot say.
+	state(0, &two)
+	entry, believed := manager.queueStateAt("llamacpp", "uuid-a", "big.gguf", base)
+	require.True(t, believed, "a stated-zero ledger is stored")
+	assert.Zero(t, entry.inFlightPair, "the stated zero reads back as a zero, not an absence")
+	drained, ok := manager.predictedSecondsAt("llamacpp", "big.gguf", "uuid-a", 7, 400, 0, 400, base)
 	require.True(t, ok)
-	assert.InDelta(t, 7.600, unstated, 1e-9, "unstated slots price exactly today's estimate")
+	assert.InDelta(t, 7.600, drained, 1e-9, "a stated-empty ledger prices the execution alone")
+
+	// Past the freshness window the statement is absent to the estimator: a
+	// stale count must never price a wait. The surface is still fresh (15 s is
+	// nothing against the 10-minute observation window), so the arm isolates
+	// the queue store's own expiry.
+	state(8, &two)
+	stale, ok := manager.predictedSecondsAt("llamacpp", "big.gguf", "uuid-a", 7, 400, 0, 400, base.Add(queueStateFreshness+time.Millisecond))
+	require.True(t, ok)
+	assert.InDelta(t, 7.600, stale, 1e-9, "an expired queue statement prices no wait")
 }
 
 // TestPredictedSeconds_AddsWaitOnTopOfExecutionWithoutReInflating pins
-// R2A-20's no-double-count boundary: the decode term prices the request's
+// R2A-23's no-double-count boundary: the decode term prices the request's
 // execution window; the wait is charged BEFORE that window, on top of it.
 // The fixture's deep samples have walls of wait + prefill + decode (their
 // TTFB carries the slot wait, so the intake's decode fold stays pure
@@ -603,63 +656,97 @@ func TestPredictedSeconds_AddsWaitOnTopOfExecutionWithoutReInflating(t *testing.
 	base := time.Unix(1_700_000_000, 0)
 	storeOllamaShapeSurface(t, manager, base)
 
-	// The same request priced twice at c=6: once joining five in-flight
-	// requests with one free slot (overflow), once with capacity for
-	// all of them (no wait).
-	oneFree, fiveFree := 1, 5
-	waited, ok := manager.predictedSecondsAt("llamacpp", "big.gguf", "uuid-a", 5, &oneFree, 400, 0, 400, base)
+	// The same request priced twice at c=6: once against a ledger of six
+	// behind a ceiling of one (five queued — deep overflow), once against a
+	// ledger the ceiling covers (no wait).
+	ceiling, roomyCeiling := 1, 5
+	require.True(t, manager.applyQueueStateAt(schedulerwire.QueueState{
+		Engine: "llamacpp", Model: "big.gguf", HostUUID: "uuid-a",
+		InFlightPair: 6, Ceiling: &ceiling, Seq: 1, EmittedAtUnixMs: base.UnixMilli(),
+	}, base), "store the overflow statement")
+	waited, ok := manager.predictedSecondsAt("llamacpp", "big.gguf", "uuid-a", 5, 400, 0, 400, base)
 	require.True(t, ok)
-	roomy, ok := manager.predictedSecondsAt("llamacpp", "big.gguf", "uuid-a", 5, &fiveFree, 400, 0, 400, base)
+	require.True(t, manager.applyQueueStateAt(schedulerwire.QueueState{
+		Engine: "llamacpp", Model: "big.gguf", HostUUID: "uuid-a",
+		InFlightPair: 5, Ceiling: &roomyCeiling, Seq: 2, EmittedAtUnixMs: base.UnixMilli(),
+	}, base), "store the roomy statement")
+	roomy, ok := manager.predictedSecondsAt("llamacpp", "big.gguf", "uuid-a", 5, 400, 0, 400, base)
 	require.True(t, ok)
 
 	// The roomy price is the execution alone: c=6 clamps to the bucket-5
 	// multiplier 1.4 ⇒ 2.000 + 5.600 = 7.600 s. The waited price adds the
-	// expected-joiner factor on top: F=1 over the I+1=6 competitors waits
-	// {0,1,2,3,4,5}τ, mean 2.5τ, factor 3.5 ⇒ 7.600 × 3.5 = 26.600 — the
-	// decomposition factor × execution, exact.
+	// expected-joiner factor on top: a ceiling of 1 over the q+1 = 6 joiners
+	// waits {0,1,2,3,4,5}τ, mean 2.5τ, factor 3.5 ⇒ 7.600 × 3.5 = 26.600 —
+	// the decomposition factor × execution, exact.
 	assert.InDelta(t, 7.600, roomy, 1e-9, "the roomy price is the execution alone")
 	assert.InDelta(t, 26.600, waited, 1e-9, "the wait is the expected-joiner factor of the execution, added on top")
 	assert.InDelta(t, 3.5*roomy, waited, 1e-9, "waited = factor × execution: the split, never a re-inflated execution")
 }
 
-// TestPredictedSeconds_NonPositiveStatedSlotsAreNoStatement pins the
-// hardening the shape's review demanded: a stated free-slot count below one
-// is not a statement about capacity. Two reachable wire states produce one —
-// a stale record frozen at slots-in-use == slots-total (the capacity feed
-// went silent with the host full, so stated = 0), and an inconsistent record
-// with usage above the ceiling (stated < 0) — and on a FITTED surface both
-// must price the execution alone. Zero would divide by zero inside the wave
-// arithmetic; negative would price the wait as a discount that ranks the
-// saturated host FIRST, violating the factor ≥ 1 invariant. The guard lives
-// in expectedJoinerWaitFactor itself, so every caller is covered; the
-// doctrine is models.go's "unknown never constrains".
-func TestPredictedSeconds_NonPositiveStatedSlotsAreNoStatement(t *testing.T) {
+// TestPredictedSeconds_NonPositiveStatedCeilingsAreNoStatement pins the
+// hardening the shape's review demanded, re-homed by R2A-23: a stated ceiling
+// below one is not a statement about capacity. The store already normalizes it
+// away (queuestate.go rejects a non-positive stated ceiling as no statement —
+// the same doctrine models.go's non-positive-free-slots guard reached from the
+// occupancy side), and the estimator prices the execution alone. Zero would
+// divide by zero inside the wave arithmetic; negative would price the wait as a
+// discount that ranks the saturated host FIRST, violating the factor ≥ 1
+// invariant. The factor's own guard is defense in depth beneath the store's
+// normalization, so no caller can reach a division.
+func TestPredictedSeconds_NonPositiveStatedCeilingsAreNoStatement(t *testing.T) {
 	manager := NewManager(NewCodec(nopRW{}), time.Second)
 	base := time.Unix(1_700_000_000, 0)
 	storeOllamaShapeSurface(t, manager, base)
 
 	// c=6 (I=5) on the fitted surface prices the 7.600 s execution alone —
 	// the roomy price from the no-double-count pin.
-	statedFull, statedOver := 0, -1
-	secs, ok := manager.predictedSecondsAt("llamacpp", "big.gguf", "uuid-a", 5, &statedFull, 400, 0, 400, base)
-	require.True(t, ok, "a fitted, fresh estimate predicts — a non-positive statement reads as no statement, not unknown")
-	assert.InDelta(t, 7.600, secs, 1e-9, "a stale stated-full record (F=0) prices the execution alone — no panic, no wait")
+	seq := uint64(0)
+	for name, ceiling := range map[string]*int{
+		"stated zero":     func() *int { z := 0; return &z }(),
+		"stated negative": func() *int { z := -3; return &z }(),
+	} {
+		seq++
+		require.True(t, manager.applyQueueStateAt(schedulerwire.QueueState{
+			Engine: "llamacpp", Model: "big.gguf", HostUUID: "uuid-a",
+			InFlightPair: 6, Ceiling: ceiling, Seq: seq, EmittedAtUnixMs: base.UnixMilli(),
+		}, base), "store the %s ceiling statement", name)
+		entry, believed := manager.queueStateAt("llamacpp", "uuid-a", "big.gguf", base)
+		require.True(t, believed, "the entry is present — the ledger count is a statement")
+		assert.Nil(t, entry.ceiling, "%s: the store normalizes a non-positive ceiling to no statement", name)
 
-	secs, ok = manager.predictedSecondsAt("llamacpp", "big.gguf", "uuid-a", 5, &statedOver, 400, 0, 400, base)
-	require.True(t, ok)
-	assert.InDelta(t, 7.600, secs, 1e-9, "an inconsistent record (F<0) prices the execution alone — never a negative discount")
-	assert.Greater(t, secs, 0.0, "the saturated host can never price at or below zero and jump the queue")
+		secs, ok := manager.predictedSecondsAt("llamacpp", "big.gguf", "uuid-a", 5, 400, 0, 400, base)
+		require.True(t, ok, "a fitted, fresh estimate predicts — a non-positive statement reads as no statement, not unknown")
+		assert.InDelta(t, 7.600, secs, 1e-9, "%s prices the execution alone — no panic, no wait", name)
+		assert.Greater(t, secs, 0.0, "the saturated host can never price at or below zero and jump the queue")
+	}
+
+	// Defense in depth: the factor itself never divides by a non-positive
+	// ceiling, whatever caller reaches it with one.
+	zero, neg := 0, -3
+	assert.Equal(t, 1.0, expectedJoinerWaitFactor(6, nil), "no stated ceiling: no statement, factor 1")
+	assert.Equal(t, 1.0, expectedJoinerWaitFactor(6, &zero), "a zero ceiling never divides")
+	assert.Equal(t, 1.0, expectedJoinerWaitFactor(6, &neg), "a negative ceiling never discounts")
 }
 
 // TestPredictedSeconds_DegradesToTodayWithoutFitOrFacts pins the degradation
 // arms: a single-bucket key keeps today's behavior exactly — the fit never
-// runs, so neither the curve nor the wait fires, and a busy-but-has-free-
-// slots owner earns no phantom wait — and an unknown estimate stays unknown
-// however deep the stated overflow: the wait term only rides known estimates
-// and never resurrects one.
+// runs, so neither the curve nor the wait fires, and a proxy stating a deep
+// queue earns no phantom wait on an unfitted surface — and an unknown estimate
+// stays unknown however deep the stated queue: the wait term only rides known
+// estimates and never resurrects one.
 func TestPredictedSeconds_DegradesToTodayWithoutFitOrFacts(t *testing.T) {
 	base := time.Unix(1_700_000_000, 0)
-	noSlots, overflow := 0, 6
+
+	// stateQueueTruth stores one overflowing proxy statement (six in flight
+	// against a ceiling of one) at base for the key.
+	stateQueueTruth := func(manager *Manager) {
+		t.Helper()
+		ceiling := 1
+		require.True(t, manager.applyQueueStateAt(schedulerwire.QueueState{
+			Engine: "llamacpp", Model: "big.gguf", HostUUID: "uuid-a",
+			InFlightPair: 6, Ceiling: &ceiling, Seq: 1, EmittedAtUnixMs: base.UnixMilli(),
+		}, base), "store the overflow statement")
+	}
 
 	t.Run("a single-bucket key prices solo even under stated overflow", func(t *testing.T) {
 		manager := NewManager(NewCodec(nopRW{}), time.Second)
@@ -669,18 +756,20 @@ func TestPredictedSeconds_DegradesToTodayWithoutFitOrFacts(t *testing.T) {
 				WallMs: 6_000, TTFBMs: 2_000, PromptTokens: 400, OutputTokens: 400,
 			}, base), "store the solo sample")
 		}
+		stateQueueTruth(manager)
 		// Hand-computed solo price: 400/200 = 2.000 s prompt + 400/100 =
-		// 4.000 s decode = 6.000 s. With six in flight against no free
-		// slots the price must not gain a wait: the P-B2 gate never let the
-		// fit run, so the admission facts have no curve to ride.
-		stated, ok := manager.predictedSecondsAt("llamacpp", "big.gguf", "uuid-a", overflow, &noSlots, 400, 0, 400, base)
+		// 4.000 s decode = 6.000 s. With the proxy stating six in flight
+		// against a ceiling of one the price must not gain a wait: the P-B2
+		// gate never let the fit run, so the queue truth has no curve to ride.
+		stated, ok := manager.predictedSecondsAt("llamacpp", "big.gguf", "uuid-a", 6, 400, 0, 400, base)
 		require.True(t, ok)
-		assert.InDelta(t, 6.000, stated, 1e-9, "an unfitted key prices solo even under stated overflow")
+		assert.InDelta(t, 6.000, stated, 1e-9, "an unfitted key prices solo even under stated queue overflow")
 	})
 
 	t.Run("a host with no samples stays unknown under stated overflow", func(t *testing.T) {
 		manager := NewManager(NewCodec(nopRW{}), time.Second)
-		_, ok := manager.predictedSecondsAt("llamacpp", "big.gguf", "uuid-a", overflow, &noSlots, 400, 0, 400, base)
+		stateQueueTruth(manager)
+		_, ok := manager.predictedSecondsAt("llamacpp", "big.gguf", "uuid-a", 6, 400, 0, 400, base)
 		assert.False(t, ok, "the wait term cannot resurrect an estimate from nothing")
 	})
 
@@ -690,8 +779,9 @@ func TestPredictedSeconds_DegradesToTodayWithoutFitOrFacts(t *testing.T) {
 			Engine: "llamacpp", Model: "big.gguf", HostUUID: "uuid-a", Bucket: 1,
 			WallMs: 6_000, TTFBMs: 2_000, PromptTokens: 400, OutputTokens: 400,
 		}, base.Add(-observationFreshness)), "store the stale sample")
-		_, ok := manager.predictedSecondsAt("llamacpp", "big.gguf", "uuid-a", overflow, &noSlots, 400, 0, 400, base)
-		assert.False(t, ok, "the P-B4 boundary holds with overflow stated")
+		stateQueueTruth(manager)
+		_, ok := manager.predictedSecondsAt("llamacpp", "big.gguf", "uuid-a", 6, 400, 0, 400, base)
+		assert.False(t, ok, "the P-B4 boundary holds with the queue stated")
 	})
 
 	t.Run("uncached prompt without a prefill rate stays unknown under stated overflow", func(t *testing.T) {
@@ -702,8 +792,9 @@ func TestPredictedSeconds_DegradesToTodayWithoutFitOrFacts(t *testing.T) {
 				WallMs: 4_000, TTFBMs: 0, PromptTokens: 600, OutputTokens: 400,
 			}, base), "store the ttfb-less solo sample")
 		}
-		_, ok := manager.predictedSecondsAt("llamacpp", "big.gguf", "uuid-a", overflow, &noSlots, 600, 0, 200, base)
-		assert.False(t, ok, "uncached prompt work with no prefill rate must not predict as free, overflow stated or not")
+		stateQueueTruth(manager)
+		_, ok := manager.predictedSecondsAt("llamacpp", "big.gguf", "uuid-a", 6, 600, 0, 200, base)
+		assert.False(t, ok, "uncached prompt work with no prefill rate must not predict as free, queue stated or not")
 	})
 }
 
@@ -728,7 +819,7 @@ func TestPredictedSeconds_MatchesTheSpecFormula(t *testing.T) {
 	assert.InDelta(t, 100, estimate.soloRate, 1e-9, "the bucket-1 pooled rate")
 	assert.InDelta(t, 0.3, estimate.contention, 1e-9, "the fitted contention parameter")
 
-	secs, ok := manager.predictedSecondsAt("llamacpp", "big.gguf", "uuid-a", 2, nil, 1_000, 400, 200, base)
+	secs, ok := manager.predictedSecondsAt("llamacpp", "big.gguf", "uuid-a", 2, 1_000, 400, 200, base)
 	require.True(t, ok, "a fitted, fresh estimate predicts")
 	assert.InDelta(t, 6.200, secs, 1e-9, "3.000 s prompt + 3.200 s decode")
 }
@@ -744,14 +835,14 @@ func TestPredictedSeconds_StaleEstimateDegradesTowardUnknown(t *testing.T) {
 
 	known := func(name string, age time.Duration, want float64, delta float64) {
 		t.Run(name, func(t *testing.T) {
-			secs, ok := manager.predictedSecondsAt("llamacpp", "big.gguf", "uuid-a", 2, nil, 1_000, 400, 200, base.Add(age))
+			secs, ok := manager.predictedSecondsAt("llamacpp", "big.gguf", "uuid-a", 2, 1_000, 400, 200, base.Add(age))
 			require.True(t, ok)
 			assert.InDelta(t, want, secs, delta)
 		})
 	}
 	unknown := func(name string, age time.Duration) {
 		t.Run(name, func(t *testing.T) {
-			secs, ok := manager.predictedSecondsAt("llamacpp", "big.gguf", "uuid-a", 2, nil, 1_000, 400, 200, base.Add(age))
+			secs, ok := manager.predictedSecondsAt("llamacpp", "big.gguf", "uuid-a", 2, 1_000, 400, 200, base.Add(age))
 			assert.False(t, ok, "the owner must read unknown, never a degraded-to-zero prediction")
 			assert.Zero(t, secs)
 		})
@@ -765,6 +856,57 @@ func TestPredictedSeconds_StaleEstimateDegradesTowardUnknown(t *testing.T) {
 	// at the window's end itself — see predictedSecondsAt's comment.
 	unknown("at ten minutes the owner is unknown", observationFreshness)
 	unknown("past the window the owner stays unknown", observationFreshness+time.Hour)
+}
+
+// TestPredictedSeconds_StalenessScalesExecutionAndWaitTogether pins the
+// interaction Task 14's review banked as an unpinned minor: the wait lands
+// BEFORE the staleness curve, so the curve scales the whole — execution × wait
+// factor — and the two freshness windows are independent. The fit degrades
+// from five minutes (×1.0) to ten (×1.25); the queue statement expires at
+// fifteen seconds. A stale FIT with a fresh queue therefore prices the product
+// exec × factor × penalty, never one term alone; a stale QUEUE with a fresh
+// fit prices the undegraded execution alone (the wait never rides a stale
+// count). The fixture is the contention series (exec 6.200 at I=2) against a
+// ledger of seven behind a ceiling of two (q=5, the six joiners' waits
+// {0,0,1,1,2,2}τ, mean 1τ, factor 2.0).
+func TestPredictedSeconds_StalenessScalesExecutionAndWaitTogether(t *testing.T) {
+	base := time.Unix(1_700_000_000, 0)
+	ceiling := 2
+
+	// priceAt builds a fresh manager with the contention fit at base and one
+	// queue statement at the given seenAt, then prices at the given now.
+	priceAt := func(t *testing.T, queueSeenAt *time.Time, now time.Time) float64 {
+		t.Helper()
+		manager := NewManager(NewCodec(nopRW{}), time.Second)
+		storeContentionSeries(t, manager, base)
+		if queueSeenAt != nil {
+			require.True(t, manager.applyQueueStateAt(schedulerwire.QueueState{
+				Engine: "llamacpp", Model: "big.gguf", HostUUID: "uuid-a",
+				InFlightPair: 7, Ceiling: &ceiling, Seq: 1,
+				EmittedAtUnixMs: queueSeenAt.UnixMilli(),
+			}, *queueSeenAt), "store the queue statement")
+		}
+		secs, ok := manager.predictedSecondsAt("llamacpp", "big.gguf", "uuid-a", 2, 1_000, 400, 200, now)
+		require.True(t, ok)
+		return secs
+	}
+
+	fresh := base
+	staleFit := base.Add(7*time.Minute + 30*time.Second) // ×1.125: half the 5→10 min curve
+
+	// Fresh fit × fresh queue: the wait rides at full strength.
+	assert.InDelta(t, 12.400, priceAt(t, &fresh, base), 1e-9, "6.200 exec × 2.0 wait factor")
+	// Stale fit × fresh queue: the staleness curve scales the WHOLE — the
+	// product, which is the pin Task 14 banked.
+	product := priceAt(t, &staleFit, staleFit)
+	assert.InDelta(t, 13.950, product, 1e-9, "6.200 × 2.0 × 1.125: the curve degrades execution and wait together")
+	assert.InDelta(t, 12.400*1.125, product, 1e-9, "the product decomposition: waited price × penalty")
+	assert.InDelta(t, 6.975*2.0, product, 1e-9, "and the mirror: degraded execution × factor — order-independent, both pinned")
+	// Stale fit × NO queue: the degraded execution alone.
+	assert.InDelta(t, 6.975, priceAt(t, nil, staleFit), 1e-9, "without queue truth the staleness curve scales the execution alone")
+	// Fresh fit × stale queue (20 s > the 15 s window): the execution alone —
+	// a stale count never prices a wait, however fresh the fit.
+	assert.InDelta(t, 6.200, priceAt(t, &fresh, base.Add(20*time.Second)), 1e-9, "an expired queue statement prices no wait")
 }
 
 // TestPredictedSeconds_ThinDataNeverPredictsBetterThanSolo: P-B2's
@@ -791,11 +933,11 @@ func TestPredictedSeconds_ThinDataNeverPredictsBetterThanSolo(t *testing.T) {
 
 	// Hand-computed solo price: 600/200 = 3.000 s prompt + 200/100 = 2.000 s
 	// decode = 5.000 s.
-	soloPrice, ok := manager.predictedSecondsAt("llamacpp", "big.gguf", "uuid-a", 0, nil, 600, 0, 200, base)
+	soloPrice, ok := manager.predictedSecondsAt("llamacpp", "big.gguf", "uuid-a", 0, 600, 0, 200, base)
 	require.True(t, ok)
 	assert.InDelta(t, 5.000, soloPrice, 1e-9)
 
-	deepPrice, ok := manager.predictedSecondsAt("llamacpp", "big.gguf", "uuid-a", 3, nil, 600, 0, 200, base)
+	deepPrice, ok := manager.predictedSecondsAt("llamacpp", "big.gguf", "uuid-a", 3, 600, 0, 200, base)
 	require.True(t, ok)
 	assert.Equal(t, soloPrice, deepPrice, "unfit data must price concurrency 4 exactly like solo")
 
@@ -807,7 +949,7 @@ func TestPredictedSeconds_ThinDataNeverPredictsBetterThanSolo(t *testing.T) {
 	assert.True(t, estimate.usable)
 	assert.Zero(t, estimate.contention, "a fit slope below zero clamps to the ruled c_fit ≥ 0")
 
-	clampedPrice, ok := manager.predictedSecondsAt("llamacpp", "big.gguf", "uuid-a", 3, nil, 600, 0, 200, base)
+	clampedPrice, ok := manager.predictedSecondsAt("llamacpp", "big.gguf", "uuid-a", 3, 600, 0, 200, base)
 	require.True(t, ok)
 	assert.Equal(t, soloPrice, clampedPrice, "the clamped fit still prices concurrency 4 like solo")
 }
@@ -831,7 +973,7 @@ func TestPredictedSeconds_WithoutSoloAnchorStaysUnknown(t *testing.T) {
 	require.True(t, ok, "the host's samples are stored and fresh")
 	assert.False(t, estimate.usable, "eight deep samples without a solo bucket are not usable")
 
-	secs, ok := manager.predictedSecondsAt("llamacpp", "big.gguf", "uuid-a", 2, nil, 1_000, 400, 200, base)
+	secs, ok := manager.predictedSecondsAt("llamacpp", "big.gguf", "uuid-a", 2, 1_000, 400, 200, base)
 	assert.False(t, ok, "no solo anchor means no prediction, never a guessed one")
 	assert.Zero(t, secs)
 }
@@ -852,11 +994,11 @@ func TestPredictedSeconds_UncachedPromptWithoutPrefillRateStaysUnknown(t *testin
 		}, base), "store the ttfb-less solo sample")
 	}
 
-	_, ok := manager.predictedSecondsAt("llamacpp", "big.gguf", "uuid-a", 0, nil, 600, 0, 200, base)
+	_, ok := manager.predictedSecondsAt("llamacpp", "big.gguf", "uuid-a", 0, 600, 0, 200, base)
 	assert.False(t, ok, "uncached prompt work with no prefill rate must not predict as free")
 
 	// 200 output tokens at 100 t/s decode (wall 4 000 ms, ttfb 0): 2.000 s.
-	secs, ok := manager.predictedSecondsAt("llamacpp", "big.gguf", "uuid-a", 0, nil, 600, 600, 200, base)
+	secs, ok := manager.predictedSecondsAt("llamacpp", "big.gguf", "uuid-a", 0, 600, 600, 200, base)
 	require.True(t, ok, "a fully cached prompt needs no prefill rate")
 	assert.InDelta(t, 2.000, secs, 1e-9)
 }

@@ -18,11 +18,14 @@ import (
 // it cannot be inferred from engine occupancy (the checkpoint-2 drive-5
 // record), so the proxies now ship it (ruling R2A-22).
 //
-// Store-only by ruling: ranking, the comparator, and frame emission do not
-// read it this round — the estimator is re-sourced onto it in the next task.
-// The intake deliberately reports no change so it cannot even wake a
-// recompute pass; the only reads today are the freshness-gated accessor and
-// the scheduler:get-status surface.
+// The estimator reads this store (ruling R2A-23): the admission-wait term in
+// predictedSecondsLocked is re-sourced onto it — the five live drives proved
+// engine occupancy cannot serve as queue state, so the wait's queue depth and
+// release divisor now come from the proxy's stated ledger truth. The intake
+// itself remains store-only: it deliberately reports no change so it cannot
+// even wake a recompute pass — a fresh statement prices the NEXT recompute,
+// and the reads are the estimator's wait term, the freshness-gated accessor,
+// and the scheduler:get-status surface. Frame emission still does not read it.
 //
 // What the pins in queuestate_test.go hold:
 //
@@ -90,10 +93,11 @@ func (m *Manager) applyQueueState(params json.RawMessage) bool {
 }
 
 // applyQueueStateAt stores one statement and reports whether it was applied
-// (a rejected or stale payload says false and changes nothing). Nothing here
-// moves a ranking-relevant value, and the intake deliberately treats the
-// verdict as final rather than as a recompute trigger — store-only, per
-// ruling; the estimator gains a reader in the next task.
+// (a rejected or stale payload says false and changes nothing). The intake
+// remains store-only per ruling: nothing here moves a ranking-relevant value
+// and it treats the verdict as final rather than as a recompute trigger —
+// the estimator's wait term reads the store at ranking time (R2A-23), so a
+// fresh statement prices the next pass without the intake ever waking one.
 func (m *Manager) applyQueueStateAt(state schedulerwire.QueueState, seenAt time.Time) bool {
 	// T2's guard, verbatim in force: a tuple missing any piece belongs to no
 	// key, and folding it would attribute queue truth to a phantom host or
@@ -114,10 +118,10 @@ func (m *Manager) applyQueueStateAt(state schedulerwire.QueueState, seenAt time.
 	}
 	// A stated ceiling at or below zero is no statement: it is the unknown
 	// the producer side already calls it (the proxy's freshSlotCeiling reads
-	// a stated zero as "no bound") and the same reading models.go's
-	// non-positive-free-slots guard reached from the other side — unknown
-	// never constrains, and a stored zero here would become exactly the
-	// phantom bound that ruling deleted.
+	// a stated zero as "no bound"). Unknown never constrains: a stored zero
+	// here would become exactly the phantom bound the five-drive finding
+	// retired, and expectedJoinerWaitFactor's own ceiling<1 guard sits
+	// beneath this normalization as defense in depth.
 	if state.Ceiling != nil && *state.Ceiling > 0 {
 		ceiling := *state.Ceiling
 		entry.ceiling = &ceiling
@@ -148,6 +152,9 @@ func (m *Manager) applyQueueStateAt(state schedulerwire.QueueState, seenAt time.
 // queueStateAt returns the statement for one triple that is still fresh at
 // now. Absent and stale are deliberately indistinguishable — never a zero
 // read as an idle opinion — the observationEstimates rule at queue cadence.
+// waitEmaMs rides along for the drive-6 engagement diagnostic and the
+// cross-check against the formula's expectation; it is NEVER a pricing input
+// (R2A-24: one canonical source, expectedJoinerWaitFactor's formula).
 func (m *Manager) queueStateAt(engine, host, model string, now time.Time) (queueStateEntry, bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -155,6 +162,9 @@ func (m *Manager) queueStateAt(engine, host, model string, now time.Time) (queue
 }
 
 // freshQueueStateLocked is queueStateAt for a caller that already holds m.mu.
+// Its pricing caller is predictedSecondsLocked, which reads only inFlightPair
+// and ceiling: waitEmaMs is the diagnostic EMA, never an input to the price
+// (R2A-24).
 func (m *Manager) freshQueueStateLocked(engine, host, model string, now time.Time) (queueStateEntry, bool) {
 	entry, ok := m.queueStates[queueStateKey{engine: engine, host: host, model: model}]
 	if !ok || now.Sub(entry.seenAt) > queueStateFreshness {
