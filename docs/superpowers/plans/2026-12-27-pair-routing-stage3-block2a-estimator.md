@@ -1609,3 +1609,362 @@ expected-joiner-still-mispriced-under-batched-release, drive 6
 queue-truth-wait-structurally-cannot-fire-under-admission-control), so per the
 debugging discipline: STOP. The requester's re-disposition is required before
 any further drive. Block two stays stopped.
+
+
+## Checkpoint 2 re-grade record (execution scope)
+
+Task 20, 2026-12-28 (MST). The estimator is re-graded against the truth its
+scope owns — the measured EXECUTION WINDOW — from the STORED drive-5 and
+drive-6 data. No new traffic; no re-drive of the retired client-wall
+statistic; the hub stays untouched (stated explicitly below). Estimator at
+`3bc47aaa` ("refactor(scheduler): retire the admission wait term to
+execution-cost scope"). Committed fixture:
+`services/nvpair-job-scheduler/drive56_replay_test.go`.
+
+### The rulings this record executes
+
+**R2A-26** (task 19, shipped at `3bc47aaa`): the estimator is an
+EXECUTION-COST predictor. The admission policy (§6.9.1) owns QUEUE cost,
+permanently. `expectedJoinerWaitFactor`, the fresh-queue-state read, and the
+multiplication in `predictedSecondsLocked` are DELETED — the wait lineage
+(R2A-16..20, re-sourced onto queue truth by R2A-23) proved structurally
+unable to fire (drive 6: 0 of 36 priced rows; the mechanisms mutually
+exclusive) and was retired, not left inert. The queue-state wire, store, and
+status surface stay, reclassified as documented diagnostics.
+
+**R2A-27** (binding, task 20 — CP2 acceptance, final scope): per loaded
+engine, per level at c≥4, PRIMARY = mean relative error of predicted seconds
+vs EXECUTION-WINDOW actual within ±25%, zero unknowns. p50 recorded, never
+gates. Escalation line printed either way. Saturation mechanics stay
+PROVEN-ENGAGED, not graded as error: clamp firing, ledger/429 admission
+behavior, queueStates diagnostic presence. Requests rejected pre-dispatch
+(429s) carry no execution window by definition — excluded with disclosed
+counts, NEVER imputed. UNKNOWN rows: R-D doctrine unchanged (counted, never
+imputed). This replaces the retired client-wall statistic; the six-drive
+wall-based records stay as-is (append-only).
+
+### The window: definition and exact field pair
+
+Execution window = `wallMs − ttfbMs`, defined by the NDJSON field pair
+(`ttfbMs`, `wallMs`). This is the client-side counterpart of the proxy
+observation's `[committedAt, completion)` decode window — the span the fit's
+decode rate is learned on. The Go source states the equivalence: "decode time
+is wall minus time-to-first-token — the window the intake already folds,
+spanning generation exactly" (`observations.go`, estimateSoloRate;
+`schedulerwire.go`: committedAt is "the start of the window the concurrency
+is measured over"). The FULL wall — what drives 3–6 graded against — IS the
+retired client-wall statistic: it folds the engine-internal queueing that
+never was the estimator's to price. Drive-6's ollama c8 proves the split on
+the stored data: the decode window is constant 1016–1022 ms across all four
+waves while TTFB climbs 11 → 1034 → 2062 → 3086 ms — the engine-internal
+wave waits live ENTIRELY in TTFB. 429'd rows carry `ttfbMs = null`: NO
+execution window by definition — excluded with disclosed counts, never
+imputed.
+
+**Prefill residual (disclosed):** the prediction includes prefill
+(promptEst/prefillRate) while the execution window excludes it. Measured
+residual share of predicted seconds across the re-grade: drive-5 — llama 4.1%,
+ollama 5.7–5.8%, vLLM 1.1–1.2%; drive-6 — llama 1.3%, ollama 5.3–5.4%, vLLM
+1.3–1.4%. Small on these drives; it is the prediction's prompt-work term,
+not a window mismatch to fix.
+
+### Method
+
+- **Data:** stored drive-5/6 NDJSON (filler, fill2, graded passes) and the
+  stored per-row states/prices (`grade5-rows.json`, `grade6-rows.json`). No
+  new traffic. The hub (broker 95695, engines 95706/95707/95775) was left
+  exactly as drive 6 left it — the re-grade needed no run, so no hub
+  discipline was exercised and nothing was rebuilt, swapped, or restored.
+- **Mirror:** `mirror7.mjs` — an exact port of `predictedSecondsLocked` @
+  `3bc47aaa` with the wait term DELETED (contention multiplier + clamp,
+  cold-load prefill, and staleness intact; staleness composes last). The
+  diff `ca0776ab..3bc47aaa` confirms the execution path is otherwise
+  identical. Re-validated against the estimator's OWN fixture arms at
+  `3bc47aaa` by `fixture-check7.mjs`: **76/76 arms pass**. The arm count
+  shrank from mirror6's 1,822 @ `ca0776ab` — honestly: the envelope sweep,
+  the wave-quanta arms, the decomposition arms, and the drive-5 attribution
+  columns retired WITH the wait term. What remains covers the full
+  production-pricing surface at this commit: the fit-level pins (solo anchor
+  gates, P-B2 contention gates), the unit pins (clamp arms, below-gate solo
+  pricing, the re-pinned pre-wait ladder 6.700/7.000/7.600×4, spec formula
+  6.200, staleness 6.200/6.975/7.750 + unknown boundary, thin-data
+  never-better-than-solo, no-anchor and no-prefill-rate unknowns), and the
+  drive-4 replay read-back + execution-fidelity arms (1.050/1.060/1.443/
+  3.880). The restored evidence tests and the drive-5 attribution test use
+  TEST-LOCAL helpers over the retired term — disclosed out of mirror scope
+  (task-19 report: they "call no production pricing path"). A stale mirror
+  voids the re-grade; no arm mismatched.
+- **Arithmetic audit:** every priced term's operation order was verified
+  identical between the mirror and `predictedSecondsLocked` (pooled decode
+  rate, contention least-squares, clamped piecewise-linear interpolation,
+  prefill quotient, staleness composition) — bit-identical prices are the
+  expectation, and the identity cross-checks confirm it on the real data:
+  drive-6 **36/36 exact string identity** (every drive-6 factor was 1, so
+  the execution-only price must equal the stored price to the last digit);
+  drive-5 **48/48 within 0.002** (stored predS is 3-decimal, factor
+  4-decimal — rounding tolerance only).
+- **Per-request predicted state:** the drives-5/6 reconstruction UNCHANGED —
+  overlap-integral bucket labels, surface-forced resolution against the
+  scheduler's OWN recorded status surfaces, drop-log ground truth matched
+  one-to-one, fold at dispatch. The fold/label/match/resolution machinery is
+  carried byte-identical from grade6 (mechanics verified identical across
+  grade5↔grade6).
+- **State that no longer feeds pricing (R2A-26):** the queue state
+  (`inFlightPair`/ceiling/wait EMA — drive-6's queue-truth inputs) and the
+  capacity `freeSlots` (drive-5's F) are NOT read by the re-grade, and no
+  production pricing path reads them at `3bc47aaa`. The queue-states wire,
+  store, and status surface ship as documented diagnostics — their presence
+  is engagement evidence for the admission side, not an estimator input.
+- **State that does feed pricing:** the per-request folded surface at
+  dispatch (bucket counts and sums → solo anchor, contention fit, clamped
+  multiplier), the request shape (expectedConcurrency I = c−1; promptEst =
+  engine-stated promptTokens; cacheEst = 0; outputEst = 256), and the
+  dispatch age (staleness — which never exceeds 4.8 s on these drives).
+- **Gate reproduction:** every recorded status surface reproduced —
+  drive-5 **42/42**, drive-6 **48/48** — counts exact after surface-forced
+  resolutions (drive-5: 6 — llamacpp c8 wave-1 rows seq 30–32 of the filler
+  AND graded passes, bucket 5 → 4; drive-6: 2 — llamacpp c8 seq 31–32 of the
+  filler pass), rates within clock tolerance. ANY gate failure would void
+  the grading; none occurred.
+- **Committed fixture:** `drive56_replay_test.go` (scheduler tree) embeds
+  both drives' foldable intake (surface-forced labels, actual stored
+  timings/tokens), folds it through `applyObservationAt` in completion order
+  — the production fold, per-request state arising naturally, the drive-4
+  honesty standard — and prices every grade row through the FULL estimator
+  (`predictedSecondsAt`: fitted gate, contention multiplier + clamp,
+  prefill/cold-load, staleness). Three tests: row-for-row identity against
+  the re-grade (price, per-request bucket state, multiplier, dispatch age —
+  84 rows), the R2A-27 per-level gate (mean ±25%, zero unknowns, p50
+  recorded, escalation line either way, combined logged for ratification),
+  and the engagement proof (clamp bound on every c8 row; curve flat from
+  x=7 to x=47 past the populated range on the drive-end surface; above the
+  solo anchor). This closes the task-18 reviewer's mandatory-before-ship
+  follow-up (drive-5 surfaces through the full estimator). The surface-import
+  method is documented in the file header. Suites green at commit:
+  `go test -count=1 -race ./...` (scheduler) and
+  `go test -count=1 -run TestScheduler ./...` (services/tests).
+
+### Per-engine per-level results vs execution truth (R2A-27)
+
+Drive 5, re-graded (every level n=8, zero unknowns):
+
+| engine | c4 mean | c4 p50 | c8 mean | c8 p50 | combined mean | combined p50 | gate |
+|---|---|---|---|---|---|---|---|
+| llama.cpp | +0.11% | +2.90% | +6.35% | +9.66% | +3.23% | +4.14% | **PASS** |
+| ollama | +12.01% | +13.55% | +15.95% | +16.33% | +13.98% | +15.65% | **PASS** |
+| vLLM | −1.89% | −1.47% | −4.94% | −4.89% | −3.42% | −2.92% | **PASS** |
+
+Drive 6, re-graded:
+
+| engine | c4 mean | c4 p50 | c8 mean | c8 p50 | combined mean | combined p50 | gate |
+|---|---|---|---|---|---|---|---|
+| llama.cpp | −10.41% (n=4) | +3.34% | UNGRADEABLE (8× 429 pre-dispatch) | — | −10.41% (n=4) | +3.34% | **PASS at c4**; c8 disclosed, never imputed |
+| ollama | +6.93% | +6.51% | +6.22% | +6.32% | +6.57% | +6.32% | **PASS** |
+| vLLM | +1.23% | +1.26% | +1.18% | +1.23% | +1.21% | +1.23% | **PASS** |
+
+**Escalation line (printed either way):** no per-level mean falls outside
+±25% — stated. **Unknowns: zero** across both drives (R-D doctrine
+unchanged). The sign pattern is worth one line: drive-5's llama c8 and ollama
+levels price slightly HIGH (+6.35%, +15.95%) and drive-6's ollama/vLLM price
+slightly HIGH (+6.22%, +1.18%) — the execution-only predictor errs toward
+pessimism on these surfaces, inside the band everywhere.
+
+### Before → after: all six drives + this re-grade
+
+Drives 1–2 are VOID (no engagement surface; raw records deleted — per-level
+unrecoverable, only the combined p50 as recorded, in fractions, carried from
+the drive-6 record). Drives 3–6 are the WALL-BASED gradings as recorded
+(R2A-14 old-linear; R2A-16 wait @ rest-capacity; R2A-20 expected-joiner @
+per-request occupancy; R2A-23 expected-joiner @ deployed queue state). The
+re-graded rows (5′, 6′) grade the SAME stored data against the EXECUTION
+WINDOW under R2A-27. Error = (predicted − actual)/actual.
+
+llama.cpp:
+
+| drive | c4 mean | c4 p50 | c8 mean | c8 p50 | combined mean | combined p50 |
+|---|---|---|---|---|---|---|
+| 1 (VOID) | n/a | n/a | n/a | n/a | n/a | −0.308 |
+| 2 (VOID) | n/a | n/a | n/a | n/a | n/a | −0.285 |
+| 3 (wall) | −7.19% | −6.50% | +1.43% | +36.10% | −2.88% | −6.50% |
+| 4 (wall) | −1.30% | −0.74% | +186.17% | +298.68% | +92.44% | +66.18% |
+| 5 (wall) | +18.45% | +44.71% | +221.69% | +235.23% | +120.07% | +104.18% |
+| **5′ (execution truth)** | **+0.11%** | **+2.90%** | **+6.35%** | **+9.66%** | **+3.23%** | **+4.14%** |
+| 6 (wall) | −15.14% (n=4) | −2.77% | UNGRADEABLE (8× 429) | — | −15.14% (n=4) | −2.77% |
+| **6′ (execution truth)** | **−10.41% (n=4)** | **+3.34%** | **UNGRADEABLE (8× 429)** | **—** | **−10.41% (n=4)** | **+3.34%** |
+
+ollama:
+
+| drive | c4 mean | c4 p50 | c8 mean | c8 p50 | combined mean | combined p50 |
+|---|---|---|---|---|---|---|
+| 1 (VOID) | n/a | n/a | n/a | n/a | n/a | −0.528 |
+| 2 (VOID) | n/a | n/a | n/a | n/a | n/a | −0.522 |
+| 3 (wall) | −43.01% | −52.60% | −40.96% | −43.40% | −41.99% | −52.60% |
+| 4 (wall) | +23.44% | +3.18% | +218.89% | +205.92% | +121.16% | +90.72% |
+| 5 (wall) | −8.91% | −16.80% | −40.66% | −43.03% | −24.79% | −43.03% |
+| **5′ (execution truth)** | **+12.01%** | **+13.55%** | **+15.95%** | **+16.33%** | **+13.98%** | **+15.65%** |
+| 6 (wall) | −34.41% | −46.32% | −45.19% | −47.41% | −39.80% | −47.03% |
+| **6′ (execution truth)** | **+6.93%** | **+6.51%** | **+6.22%** | **+6.32%** | **+6.57%** | **+6.32%** |
+
+vLLM:
+
+| drive | c4 mean | c4 p50 | c8 mean | c8 p50 | combined mean | combined p50 |
+|---|---|---|---|---|---|---|
+| 1 (VOID) | n/a | n/a | n/a | n/a | n/a | −0.361 |
+| 2 (VOID) | n/a | n/a | n/a | n/a | n/a | −0.365 |
+| 3 (wall) | −3.25% | −1.90% | +43.20% | +43.20% | +19.97% | +43.20% |
+| 4 (wall) | +0.78% | +0.86% | −0.38% | −0.38% | +0.20% | +0.58% |
+| 5 (wall) | −3.37% | −2.90% | −6.33% | −6.33% | −4.85% | −3.93% |
+| **5′ (execution truth)** | **−1.89%** | **−1.47%** | **−4.94%** | **−4.89%** | **−3.42%** | **−2.92%** |
+| 6 (wall) | −0.27% | −0.11% | −0.27% | −0.27% | −0.27% | −0.27% |
+| **6′ (execution truth)** | **+1.23%** | **+1.26%** | **+1.18%** | **+1.23%** | **+1.21%** | **+1.23%** |
+
+**Attribution correction (carried from the drive-6 record, verified there
+before carrying):** the task text's "+221.69 ollama c8" was a MISLABEL —
++221.69% is drive-5 LIVE **llama.cpp** c8 (the F=1 misfire), an OVERPRICING
+against the RETIRED client-wall statistic; drive-5 ollama c8 −40.66% and
+drive-6 ollama c8 −45.19% were UNDERPRICINGS against the same retired
+statistic — the engine-internal waits they folded went unpriced. Both are
+plainly not execution-truth numbers. Execution truth, stated fresh on the
+same stored data: drive-5 llama c8 **+6.35%** (n=8), drive-6 ollama c8
+**+6.22%** (n=8). The wall-based FAIL verdicts of drives 5 and 6 STAND as
+history — this re-grade retires the statistic they measured; it does not
+retroactively pass the drives that graded against it.
+
+### 429 exclusion census (disclosed counts, never imputed)
+
+| drive | engine | pass:level | rejections | window? |
+|---|---|---|---|---|
+| 5 | llama.cpp | fill2:c8 | 8 | none (ttfbMs null) |
+| 6 | llama.cpp | fill2:c8 | 8 | none |
+| 6 | llama.cpp | graded:c4 | 4 | none |
+| 6 | llama.cpp | graded:c8 | 8 | none |
+| 5/6 | ollama, vLLM | — | 0 | — |
+
+All rejections rode llamacpp's single-owner admission path (nodeKnownFull,
+ledger-capped): pre-dispatch, so no execution window exists by definition.
+They shaped nothing — excluded from every fold, counted here, never imputed.
+
+**Dropped-but-graded disclosure (new in this record):** a broker drop
+("engine and PAIR disagree about in-flight requests") excludes the row from
+the SURFACE; it does not erase the client's request. The re-grade — exactly
+as the original drive-5/6 gradings did — still GRADED dropped rows against
+their own client-observed execution windows: **27 of 84** (drive-5: llama 5 —
+seq 21/25/29/33/36, vLLM 9 — seq 85/86/89/90/93–97; drive-6: llama 2 — seq
+22/23, vLLM 11 — seq 85–87/89/90/94–99; ollama saw no drops). The identity
+cross-checks covered every one of them. Broker drop census: drive-5 43
+in-window (llama 15, vLLM 28); drive-6 43 in-window (llama 14, vLLM 29) plus
+5 excluded smoke drops outside the pass window (disclosed by id and time in
+the grader output).
+
+### Engagement (proven, not graded — R2A-27)
+
+- **Clamp firing:** the R2A-17 clamp binds on every c8 row that exists —
+  x = 7 sits past the deepest populated bucket (x ≤ 4) on every surface these
+  drives produced. The committed fixture asserts the bound per row
+  (multiplier == the populated curve's running-max multiplier) on drive-5's
+  8+8+8 c8 rows and drive-6's ollama/vLLM 8+8; drive-6 llama has no c8 rows
+  (all 429). It also proves the curve FLAT past the populated range (price at
+  x=7 == price at x=47 on the drive-end surface) and ABOVE the solo anchor.
+- **Contention curve live on every priced row:** multiplier > 1 on 84/84
+  rows — drive-5: llama 1.4903–1.4936, ollama 1.3240–1.3418, vLLM
+  1.7349–1.8300; drive-6: llama 1.5055 constant (one dispatch state),
+  ollama 1.2204–1.2261, vLLM 1.7082–1.8040.
+- **queueStates diagnostic presence:** proven (the drive-6 record + the
+  stored status surfaces carry them); NOT a pricing input at `3bc47aaa` —
+  the re-grade reads none, and the fixture reads none.
+- **Ledger/429 admission mechanics:** proven via the census above (28
+  rejections across the two drives' stored data, all pre-dispatch); NOT
+  graded as estimator error — the admission policy owns queue cost.
+- **Staleness:** never fires on these drives — max dispatch age 4.8 s
+  (drive-5) / 4.0 s (drive-6), against the 5-min growth start. The >5-min
+  degradation and the 10-min unknown boundary are unit-pinned
+  (`observations_test.go`), not drive-exercised — disclosed.
+- **Cold load:** no cold-load-labeled row survives these drives (the 60-s
+  ttfb cap excluded no graded row); the warmup rows carry the cold-start
+  TTFB into bucket 1, and the prefill path folds real bucket-1
+  prompt/TTFB sums on every row.
+
+### Gate-scope ratification (for the requester)
+
+R2A-27's letter is PER LEVEL: "per loaded engine, per level at c≥4". The
+pending deviation carried in the drive-6 record (the shipped oracle grades
+the per-engine COMBINED mean) is resolved by the ruling itself: per-level is
+the acceptance statistic; the combined figure prints beside it, execution
+truth in hand — reference, not gate. Side by side, both drives:
+
+| engine | drive | c4 mean (gate) | c8 mean (gate) | combined c≥4 mean (reference) |
+|---|---|---|---|---|
+| llama.cpp | 5 | +0.11% (PASS) | +6.35% (PASS) | +3.23% |
+| llama.cpp | 6 | −10.41% (PASS, n=4) | UNGRADEABLE (8× 429) | −10.41% (n=4) |
+| ollama | 5 | +12.01% (PASS) | +15.95% (PASS) | +13.98% |
+| ollama | 6 | +6.93% (PASS) | +6.22% (PASS) | +6.57% |
+| vLLM | 5 | −1.89% (PASS) | −4.94% (PASS) | −3.42% |
+| vLLM | 6 | +1.23% (PASS) | +1.18% (PASS) | +1.21% |
+
+### Thin-coverage decision (deliverable 4): SKIP — hub untouched
+
+The named risk was llama c8 ("n=4 admitted rows post-429"). The re-grade's
+own census settles it from the data: drive-5 llama c8 = **8/8 admitted with
+derivable windows**; drive-6 llama c8 = 0/8 (all 429). The re-grade-span
+execution-window sample for llama c8 is **n=8 — not thin** — and the level
+gates on it (PASS, +6.35%, zero unknowns), corroborated by drive-5's c4
+(n=8, +0.11%). The brief's "n=4" figure matches drive-6 llama c4
+(post-429), which grades on its own (−10.41%, n=4, zero unknowns). No
+engine-level is too thin to gate: **no ladder, no new run**. The hub stays
+untouched — broker 95695 and engines 95706/95707/95775 left exactly as drive
+6 left them; the re-grade used stored data only. This is NOT drive 7 and
+does not revive the wall statistic.
+
+### Honesty ledger
+
+1. The re-grade grades the SAME stored data drives 5 and 6 already measured.
+   The numbers changed because the STATISTIC changed (execution window
+   instead of full wall), not because any data changed.
+2. The wall-based FAIL verdicts of drives 5 and 6 stand as history. This
+   record retires the statistic; it does not retroactively pass the drives.
+3. The attribution correction is carried verified: +221.69 is llama c8
+   (overpricing vs the retired wall stat); ollama's −40.66/−45.19 are
+   underpricings vs the same stat. The mislabeled pairing is flagged, not
+   propagated.
+4. Drive-6 llama c8 stays UNGRADEABLE in that drive — disclosed with its
+   census, never imputed, never laundered into a pass. The level's R2A-27
+   gate rests on drive-5's n=8.
+5. The bucket labels are the RECONSTRUCTION's surface-forced labels, not
+   proxy-origin labels; they reproduce every recorded status surface exactly
+   (42/42, 48/48) and the forced resolutions are disclosed (6 + 2, all
+   llamacpp c8 wave-1 rows). The production fold trusts the incoming label
+   exactly as it trusts the proxy's.
+6. 27 of 84 graded rows are broker-dropped yet graded — disclosed above;
+   same behavior as the original gradings, covered by the identity
+   cross-checks.
+7. The mirror's arm count shrank 1,822 → 76 with the wait lineage —
+   disclosed; the remaining arms cover the full production-pricing surface
+   at `3bc47aaa`, and the arithmetic audit + 84-row identity cross-check
+   carry the rest.
+8. Staleness and cold-load paths are NOT drive-exercised (max age 4.8 s; no
+   cold-load labels survive) — disclosed; both are unit-pinned.
+9. The prefill residual (prediction includes prefill; window excludes it) is
+   disclosed with measured figures (1.1–5.8% of predicted seconds).
+10. p50 is recorded and never gates; the escalation line is printed either
+    way (none needed); unknowns are counted and never imputed (zero this
+    re-grade).
+11. The combined figures print beside the per-level gates for
+    ratification; R2A-27's letter is per-level — the ruling resolved the
+    pending deviation.
+12. The fixture's expected values come from the re-grade's stored outputs
+    (an independent JS implementation), not from the Go estimator — the
+    identity test cannot pass by reproducing the implementation's own bugs.
+
+### Disposition
+
+**PASS — Checkpoint 2 is CLOSED.** Every loaded engine, per level, on every
+gradeable execution-window sample: mean within ±25% (11 of 11 gradeable
+levels across the re-graded drives 5 and 6), zero unknowns; the single level
+without a sample (drive-6 llamacpp c8) is disclosed with its census, and the
+level as a whole gates on drive-5's n=8 (PASS, +6.35%). Engagement proven
+(clamp on every c8 row, curve live on all 84 priced rows, flat past the
+populated range, queueStates diagnostic present, admission mechanics proven
+not graded). Escalation line printed: none needed. The committed fixture
+(`drive56_replay_test.go`) closes the task-18 reviewer's
+mandatory-before-ship follow-up. The whole-branch review is the block's
+final gate.
