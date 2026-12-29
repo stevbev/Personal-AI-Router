@@ -147,6 +147,10 @@ func metricsText(processing, deferred int) string {
 type capacityRoute struct {
 	status int
 	body   string
+	// location, when set, is sent as a Location header so a route can
+	// actually offer a redirect — a 3xx without one is never followed and
+	// never reaches a refusal policy.
+	location string
 }
 
 func ok(body string) capacityRoute { return capacityRoute{status: http.StatusOK, body: body} }
@@ -177,7 +181,11 @@ func capacityTransport(t *testing.T, routes map[string]capacityRoute, hits map[s
 		if !found {
 			route = refused(http.StatusNotFound, `{"error":{"code":404,"message":"not found","type":"invalid_request"}}`)
 		}
-		return &http.Response{StatusCode: route.status, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(route.body))}, nil
+		resp := &http.Response{StatusCode: route.status, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(route.body))}
+		if route.location != "" {
+			resp.Header.Set("Location", route.location)
+		}
+		return resp, nil
 	})}
 }
 
@@ -2839,14 +2847,22 @@ func TestFetchEngineAuth_SendsTheBearerOnlyWhenGivenOne(t *testing.T) {
 		"a credential rides only when one is given; an empty bearer never sets the header")
 }
 
+// A 3xx only tests the refusal policy if it actually offers the redirect:
+// a bodyless 302 never reaches CheckRedirect, so without a Location route
+// this test would pass even with the override deleted. The target route is
+// served, so any client that followed would turn this into a success.
 func TestFetchEngineAuth_KeepsRefusingRedirectsForAuthenticatedReads(t *testing.T) {
 	ex := llamaTestExecutor(t, "strata")
+	hits := map[string]int{}
 	ex.client = capacityTransport(t, map[string]capacityRoute{
-		"/slots": refused(http.StatusFound, `{"redirected":true}`),
-	}, nil)
+		"/slots":     {status: http.StatusFound, location: "/elsewhere"},
+		"/elsewhere": ok(`[]`),
+	}, hits)
 
 	_, err := ex.fetchEngineAuth(context.Background(), 8123, "/slots", "k1")
 	var st *engineHTTPStatusError
 	require.ErrorAs(t, err, &st)
 	assert.Equal(t, http.StatusFound, st.code, "the redirect itself is the answer: a bearer never rides a redirect to another engine")
+	assert.Equal(t, 1, hits["/slots"], "one request, answered with the redirect")
+	assert.NotContains(t, hits, "/elsewhere", "the redirect was never followed — following it would carry the bearer to another engine")
 }
