@@ -1,0 +1,125 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+// The Strata capacity reader. Strata states its capacity on three surfaces
+// of the serving process, all keyless when the operator starts it with
+// --no-api-key (the spelling PAIR's own manifest fixes):
+//
+//   - /health answers which model the instance owns and whether it is
+//     resident. Strata serves exactly one model per instance; the unloading
+//     is real (the model is evicted from RAM/GPU when idle), so residency
+//     is a load-bearing fact, not decoration.
+//   - /slots answers one object per materialized slot with a busy flag and
+//     the slot's configured context. The list is elastic: empty before the
+//     pool materializes and after eviction, full while the engine runs the
+//     model. An empty list is therefore "no pool right now", never "a pool
+//     of zero" — the latter would make a working engine look at capacity to
+//     downstream consumers that honor stated ceilings.
+//   - /metrics' live block answers the queue depth. It is the garnish
+//     fact: a read failure here voids only the queue.
+//
+// The authority pair is health+slots: either failing fails the whole read,
+// because without residency an empty slot list cannot be told from
+// "unmaterialized" and without the list no pool fact has grounding.
+// /status is deliberately not read: observed in the fleet it serves stale
+// phase and token fields after an unload, while /metrics.live is freshly
+// stamped, so the queue comes from the surface that proves it lives.
+
+package main
+
+import (
+	"context"
+	"fmt"
+	"log/slog"
+	"time"
+)
+
+// strataHealthDoc is the /health shape the reader reads.
+type strataHealthDoc struct {
+	Model  string `json:"model"`
+	Loaded bool   `json:"loaded"`
+}
+
+// strataSlotDoc is one /slots entry. n_prompt_tokens is read and ignored:
+// it is a live token count, and no record field wants it.
+type strataSlotDoc struct {
+	NCTX         int  `json:"n_ctx"`
+	IsProcessing bool `json:"is_processing"`
+}
+
+// strataMetricsDoc is the /metrics slice the reader reads.
+type strataMetricsDoc struct {
+	Live struct {
+		Queued *int `json:"queued"`
+	} `json:"live"`
+}
+
+// readStrataCapacity reads one Strata instance's capacity per the design's
+// state table: a loaded engine with a materialized pool states ceiling,
+// usage, queue, and per-slot context; a loaded engine with an empty pool
+// states residency and queue but withholds every pool counter; an evicted
+// model is listed with Loaded false and no capacity claims; a refusal or a
+// nameless health answer fails the read so the sweep publishes the honest
+// all-unknown sample.
+func (e *Executor) readStrataCapacity(ctx context.Context, engine string, port int) (engineCapacitySample, error) {
+	sample := engineCapacitySample{ObservedAt: time.Now()}
+
+	var health strataHealthDoc
+	if err := e.readEngineState(ctx, port, "/health", &health); err != nil {
+		return sample, fmt.Errorf("strata health: %w", err)
+	}
+	if health.Model == "" {
+		// A Strata instance without a named model is a shape the fleet must
+		// never show: an empty-string row would pose an inventory claim the
+		// engine did not make, and dropping the row would silently shrink a
+		// routing entry. Failing the read lands the all-unknown sample.
+		return sample, fmt.Errorf("strata health states no model name")
+	}
+
+	var slots []strataSlotDoc
+	if err := e.readEngineState(ctx, port, "/slots", &slots); err != nil {
+		return sample, fmt.Errorf("strata slots: %w", err)
+	}
+
+	// Garnish fact: an absent or unreadable /metrics voids the queue alone.
+	var metrics strataMetricsDoc
+	if err := e.readEngineState(ctx, port, "/metrics", &metrics); err != nil {
+		slog.Debug("strata metrics unreadable", "engine", engine, "err", err)
+	} else {
+		sample.QueueLength = metrics.Live.Queued
+	}
+
+	row := modelCapacity{
+		Loaded:       health.Loaded,
+		ServingModel: &health.Model,
+	}
+	if len(slots) > 0 {
+		busy := 0
+		for _, slot := range slots {
+			if slot.IsProcessing {
+				busy++
+			}
+		}
+		total := len(slots)
+		sample.SlotsTotal = &total
+		sample.SlotsInUse = &busy
+		// The same pointer serves both counters deliberately: for Strata the
+		// busy slots ARE the model's in-flight requests — one model per
+		// instance, one request per slot — so the engine-level and row-level
+		// figures are one fact, and nothing downstream mutates a sample's
+		// pointers, only copies them into fresh wire values.
+		row.InFlightEngine = &busy
+		// One model per instance means one slot sizing; the first entry's
+		// window is that model's. A future multi-sizing build would need a
+		// unanimity rule like llama.cpp's, not this line.
+		ctxPerSlot := slots[0].NCTX
+		row.ContextPerSlot = &ctxPerSlot
+	}
+	sample.Models = map[string]modelCapacity{health.Model: row}
+
+	slog.Debug("read strata capacity",
+		"engine", engine, "port", port,
+		"loaded", health.Loaded, "pool", len(slots),
+	)
+	return sample, nil
+}

@@ -151,6 +151,8 @@ func (e *Executor) readEngineCapacity(ctx context.Context, engine string, port i
 		return e.readLMStudioCapacity(ctx, engine, port)
 	case "ollama":
 		return e.readOllamaCapacity(ctx, engine, port)
+	case "strata":
+		return e.readStrataCapacity(ctx, engine, port)
 	default:
 		slog.Debug("engine capacity not read", "engine", engine, "reason", "no capacity surface")
 		return engineCapacitySample{ObservedAt: time.Now()}, nil
