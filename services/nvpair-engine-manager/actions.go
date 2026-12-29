@@ -126,7 +126,11 @@ func (e *Executor) dispatchAction(ctx context.Context, st *engineState, engine, 
 	}
 	requestURL := fmt.Sprintf("http://127.0.0.1:%d%s", port, path)
 
-	var body io.Reader
+	// Params go in the query string or the request body, never both. The
+	// body travels as raw params so every attempt can rebuild its own
+	// reader: the first attempt consumes it, and a retry that reused it
+	// would silently send an empty body to a mutating action.
+	bodyParams := false
 	if act.HTTP.ParamsIn == actionHTTPParamsQuery {
 		parsedURL, err := url.Parse(requestURL)
 		if err != nil {
@@ -145,28 +149,73 @@ func (e *Executor) dispatchAction(ctx context.Context, st *engineState, engine, 
 		parsedURL.RawQuery = query.Encode()
 		requestURL = parsedURL.String()
 	} else if len(params) > 0 && string(params) != "null" {
-		body = bytes.NewReader(params)
+		bodyParams = true
 	}
-	req, err := http.NewRequestWithContext(ctx, strings.ToUpper(act.HTTP.Method), requestURL, body)
-	if err != nil {
-		return nil, err
-	}
-	if body != nil {
-		req.Header.Set("Content-Type", "application/json")
-	}
-	req.Header.Set(engineIdentityProbeHeader, "1")
 	client := e.client
 	if engine == "ollama" && action == "run_model" && e.ollamaLoadClient != nil {
 		client = e.ollamaLoadClient
 	}
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("action %q: %w", action, err)
+
+	// attempt makes one request exactly as this action is specified,
+	// bearing an optional credential. An attempt that carries a credential
+	// refuses redirects: unlike the keyless read, following a redirect
+	// would carry the bearer to whichever engine answers there. The keyless
+	// attempt keeps the shared client's redirect behavior untouched.
+	attempt := func(bearer string) (status int, data []byte, err error) {
+		var body io.Reader
+		if bodyParams {
+			body = bytes.NewReader(params)
+		}
+		req, err := http.NewRequestWithContext(ctx, strings.ToUpper(act.HTTP.Method), requestURL, body)
+		if err != nil {
+			return 0, nil, err
+		}
+		if body != nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		req.Header.Set(engineIdentityProbeHeader, "1")
+		if bearer != "" {
+			req.Header.Set("Authorization", "Bearer "+bearer)
+		}
+		attemptClient := client
+		if bearer != "" {
+			guarded := *client
+			guarded.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+			attemptClient = &guarded
+		}
+		resp, err := attemptClient.Do(req)
+		if err != nil {
+			return 0, nil, fmt.Errorf("action %q: %w", action, err)
+		}
+		defer resp.Body.Close()
+		data, _ = io.ReadAll(io.LimitReader(resp.Body, 8*1024*1024))
+		return resp.StatusCode, data, nil
 	}
-	defer resp.Body.Close()
-	data, _ := io.ReadAll(io.LimitReader(resp.Body, 8*1024*1024))
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("action %q: engine returned HTTP %d: %s", action, resp.StatusCode, strings.TrimSpace(string(data)))
+
+	status, data, err := attempt("")
+	if err != nil {
+		return nil, err
+	}
+	if status == http.StatusUnauthorized && engine == "strata" {
+		// A GUI-launched instance gates its HTTP front behind a key the GUI
+		// generated. Resolve it for this call — never cached — and retry
+		// once. Without a key, or if the retry still refuses, the answer is
+		// the same failure today's callers (and loaded_models' state-file
+		// fallback) already handle. The bearer is a credential: never
+		// logged, never in an error, loopback-only.
+		if key, keyOK := e.strataKeyForPort(ctx, port); keyOK {
+			retryStatus, retryData, retryErr := attempt(key)
+			if retryErr != nil {
+				return nil, retryErr
+			}
+			status, data = retryStatus, retryData
+			if status >= 200 && status < 300 {
+				slog.Debug("strata action read with instance-config key", "engine", engine, "action", action)
+			}
+		}
+	}
+	if status < 200 || status >= 300 {
+		return nil, fmt.Errorf("action %q: engine returned HTTP %d: %s", action, status, strings.TrimSpace(string(data)))
 	}
 	if len(data) == 0 {
 		return json.RawMessage("null"), nil
