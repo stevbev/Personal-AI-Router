@@ -96,8 +96,9 @@ func TestAction_StrataAuthenticatesFromTheInstanceConfigAfterARefusal(t *testing
 }
 
 // A refusal whose key cannot be resolved is today's error, byte for byte:
-// the fallback in loadedOnlyEngineModels keys off this failing action, and
-// changing its text would silently change the fallback contract.
+// the engine:models inventory path (models.go) falls back to
+// loadedModelsFromStateFiles whenever this action fails, and consumers of
+// the failure keep seeing exactly the text they see today.
 func TestAction_StrataRefusalWithNoKeyKeepsTheFallbackErrorText(t *testing.T) {
 	ex := strataActionExecutor(t, "strata", strataModelsAction())
 	hits := map[string]int{}
