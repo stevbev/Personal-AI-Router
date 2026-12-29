@@ -18,7 +18,7 @@ SPDX-License-Identifier: Apache-2.0
 ## Global Constraints
 
 - The key is a credential: never logged, never embedded in an error string, sent only as a loopback `Authorization: Bearer` header, only to the engine whose config it came from.
-- Existing action failure text `action %q: engine returned HTTP %d: %s` (which embeds the engine's own response body) stays byte-identical; the state-file fallback in `loadedOnlyEngineModels` must keep receiving exactly the error it consumes today.
+- Existing action failure text `action %q: engine returned HTTP %d: %s` (which embeds the engine's own response body) stays byte-identical; the state-file fallback (fired by `models.go` on any `loaded_models` failure) must keep receiving exactly the error consumers see today.
 - No behavior change for non-Strata engines or for keyless Strata instances: zero disk lookups, zero `Authorization` headers.
 - The resolver is never cached across reads: at most one resolution per action call, triggered only by a 401 (same per-call semantics as the capacity reader).
 - Every Go file changed gets `gofmt`; every file keeps its two-line SPDX header; commits use `git commit -s`.

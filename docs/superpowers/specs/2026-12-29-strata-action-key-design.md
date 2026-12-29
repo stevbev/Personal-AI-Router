@@ -13,9 +13,10 @@ reader to resolve that key from the GUI's own config file when `/slots`
 refuses with 401. Live proof on the fleet surfaced the sibling case: the
 manifest's `loaded_models` HTTP action (`GET /v1/models`) answers the same
 401 every sweep. The engine:models inventory does **not** go dark —
-`loadedOnlyEngineModels` already falls back to `loadedModelsFromStateFiles`
-(Strata's own record of what its instance serves) and has been stating the
-GUI-keyed model all along. So this is defense in depth, not a live
+the generic inventory path (`models.go`, where Strata's rows are built) already
+falls back to `loadedModelsFromStateFiles` whenever the action fails (Strata's
+own record of what its instance serves) and has been stating the GUI-keyed
+model all along. So this is defense in depth, not a live
 outage: make the primary HTTP action path carry the key, and demote the
 state-file fallback to a true last resort.
 
@@ -35,7 +36,9 @@ state-file fallback to a true last resort.
   Strata gates loopback control surfaces with a per-instance file key.
 - Generalizing auth into every engine-manager HTTP path — no second need
   exists; the whitelist stays per-engine as with capacity.
-- Changing what the fallback provides or when it fires.
+- Changing what the fallback provides or when it fires (it fires on any
+  action failure — the byte-identical error text protects consumers and log
+  continuity, not the fallback's trigger).
 - The state-file fallback's documented assumption (one model, no alias)
   gets no new dependence either way; this change only makes the
   ground-truth path more often the one that answers.
