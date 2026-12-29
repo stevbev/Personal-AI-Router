@@ -2757,3 +2757,96 @@ func TestEngineCapacity_ReadsAnAdoptedEngineLikeAnyOther(t *testing.T) {
 	require.NoError(t, err)
 	requireReported(t, "SlotsTotal", samples["llamacpp"].SlotsTotal, 8)
 }
+
+// capacityTransportAuth is capacityTransport with the Authorization header
+// of every request recorded per path (the empty string when absent), so a
+// test can prove which reads carried a credential and which did not. The
+// identity-probe header is asserted on every request, authenticated or not.
+func capacityTransportAuth(t *testing.T, routes map[string]capacityRoute, hits map[string]int, auth map[string][]string) *http.Client {
+	t.Helper()
+	return &http.Client{Transport: healthProbeTransport(func(req *http.Request) (*http.Response, error) {
+		require.Equal(t, http.MethodGet, req.Method, "capacity reads are GETs")
+		require.Equal(t, "1", req.Header.Get(engineIdentityProbeHeader), "capacity read %s lost the identity-probe header", req.URL)
+		key := req.URL.Path
+		if hits != nil {
+			hits[key]++
+		}
+		if auth != nil {
+			auth[key] = append(auth[key], req.Header.Get("Authorization"))
+		}
+		route, found := routes[key]
+		if !found {
+			route = refused(http.StatusNotFound, `{"error":{"code":404,"message":"not found","type":"invalid_request"}}`)
+		}
+		return &http.Response{StatusCode: route.status, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(route.body))}, nil
+	})}
+}
+
+// capacityTransportGuarded simulates a key-gated engine the way a
+// GUI-started Strata answers: a path whose keyFor entry is non-empty is 401
+// — with the observed Strata body — unless the request carries exactly
+// "Authorization: Bearer <key>". A path with an empty keyFor is open. Paths
+// answer the same way to every request, so tests never depend on ordering.
+func capacityTransportGuarded(t *testing.T, keyFor func(path string) string, bodies map[string]string, hits map[string]int, auth map[string][]string) *http.Client {
+	t.Helper()
+	return &http.Client{Transport: healthProbeTransport(func(req *http.Request) (*http.Response, error) {
+		require.Equal(t, http.MethodGet, req.Method, "capacity reads are GETs")
+		require.Equal(t, "1", req.Header.Get(engineIdentityProbeHeader), "capacity read %s lost the identity-probe header", req.URL)
+		key := req.URL.Path
+		if hits != nil {
+			hits[key]++
+		}
+		if auth != nil {
+			auth[key] = append(auth[key], req.Header.Get("Authorization"))
+		}
+		status := http.StatusOK
+		body, served := bodies[key]
+		if !served {
+			status = http.StatusNotFound
+			body = `{"error":{"code":404,"message":"not found","type":"invalid_request"}}`
+		}
+		if want := keyFor(key); want != "" && req.Header.Get("Authorization") != "Bearer "+want {
+			status = http.StatusUnauthorized
+			body = `{"error": {"type": "authentication_error", "message": "missing or wrong API key"}}`
+		}
+		return &http.Response{StatusCode: status, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body))}, nil
+	})}
+}
+
+func TestFetchEngine_ReportsUnauthorizedAsADetectableStatus(t *testing.T) {
+	ex := llamaTestExecutor(t, "strata")
+	ex.client = capacityTransport(t, map[string]capacityRoute{
+		"/slots": refused(http.StatusUnauthorized, `{"error": {"type": "authentication_error", "message": "missing or wrong API key"}}`),
+	}, nil)
+
+	_, err := ex.fetchEngine(context.Background(), 8123, "/slots")
+	var st *engineHTTPStatusError
+	require.ErrorAs(t, err, &st)
+	assert.Equal(t, http.StatusUnauthorized, st.code, "a refusal a reader could act on must be recognizable as a status, not just a string")
+	assert.Equal(t, "GET /slots: HTTP 401", err.Error(), "the error text stays byte-identical to the untyped one it replaced")
+}
+
+func TestFetchEngineAuth_SendsTheBearerOnlyWhenGivenOne(t *testing.T) {
+	ex := llamaTestExecutor(t, "strata")
+	auth := map[string][]string{}
+	ex.client = capacityTransportAuth(t, map[string]capacityRoute{"/slots": ok(`[]`)}, nil, auth)
+
+	for _, bearer := range []string{"", "k1", "k2"} {
+		_, err := ex.fetchEngineAuth(context.Background(), 8123, "/slots", bearer)
+		require.NoError(t, err)
+	}
+	assert.Equal(t, []string{"", "Bearer k1", "Bearer k2"}, auth["/slots"],
+		"a credential rides only when one is given; an empty bearer never sets the header")
+}
+
+func TestFetchEngineAuth_KeepsRefusingRedirectsForAuthenticatedReads(t *testing.T) {
+	ex := llamaTestExecutor(t, "strata")
+	ex.client = capacityTransport(t, map[string]capacityRoute{
+		"/slots": refused(http.StatusFound, `{"redirected":true}`),
+	}, nil)
+
+	_, err := ex.fetchEngineAuth(context.Background(), 8123, "/slots", "k1")
+	var st *engineHTTPStatusError
+	require.ErrorAs(t, err, &st)
+	assert.Equal(t, http.StatusFound, st.code, "the redirect itself is the answer: a bearer never rides a redirect to another engine")
+}

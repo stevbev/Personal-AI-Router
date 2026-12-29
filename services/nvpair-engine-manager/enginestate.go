@@ -101,18 +101,37 @@ type engineCapacitySample struct {
 // body limit from actions.go.
 const capacityResponseLimit = 1 << 20
 
-// fetchEngine GETs one engine path over loopback and returns the body. The
-// identity-probe header marks the read as PAIR's own probe so a PAIR proxy
-// fronting the port answers the engine behind it, and redirects are refused
-// for the same reason readRunningEngineVersion refuses them: a redirect could
-// move the read onto a different engine.
-func (e *Executor) fetchEngine(ctx context.Context, port int, path string) ([]byte, error) {
+// engineHTTPStatusError is a non-200 engine answer that a caller may act on
+// by code — today, only a 401 that can be retried with an instance key. Its
+// text is byte-identical to the untyped fmt.Errorf it replaced, so no error
+// string changes for any other reader. It carries the path and code only:
+// never the body, never a request header.
+type engineHTTPStatusError struct {
+	path string
+	code int
+}
+
+func (e *engineHTTPStatusError) Error() string {
+	return fmt.Sprintf("GET %s: HTTP %d", e.path, e.code)
+}
+
+// fetchEngineAuth GETs one engine path over loopback, optionally bearing a
+// credential. The identity-probe header marks the read as PAIR's own probe
+// so a PAIR proxy fronting the port answers the engine behind it, and
+// redirects are refused for the same reason readRunningEngineVersion refuses
+// them: a redirect could move the read onto a different engine — and would
+// carry the bearer there with it. The bearer is a credential: never logged,
+// never embedded in an error, sent only to loopback, only when non-empty.
+func (e *Executor) fetchEngineAuth(ctx context.Context, port int, path string, bearer string) ([]byte, error) {
 	endpoint := fmt.Sprintf("http://127.0.0.1:%d%s", port, path)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set(engineIdentityProbeHeader, "1")
+	if bearer != "" {
+		req.Header.Set("Authorization", "Bearer "+bearer)
+	}
 	client := *e.client
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	resp, err := client.Do(req)
@@ -121,18 +140,28 @@ func (e *Executor) fetchEngine(ctx context.Context, port int, path string) ([]by
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("GET %s: HTTP %d", path, resp.StatusCode)
+		return nil, &engineHTTPStatusError{path: path, code: resp.StatusCode}
 	}
 	return io.ReadAll(io.LimitReader(resp.Body, capacityResponseLimit))
 }
 
-// readEngineState is the shared JSON fetch every capacity decoder uses.
-func (e *Executor) readEngineState(ctx context.Context, port int, path string, out any) error {
-	body, err := e.fetchEngine(ctx, port, path)
+// fetchEngine is the unauthenticated read every engine surface answers today.
+func (e *Executor) fetchEngine(ctx context.Context, port int, path string) ([]byte, error) {
+	return e.fetchEngineAuth(ctx, port, path, "")
+}
+
+// readEngineStateAuth is the shared JSON fetch for surfaces a key may gate.
+func (e *Executor) readEngineStateAuth(ctx context.Context, port int, path string, bearer string, out any) error {
+	body, err := e.fetchEngineAuth(ctx, port, path, bearer)
 	if err != nil {
 		return err
 	}
 	return json.Unmarshal(body, out)
+}
+
+// readEngineState is the shared JSON fetch every capacity decoder uses.
+func (e *Executor) readEngineState(ctx context.Context, port int, path string, out any) error {
+	return e.readEngineStateAuth(ctx, port, path, "", out)
 }
 
 // readEngineCapacity reads one engine process's capacity. Every running
