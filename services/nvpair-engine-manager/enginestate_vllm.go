@@ -66,11 +66,11 @@ type vllmModelsDoc struct {
 func (e *Executor) readVLLMCapacity(ctx context.Context, engine string, port int) (engineCapacitySample, error) {
 	sample := engineCapacitySample{ObservedAt: time.Now()}
 
-	// The ON fact first: this reader only ever runs for installed, running,
-	// non-adopted engines — readEngineCapacity answers the adopted path with
-	// an empty sample, and the sweep samples a stopped engine without reading
-	// — so PAIR's managed state states ON for every sample this produces. It
-	// does not depend on the engine answering, like the ceiling below.
+	// The ON fact first: this reader runs for every installed, running
+	// engine — adoption is not a suppression — and the sweep samples a
+	// stopped engine without reading, so PAIR's managed state states ON for
+	// every sample this produces. It does not depend on the engine
+	// answering, like the ceiling below.
 	sample.Enabled = boolPtr(true)
 
 	// The ceiling and the per-slot context first: they do not depend on the

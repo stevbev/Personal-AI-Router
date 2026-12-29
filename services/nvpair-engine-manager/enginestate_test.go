@@ -933,8 +933,8 @@ func TestReadVLLMCapacity_ReportsServedModelRow(t *testing.T) {
 }
 
 // The Class-B engine-state facts, vLLM's half: the reader states the ON fact
-// from PAIR's own managed state (it only ever runs for installed, running,
-// non-adopted engines), stamps the served-model id every inventory row
+// from PAIR's own managed state (the sweep runs readers for installed,
+// running engines only), stamps the served-model id every inventory row
 // claims, and reads the KV-cache gauge from /metrics. The gauge is pinned to
 // the LIVE-CAPTURED V1 spelling — vllm:kv_cache_usage_perc, the 2026-12-26
 // hub capture, whose HELP reads "KV-cache usage. 1 means 100 percent usage" —
@@ -962,8 +962,8 @@ func TestReadVLLMCapacity_StatesEngineStateAndKVCachePct(t *testing.T) {
 	sample, err := ex.readEngineCapacity(context.Background(), "vllm", 8000)
 	require.NoError(t, err)
 
-	require.NotNil(t, sample.Enabled, "the reader only runs for PAIR's own running engines, so the ON fact is stated")
-	assert.True(t, *sample.Enabled, "a running, non-adopted engine is ON")
+	require.NotNil(t, sample.Enabled, "the sweep only reads installed, running engines, so the ON fact is stated")
+	assert.True(t, *sample.Enabled, "a running engine is ON, adopted or not")
 	require.Nil(t, sample.AwaitingModel,
 		"the capacity reader never observes an awaiting engine — it runs only for running ones, and awaiting means no serving process — so the field stays for carriage, never stated here")
 
