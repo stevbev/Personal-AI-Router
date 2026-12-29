@@ -37,9 +37,9 @@ import (
 // produced the entry (R41), so a model the engine lists but has no child for
 // still carries its own row, with Loaded false, Downloaded as read, and every
 // slot fact nil because nothing was asked. Readers that never see a download
-// state (vLLM, an adopted engine, an engine with no capacity surface) leave it
-// nil, which means "this reader does not report download state" — never
-// "the model is off disk".
+// state (vLLM, Strata, an engine with no capacity surface) leave it nil,
+// which means "this reader does not report download state" — never "the
+// model is off disk".
 type modelCapacity struct {
 	Loaded     bool
 	Downloaded *bool
@@ -85,11 +85,11 @@ type engineCapacitySample struct {
 	// Enabled and AwaitingModel are the engine's ON-state statements from
 	// PAIR's own managed state, not the engine's HTTP surface: the vLLM
 	// reader states Enabled=true because it only ever runs for installed,
-	// running, non-adopted engines. No reader states AwaitingModel today —
-	// the capacity sweep reads running engines only, and awaiting means no
-	// serving process runs — so it stays nil for carriage. Nil is "no
-	// statement", never a stated false: the adopted and no-surface paths
-	// return an empty sample and state nothing at all.
+	// running engines. No reader states AwaitingModel today — the capacity
+	// sweep reads running engines only, and awaiting means no serving
+	// process runs — so it stays nil for carriage. Nil is "no statement",
+	// never a stated false: the no-surface and failed-read paths return an
+	// empty sample and state nothing at all.
 	Enabled       *bool
 	AwaitingModel *bool
 	Models        map[string]modelCapacity
@@ -135,16 +135,13 @@ func (e *Executor) readEngineState(ctx context.Context, port int, path string, o
 	return json.Unmarshal(body, out)
 }
 
-// readEngineCapacity reads one engine process's capacity. adopted is load-
-// bearing: an engine PAIR did not start was never PAIR's to interrogate, so
-// it reports no capacity surface and every counter stays nil — which is a
-// complete answer, not a failure. Engines whose surface this stage does not
-// read (Strata) answer the same empty sample.
-func (e *Executor) readEngineCapacity(ctx context.Context, engine string, port int, adopted bool) (engineCapacitySample, error) {
-	if adopted {
-		slog.Debug("engine capacity not read", "engine", engine, "reason", "no capacity surface (adopted engine)")
-		return engineCapacitySample{ObservedAt: time.Now()}, nil
-	}
+// readEngineCapacity reads one engine process's capacity. Every running
+// engine is read — adoption is not a suppression — and what an engine
+// reports is decided by what its reader can read. A reader's failure,
+// including an engine that refuses to answer, lands downstream as the
+// empty all-unknown sample, which is a complete answer, not a failure.
+// Engines with no reader answer the same empty sample.
+func (e *Executor) readEngineCapacity(ctx context.Context, engine string, port int) (engineCapacitySample, error) {
 	switch engine {
 	case "llamacpp":
 		return e.readLlamaCppCapacity(ctx, engine, port)
@@ -180,7 +177,7 @@ func (e *Executor) engineCapacity(ctx context.Context) (map[string]engineCapacit
 			continue
 		}
 		st.mu.Lock()
-		installed, running, adopted, port := st.installed, st.running, st.adopted, st.port
+		installed, running, port := st.installed, st.running, st.port
 		st.mu.Unlock()
 		if !installed {
 			continue
@@ -189,7 +186,7 @@ func (e *Executor) engineCapacity(ctx context.Context) (map[string]engineCapacit
 			samples[name] = engineCapacitySample{ObservedAt: time.Now()}
 			continue
 		}
-		sample, err := e.readEngineCapacity(ctx, name, port, adopted)
+		sample, err := e.readEngineCapacity(ctx, name, port)
 		if err != nil {
 			if ctxErr := ctx.Err(); ctxErr != nil {
 				// Named, because this error is what the capacity watch logs when
@@ -247,10 +244,9 @@ func (s engineCapacitySample) toWire(engine string) noderec.EngineCapacity {
 	// Models keeps the three states the shared type exists to express: no key
 	// at all is set by the caller that omits an engine, an empty non-nil list
 	// here is "inventory read, this engine serves nothing", and nil is
-	// "inventory not read" — which is what an engine whose surface this stage
-	// does not read (Strata, an adopted process) publishes, what a running
-	// engine whose inventory read failed publishes, and what an inventory
-	// answer yielding no nameable rows publishes (the vLLM/LM Studio/Ollama
+	// "inventory not read" — which is what an engine with no reader, or a
+	// reader whose read failed, publishes, and what an inventory answer
+	// yielding no nameable rows publishes (the vLLM/LM Studio/Ollama
 	// readers never turn a shapeless or keyless answer into the serves-nothing
 	// claim; see readLMStudioCapacity's provenance record). Mapping an empty
 	// map to nil would turn the first into the second one hop later, so a

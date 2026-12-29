@@ -41,8 +41,8 @@ type ModelEntry struct {
 	Loaded bool   `json:"loaded"`
 	// Downloaded is a fact, not a derivation, and nil means the reader that
 	// wrote this row does not report download state at all. It is a pointer so a
-	// reader with no download surface (vLLM, an adopted engine, an engine with no
-	// capacity surface at all) can say nothing instead of guessing. The llama.cpp
+	// reader with no download surface (vLLM, Strata, an engine with no capacity
+	// surface at all) can say nothing instead of guessing. The llama.cpp
 	// router reader fills it for every model that engine lists: true for
 	// loading, loaded, sleeping, downloaded and unloaded, and false for
 	// downloading, which is the one listed status whose file the engine says is
@@ -128,12 +128,14 @@ type EngineCapacity struct {
 	QueueLength *int   `json:"queueLength,omitempty"`
 	ContextPool *int   `json:"contextPool,omitempty"`
 	// Enabled is the engine's ON state as engine-manager's managed state
-	// states it: a running, non-adopted engine is ON, and the readers that run
-	// only for those engines state it. A stated false is a statement — the
-	// engine is off — and nil means the reader states no ON fact (an adopted
-	// engine, an engine with no capacity surface, a reader whose capture
-	// states none). Absent is never false: the scheduler's gates fire only on
-	// stated facts, so a row that says nothing keeps the behavior it had
+	// states it: every capacity reader runs for an installed, running engine,
+	// so a reader may state ON from that fact alone — today only the vLLM
+	// reader does, and nil from a running engine is no statement, not a
+	// denial. A stated false is a statement — the engine is off — and nil
+	// otherwise means the reader states no ON fact (a reader that leaves it
+	// unstated, an engine with no capacity surface, a read that failed).
+	// Absent is never false: the scheduler's gates
+	// fire only on stated facts, so a row that says nothing keeps the behavior it had
 	// before this field existed.
 	Enabled *bool `json:"enabled,omitempty"`
 	// AwaitingModel is the engine's ON-intent-without-a-serving-process state

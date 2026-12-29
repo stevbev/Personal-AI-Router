@@ -293,7 +293,7 @@ func TestReadEngineCapacity_TakesTheSlotCeilingAndUsageFromSlots(t *testing.T) {
 	}, hits)
 	markRunning(t, ex, "llamacpp", nil)
 
-	sample, err := ex.readEngineCapacity(context.Background(), "llamacpp", 8123, false)
+	sample, err := ex.readEngineCapacity(context.Background(), "llamacpp", 8123)
 	require.NoError(t, err)
 	require.Equal(t, 1, hits["/slots"+q(llamaQwen)], "the loaded model's slots are read once")
 	require.NotContains(t, hits, "/slots"+q(llamaCache), "a not-loaded model is not asked for slots")
@@ -330,7 +330,7 @@ func TestReadEngineCapacity_TakesTheSlotCeilingAndUsageFromSlots(t *testing.T) {
 			"/metrics" + q(llamaQwen): ok(metricsText(2, 0)),
 			"/metrics" + q(llamaDeep): ok(metricsText(1, 4)),
 		}, nil)
-		sample, err := ex.readEngineCapacity(context.Background(), "llamacpp", 8123, false)
+		sample, err := ex.readEngineCapacity(context.Background(), "llamacpp", 8123)
 		require.NoError(t, err)
 		requireUnknown(t, "SlotsTotal (6 vs 8 disagree)", sample.SlotsTotal)
 		requireUnknown(t, "ContextPerSlot (2048 vs 4096 disagree)", sample.ContextPerSlot)
@@ -355,7 +355,7 @@ func TestReadEngineCapacity_AttributesOccupiedSlotsToTheirModel(t *testing.T) {
 	ex.client = capacityTransport(t, routes, nil)
 	markRunning(t, ex, "llamacpp", nil)
 
-	first, err := ex.readEngineCapacity(context.Background(), "llamacpp", 8123, false)
+	first, err := ex.readEngineCapacity(context.Background(), "llamacpp", 8123)
 	require.NoError(t, err)
 	requireReported(t, "Models[qwen:7b].InFlightEngine", first.Models[llamaQwen].InFlightEngine, 2)
 	requireReported(t, "Models[deepseek:r1].InFlightEngine", first.Models[llamaDeep].InFlightEngine, 1)
@@ -369,7 +369,7 @@ func TestReadEngineCapacity_AttributesOccupiedSlotsToTheirModel(t *testing.T) {
 	// reads; the model's slot share (and the engine's config facts) must not
 	// move with it, or every sweep would republish the directory.
 	routes["/slots"+q(llamaQwen)] = ok(slotsJSON(8, 5, 4096))
-	second, err := ex.readEngineCapacity(context.Background(), "llamacpp", 8123, false)
+	second, err := ex.readEngineCapacity(context.Background(), "llamacpp", 8123)
 	require.NoError(t, err)
 	requireReported(t, "Models[qwen:7b].InFlightEngine (occupancy moved)", second.Models[llamaQwen].InFlightEngine, 5)
 	requireReported(t, "SlotsInUse (occupancy moved)", second.SlotsInUse, 6)
@@ -388,7 +388,7 @@ func TestReadEngineCapacity_KeepsDeferredCountersSeparateFromSlotUsage(t *testin
 
 	// No /metrics at all (HTTP 404): an engine started without --metrics.
 	// The queue stays unknown while every /slots fact is still reported.
-	sample, err := ex.readEngineCapacity(context.Background(), "llamacpp", 8123, false)
+	sample, err := ex.readEngineCapacity(context.Background(), "llamacpp", 8123)
 	require.NoError(t, err)
 	requireUnknown(t, "QueueLength", sample.QueueLength)
 	requireReported(t, "SlotsTotal", sample.SlotsTotal, 8)
@@ -399,7 +399,7 @@ func TestReadEngineCapacity_KeepsDeferredCountersSeparateFromSlotUsage(t *testin
 	// "This server does not support metrics endpoint. Start it with
 	// `--metrics`" (server-context.cpp:4669-4671) — same unknown, no opinion.
 	routes["/metrics"+q(llamaQwen)] = refused(http.StatusBadRequest, `{"error":{"code":400,"message":"This server does not support metrics endpoint. Start it with `+"`--metrics`"+`","type":"not_supported"}}`)
-	sample, err = ex.readEngineCapacity(context.Background(), "llamacpp", 8123, false)
+	sample, err = ex.readEngineCapacity(context.Background(), "llamacpp", 8123)
 	require.NoError(t, err)
 	requireUnknown(t, "QueueLength", sample.QueueLength)
 	requireReported(t, "SlotsInUse", sample.SlotsInUse, 2)
@@ -407,7 +407,7 @@ func TestReadEngineCapacity_KeepsDeferredCountersSeparateFromSlotUsage(t *testin
 	// /metrics answers but names none of the recorded gauges: a body nothing
 	// decodes must not become a zero.
 	routes["/metrics"+q(llamaQwen)] = ok("# a metrics body from some other engine\nother_gauge{kind=\"none\"} 5\n")
-	sample, err = ex.readEngineCapacity(context.Background(), "llamacpp", 8123, false)
+	sample, err = ex.readEngineCapacity(context.Background(), "llamacpp", 8123)
 	require.NoError(t, err)
 	requireUnknown(t, "QueueLength", sample.QueueLength)
 	requireReported(t, "SlotsInUse", sample.SlotsInUse, 2)
@@ -432,7 +432,7 @@ func TestReadEngineCapacity_KeepsTheQueueUnknownWhenTheDeferredGaugeStatesNothin
 		}, nil)
 		markRunning(t, ex, "llamacpp", nil)
 
-		sample, err := ex.readEngineCapacity(context.Background(), "llamacpp", 8123, false)
+		sample, err := ex.readEngineCapacity(context.Background(), "llamacpp", 8123)
 		require.NoError(t, err)
 		return sample
 	}
@@ -480,7 +480,7 @@ func TestReadEngineCapacity_ReportsNoEngineUsageWhenAModelStatusIsUnrecognized(t
 	slog.SetDefault(slog.New(captured))
 	t.Cleanup(func() { slog.SetDefault(previousLogger) })
 
-	sample, err := ex.readEngineCapacity(context.Background(), "llamacpp", 8123, false)
+	sample, err := ex.readEngineCapacity(context.Background(), "llamacpp", 8123)
 	require.NoError(t, err, "not understanding one model is an unknown answer, not a failure")
 	requireUnknown(t, "SlotsInUse (one model unclassifiable: any sum here is partial)", sample.SlotsInUse)
 	requireUnknown(t, "QueueLength (same all-or-nothing rule)", sample.QueueLength)
@@ -511,7 +511,7 @@ func TestReadEngineCapacity_ReportsNothingWhenEveryModelStatusIsUnrecognized(t *
 	}, nil)
 	markRunning(t, ex, "llamacpp", nil)
 
-	sample, err := ex.readEngineCapacity(context.Background(), "llamacpp", 8123, false)
+	sample, err := ex.readEngineCapacity(context.Background(), "llamacpp", 8123)
 	require.NoError(t, err, "not understanding the engine is an unknown answer, not a sweep failure")
 	requireUnknown(t, "SlotsInUse (never a *int pointing at 0 on an unclassifiable engine)", sample.SlotsInUse)
 	requireUnknown(t, "QueueLength", sample.QueueLength)
@@ -557,7 +557,7 @@ func TestReadEngineCapacity_ListsEveryEngineListedModelWithoutQueryingItsChild(t
 				}, hits)
 				markRunning(t, ex, "llamacpp", nil)
 
-				sample, err := ex.readEngineCapacity(context.Background(), "llamacpp", 8123, false)
+				sample, err := ex.readEngineCapacity(context.Background(), "llamacpp", 8123)
 				require.NoError(t, err)
 
 				entry, listed := sample.Models[llamaCache]
@@ -601,7 +601,7 @@ func TestReadEngineCapacity_ListsEveryEngineListedModelWithoutQueryingItsChild(t
 		}, hits)
 		markRunning(t, ex, "llamacpp", nil)
 
-		sample, err := ex.readEngineCapacity(context.Background(), "llamacpp", 8123, false)
+		sample, err := ex.readEngineCapacity(context.Background(), "llamacpp", 8123)
 		require.NoError(t, err)
 
 		// Four listed models, four rows: the router's list is the inventory.
@@ -646,7 +646,7 @@ func TestReadEngineCapacity_ReportsNoEngineUsageForAnEmptyModelList(t *testing.T
 	}, nil)
 	markRunning(t, ex, "llamacpp", nil)
 
-	sample, err := ex.readEngineCapacity(context.Background(), "llamacpp", 8123, false)
+	sample, err := ex.readEngineCapacity(context.Background(), "llamacpp", 8123)
 	require.NoError(t, err)
 	requireUnknown(t, "SlotsInUse (no running models to sum)", sample.SlotsInUse)
 	requireUnknown(t, "QueueLength", sample.QueueLength)
@@ -655,12 +655,17 @@ func TestReadEngineCapacity_ReportsNoEngineUsageForAnEmptyModelList(t *testing.T
 	require.Empty(t, sample.Models, "an empty list invents no entries")
 }
 
-func TestReadEngineCapacity_LeavesAllCapacityUnknownForAnAdoptedOllama(t *testing.T) {
+// Under the standing rule, adoption changes nothing about the capacity
+// read: this test reads a running Ollama through the same path any running
+// engine takes. With every surface refusing, the answer is the all-unknown
+// sample and it is not an error; the inventory read failing first ends the
+// reads, so the residency surface is not consulted.
+func TestReadEngineCapacity_KeepsAllCapacityUnknownWhenEveryOllamaSurfaceRefuses(t *testing.T) {
 	ex := llamaTestExecutor(t, "ollama")
 	hits := map[string]int{}
 	ex.client = capacityTransport(t, nil, hits)
 
-	sample, err := ex.readEngineCapacity(context.Background(), "ollama", 11434, true)
+	sample, err := ex.readEngineCapacity(context.Background(), "ollama", 11434)
 	require.NoError(t, err, "unknown is a valid answer, not a failure")
 	require.Nil(t, sample.Models, "an engine whose inventory was never read is unread, not empty")
 	requireUnknown(t, "SlotsTotal", sample.SlotsTotal)
@@ -669,19 +674,8 @@ func TestReadEngineCapacity_LeavesAllCapacityUnknownForAnAdoptedOllama(t *testin
 	requireUnknown(t, "ContextPool", sample.ContextPool)
 	requireUnknown(t, "ContextPerSlot", sample.ContextPerSlot)
 	requireUnknown(t, "SlotsTotalArgs", sample.SlotsTotalArgs)
-	require.Empty(t, sample.Models)
 	require.False(t, sample.ObservedAt.IsZero())
-	require.Empty(t, hits, "an adopted engine is nobody's to interrogate: no capacity read is attempted at all")
-
-	// Not adopted either: the Ollama capacity reader now exists, so the read
-	// IS attempted — and with every surface refusing, the answer is still the
-	// all-unknown sample and it still is not an error. The inventory read
-	// failing first ends the reads: the residency surface is not consulted.
-	sample, err = ex.readEngineCapacity(context.Background(), "ollama", 11434, false)
-	require.NoError(t, err)
-	requireUnknown(t, "SlotsTotal", sample.SlotsTotal)
-	require.Nil(t, sample.Models, "an unreadable inventory means no inventory was read, never an empty one")
-	require.Equal(t, 1, hits["/api/tags"], "the inventory read was attempted")
+	require.Equal(t, 1, hits["/api/tags"], "the reader ran and its first read was attempted")
 	require.NotContains(t, hits, "/api/ps", "the failed inventory ends the reads")
 }
 
@@ -746,7 +740,7 @@ func TestReadEngineCapacity_CorrobatesTheSlotCeilingFromLaunchArgsWhenTheProcess
 	slog.SetDefault(slog.New(captured))
 	t.Cleanup(func() { slog.SetDefault(previousLogger) })
 
-	sample, err := ex.readEngineCapacity(context.Background(), "llamacpp", 8123, false)
+	sample, err := ex.readEngineCapacity(context.Background(), "llamacpp", 8123)
 	require.NoError(t, err)
 	requireReported(t, "SlotsTotal (from /slots rows)", sample.SlotsTotal, 8)
 	requireReported(t, "SlotsTotalArgs (from remembered argv)", sample.SlotsTotalArgs, 4)
@@ -760,7 +754,7 @@ func TestReadEngineCapacity_CorrobatesTheSlotCeilingFromLaunchArgsWhenTheProcess
 	st.mu.Lock()
 	st.proc = nil
 	st.mu.Unlock()
-	sample, err = ex.readEngineCapacity(context.Background(), "llamacpp", 8123, false)
+	sample, err = ex.readEngineCapacity(context.Background(), "llamacpp", 8123)
 	require.NoError(t, err)
 	requireReported(t, "SlotsTotal", sample.SlotsTotal, 8)
 	requireUnknown(t, "SlotsTotalArgs (the process is not ours)", sample.SlotsTotalArgs)
@@ -881,7 +875,7 @@ func TestReadEngineCapacity_TakesVLLMUsageFromMetricsAndTheCeilingFromLaunchArgs
 			"vllm:gpu_cache_usage_perc{model_name=\"qwen\"} 0.73\n"),
 	}, nil)
 
-	sample, err := ex.readEngineCapacity(context.Background(), "vllm", 8000, false)
+	sample, err := ex.readEngineCapacity(context.Background(), "vllm", 8000)
 	require.NoError(t, err)
 	requireReported(t, "SlotsTotal (PAIR's own launch claim)", sample.SlotsTotal, 256)
 	requireReported(t, "SlotsInUse (the engine's)", sample.SlotsInUse, 5)
@@ -899,7 +893,7 @@ func TestReadEngineCapacity_LeavesVLLMCeilingUnknownWhenTheProcessIsNotOurs(t *t
 		"/metrics": ok("vllm:num_requests_running{model_name=\"qwen\"} 5.0\nvllm:num_requests_waiting 2.0\n"),
 	}, nil)
 
-	sample, err := ex.readEngineCapacity(context.Background(), "vllm", 8000, false)
+	sample, err := ex.readEngineCapacity(context.Background(), "vllm", 8000)
 	require.NoError(t, err)
 	requireUnknown(t, "SlotsTotal (PAIR never wrote a ceiling for someone else's process)", sample.SlotsTotal)
 	requireReported(t, "SlotsInUse (the engine still answers)", sample.SlotsInUse, 5)
@@ -922,7 +916,7 @@ func TestReadVLLMCapacity_ReportsServedModelRow(t *testing.T) {
 			"vllm:num_requests_waiting 1.0\n"),
 	}, nil)
 
-	sample, err := ex.readEngineCapacity(context.Background(), "vllm", 8000, false)
+	sample, err := ex.readEngineCapacity(context.Background(), "vllm", 8000)
 	require.NoError(t, err)
 	requireReported(t, "SlotsTotal (PAIR's own launch claim)", sample.SlotsTotal, 8)
 	requireReported(t, "SlotsInUse (the engine's)", sample.SlotsInUse, 2)
@@ -965,7 +959,7 @@ func TestReadVLLMCapacity_StatesEngineStateAndKVCachePct(t *testing.T) {
 			"vllm:gpu_cache_usage_perc{model_name=\"kjarni-ai/Qwen2.5-0.5B-Instruct\"} 0.73\n"),
 	}, nil)
 
-	sample, err := ex.readEngineCapacity(context.Background(), "vllm", 8000, false)
+	sample, err := ex.readEngineCapacity(context.Background(), "vllm", 8000)
 	require.NoError(t, err)
 
 	require.NotNil(t, sample.Enabled, "the reader only runs for PAIR's own running engines, so the ON fact is stated")
@@ -1002,7 +996,7 @@ func TestReadVLLMCapacity_KeepsKVCachePctUnknownUnlessTheGaugeStates(t *testing.
 		ex := llamaTestExecutor(t, "vllm")
 		markRunning(t, ex, "vllm", nil)
 		ex.client = capacityTransport(t, metricsWith("0.0"), nil)
-		sample, err := ex.readEngineCapacity(context.Background(), "vllm", 8000, false)
+		sample, err := ex.readEngineCapacity(context.Background(), "vllm", 8000)
 		require.NoError(t, err)
 		requireReported(t, "KVCachePct (the gauge said the cache is empty)", sample.Models["svc/qwen"].KVCachePct, 0)
 	})
@@ -1011,7 +1005,7 @@ func TestReadVLLMCapacity_KeepsKVCachePctUnknownUnlessTheGaugeStates(t *testing.
 		ex := llamaTestExecutor(t, "vllm")
 		markRunning(t, ex, "vllm", nil)
 		ex.client = capacityTransport(t, metricsWith("1.5"), nil)
-		sample, err := ex.readEngineCapacity(context.Background(), "vllm", 8000, false)
+		sample, err := ex.readEngineCapacity(context.Background(), "vllm", 8000)
 		require.NoError(t, err)
 		requireUnknown(t, "KVCachePct (1.5 is not a percentage of anything)", sample.Models["svc/qwen"].KVCachePct)
 	})
@@ -1020,7 +1014,7 @@ func TestReadVLLMCapacity_KeepsKVCachePctUnknownUnlessTheGaugeStates(t *testing.
 		ex := llamaTestExecutor(t, "vllm")
 		markRunning(t, ex, "vllm", nil)
 		ex.client = capacityTransport(t, metricsWith("-0.2"), nil)
-		sample, err := ex.readEngineCapacity(context.Background(), "vllm", 8000, false)
+		sample, err := ex.readEngineCapacity(context.Background(), "vllm", 8000)
 		require.NoError(t, err)
 		requireUnknown(t, "KVCachePct (-0.2 is not a percentage of anything)", sample.Models["svc/qwen"].KVCachePct)
 	})
@@ -1033,7 +1027,7 @@ func TestReadVLLMCapacity_KeepsKVCachePctUnknownUnlessTheGaugeStates(t *testing.
 		ex := llamaTestExecutor(t, "vllm")
 		markRunning(t, ex, "vllm", nil)
 		ex.client = capacityTransport(t, metricsWith("NaN"), nil)
-		sample, err := ex.readEngineCapacity(context.Background(), "vllm", 8000, false)
+		sample, err := ex.readEngineCapacity(context.Background(), "vllm", 8000)
 		require.NoError(t, err)
 		requireUnknown(t, "KVCachePct (NaN is not a fraction; stating it would state int(NaN))", sample.Models["svc/qwen"].KVCachePct)
 	})
@@ -1042,7 +1036,7 @@ func TestReadVLLMCapacity_KeepsKVCachePctUnknownUnlessTheGaugeStates(t *testing.
 		ex := llamaTestExecutor(t, "vllm")
 		markRunning(t, ex, "vllm", nil)
 		ex.client = capacityTransport(t, metricsWith("+Inf"), nil)
-		sample, err := ex.readEngineCapacity(context.Background(), "vllm", 8000, false)
+		sample, err := ex.readEngineCapacity(context.Background(), "vllm", 8000)
 		require.NoError(t, err)
 		requireUnknown(t, "KVCachePct (+Inf is not a percentage of anything)", sample.Models["svc/qwen"].KVCachePct)
 	})
@@ -1051,7 +1045,7 @@ func TestReadVLLMCapacity_KeepsKVCachePctUnknownUnlessTheGaugeStates(t *testing.
 		ex := llamaTestExecutor(t, "vllm")
 		markRunning(t, ex, "vllm", nil)
 		ex.client = capacityTransport(t, metricsWith("-Inf"), nil)
-		sample, err := ex.readEngineCapacity(context.Background(), "vllm", 8000, false)
+		sample, err := ex.readEngineCapacity(context.Background(), "vllm", 8000)
 		require.NoError(t, err)
 		requireUnknown(t, "KVCachePct (-Inf is not a percentage of anything)", sample.Models["svc/qwen"].KVCachePct)
 	})
@@ -1060,7 +1054,7 @@ func TestReadVLLMCapacity_KeepsKVCachePctUnknownUnlessTheGaugeStates(t *testing.
 		ex := llamaTestExecutor(t, "vllm")
 		markRunning(t, ex, "vllm", nil)
 		ex.client = capacityTransport(t, metricsWith("not-a-number"), nil)
-		sample, err := ex.readEngineCapacity(context.Background(), "vllm", 8000, false)
+		sample, err := ex.readEngineCapacity(context.Background(), "vllm", 8000)
 		require.NoError(t, err)
 		requireUnknown(t, "KVCachePct (a sample that does not parse is not a percentage)", sample.Models["svc/qwen"].KVCachePct)
 	})
@@ -1073,7 +1067,7 @@ func TestReadVLLMCapacity_KeepsKVCachePctUnknownUnlessTheGaugeStates(t *testing.
 			"/metrics": ok("vllm:kv_cache_usage_perc{engine=\"0\",model_name=\"svc/qwen\"} 0.25\n" +
 				"vllm:kv_cache_usage_perc{engine=\"1\",model_name=\"svc/qwen\"} 0.5\n"),
 		}, nil)
-		sample, err := ex.readEngineCapacity(context.Background(), "vllm", 8000, false)
+		sample, err := ex.readEngineCapacity(context.Background(), "vllm", 8000)
 		require.NoError(t, err)
 		requireUnknown(t, "KVCachePct (no single worker stated 75%)", sample.Models["svc/qwen"].KVCachePct)
 	})
@@ -1084,7 +1078,7 @@ func TestReadVLLMCapacity_KeepsKVCachePctUnknownUnlessTheGaugeStates(t *testing.
 		ex.client = capacityTransport(t, map[string]capacityRoute{
 			"/v1/models": ok(inventory),
 		}, nil)
-		sample, err := ex.readEngineCapacity(context.Background(), "vllm", 8000, false)
+		sample, err := ex.readEngineCapacity(context.Background(), "vllm", 8000)
 		require.NoError(t, err, "an unreadable /metrics is an unknown answer, not a failed sweep")
 		requireUnknown(t, "KVCachePct (the gauge never answered)", sample.Models["svc/qwen"].KVCachePct)
 		require.NotNil(t, sample.Enabled, "the ON fact comes from managed state, not the gauge")
@@ -1114,7 +1108,7 @@ func TestReadVLLMCapacity_KeepsCountFactsUnknownUnlessTheGaugesState(t *testing.
 		ex := llamaTestExecutor(t, "vllm")
 		markRunning(t, ex, "vllm", nil)
 		ex.client = capacityTransport(t, metricsWith("NaN", "2.0"), nil)
-		sample, err := ex.readEngineCapacity(context.Background(), "vllm", 8000, false)
+		sample, err := ex.readEngineCapacity(context.Background(), "vllm", 8000)
 		require.NoError(t, err)
 		require.Len(t, sample.Models, 1, "the inventory row stands without the gauge")
 		requireUnknown(t, "SlotsInUse (NaN is not a count; stating it would state int(NaN))", sample.SlotsInUse)
@@ -1126,7 +1120,7 @@ func TestReadVLLMCapacity_KeepsCountFactsUnknownUnlessTheGaugesState(t *testing.
 		ex := llamaTestExecutor(t, "vllm")
 		markRunning(t, ex, "vllm", nil)
 		ex.client = capacityTransport(t, metricsWith("3.0", "NaN"), nil)
-		sample, err := ex.readEngineCapacity(context.Background(), "vllm", 8000, false)
+		sample, err := ex.readEngineCapacity(context.Background(), "vllm", 8000)
 		require.NoError(t, err)
 		requireReported(t, "SlotsInUse (the running family answered on its own)", sample.SlotsInUse, 3)
 		require.Len(t, sample.Models, 1, "the inventory row stands without the gauge")
@@ -1138,7 +1132,7 @@ func TestReadVLLMCapacity_KeepsCountFactsUnknownUnlessTheGaugesState(t *testing.
 		ex := llamaTestExecutor(t, "vllm")
 		markRunning(t, ex, "vllm", nil)
 		ex.client = capacityTransport(t, metricsWith("+Inf", "2.0"), nil)
-		sample, err := ex.readEngineCapacity(context.Background(), "vllm", 8000, false)
+		sample, err := ex.readEngineCapacity(context.Background(), "vllm", 8000)
 		require.NoError(t, err)
 		require.Len(t, sample.Models, 1, "the inventory row stands without the gauge")
 		requireUnknown(t, "SlotsInUse (+Inf is not a count)", sample.SlotsInUse)
@@ -1150,7 +1144,7 @@ func TestReadVLLMCapacity_KeepsCountFactsUnknownUnlessTheGaugesState(t *testing.
 		ex := llamaTestExecutor(t, "vllm")
 		markRunning(t, ex, "vllm", nil)
 		ex.client = capacityTransport(t, metricsWith("3.0", "-Inf"), nil)
-		sample, err := ex.readEngineCapacity(context.Background(), "vllm", 8000, false)
+		sample, err := ex.readEngineCapacity(context.Background(), "vllm", 8000)
 		require.NoError(t, err)
 		requireReported(t, "SlotsInUse (the running family answered on its own)", sample.SlotsInUse, 3)
 		requireUnknown(t, "QueueLength (-Inf is not a count)", sample.QueueLength)
@@ -1169,7 +1163,7 @@ func TestReadVLLMCapacity_UnreadableInventoryLeavesRowsNil(t *testing.T) {
 		"/metrics": ok("vllm:num_requests_running{model_name=\"qwen\"} 5.0\nvllm:num_requests_waiting 2.0\n"),
 	}, nil)
 
-	sample, err := ex.readEngineCapacity(context.Background(), "vllm", 8000, false)
+	sample, err := ex.readEngineCapacity(context.Background(), "vllm", 8000)
 	require.NoError(t, err, "an unreadable inventory is an unknown answer, not a failed sweep")
 	require.Nil(t, sample.Models, "an unreadable inventory stays nil, never the [] that claims serves-nothing")
 	requireReported(t, "SlotsTotal (the launch claim survives)", sample.SlotsTotal, 256)
@@ -1194,7 +1188,7 @@ func TestReadLMStudioCapacity_BuildsRowsFromNativeAPI(t *testing.T) {
 			`]}`),
 	}, nil)
 
-	sample, err := ex.readEngineCapacity(context.Background(), "lmstudio", 1235, false)
+	sample, err := ex.readEngineCapacity(context.Background(), "lmstudio", 1235)
 	require.NoError(t, err)
 	// This fixture states no capacity fact, so no counter is reported.
 	requireUnknown(t, "SlotsTotal (the fixture states no parallel)", sample.SlotsTotal)
@@ -1240,7 +1234,7 @@ func TestReadLMStudioCapacity_OlderBuildStaysUnknown(t *testing.T) {
 				"/api/v1/models": ok(tc.body),
 			}, nil)
 
-			sample, err := ex.readEngineCapacity(context.Background(), "lmstudio", 1235, false)
+			sample, err := ex.readEngineCapacity(context.Background(), "lmstudio", 1235)
 			require.NoError(t, err, "a readable answer in an unknown shape is an unknown answer, not a failed sweep")
 			require.Nil(t, sample.Models, "an unknown shape stays nil, never a list of zero-claim rows")
 		})
@@ -1269,7 +1263,7 @@ func TestReadLMStudioCapacity_UnnameableRowsLeaveModelsNil(t *testing.T) {
 				"/api/v1/models": ok(tc.body),
 			}, nil)
 
-			sample, err := ex.readEngineCapacity(context.Background(), "lmstudio", 1235, false)
+			sample, err := ex.readEngineCapacity(context.Background(), "lmstudio", 1235)
 			require.NoError(t, err)
 			require.Nil(t, sample.Models, "zero nameable rows stay nil, never the serves-nothing []")
 		})
@@ -1292,7 +1286,7 @@ func TestReadLMStudioCapacity_LoadedInstanceStatesSlotsAndContext(t *testing.T) 
 			`]}`),
 	}, nil)
 
-	sample, err := ex.readEngineCapacity(context.Background(), "lmstudio", 1235, false)
+	sample, err := ex.readEngineCapacity(context.Background(), "lmstudio", 1235)
 	require.NoError(t, err)
 	require.Len(t, sample.Models, 1, "the listed model carries its row")
 	row := sample.Models["qwen3-4b"]
@@ -1322,7 +1316,7 @@ func TestReadLMStudioCapacity_UnloadedRowCarriesStaticContext(t *testing.T) {
 			`]}`),
 	}, nil)
 
-	sample, err := ex.readEngineCapacity(context.Background(), "lmstudio", 1235, false)
+	sample, err := ex.readEngineCapacity(context.Background(), "lmstudio", 1235)
 	require.NoError(t, err)
 	require.Len(t, sample.Models, 1, "the listed model carries its row")
 	row := sample.Models["llama3.2-1b"]
@@ -1369,7 +1363,7 @@ func TestReadLMStudioCapacity_MultipleInstancesStateNoSlots(t *testing.T) {
 				"/api/v1/models": ok(tc.body),
 			}, nil)
 
-			sample, err := ex.readEngineCapacity(context.Background(), "lmstudio", 1235, false)
+			sample, err := ex.readEngineCapacity(context.Background(), "lmstudio", 1235)
 			require.NoError(t, err)
 			require.Len(t, sample.Models, 1)
 			row := sample.Models["qwen3-4b"]
@@ -1429,7 +1423,7 @@ func TestReadLMStudioCapacity_MissingOrWrongTypedConfigDropsJustTheFacts(t *test
 				"/api/v1/models": ok(tc.body),
 			}, nil)
 
-			sample, err := ex.readEngineCapacity(context.Background(), "lmstudio", 1235, false)
+			sample, err := ex.readEngineCapacity(context.Background(), "lmstudio", 1235)
 			require.NoError(t, err, "a dropped fact never fails the row or the sweep")
 			require.Len(t, sample.Models, 1, "the row still publishes: a bad field drops the fact, not the row")
 			row := sample.Models["qwen3-4b"]
@@ -1466,7 +1460,7 @@ func TestReadVLLMCapacity_UnnameableInventoryLeavesModelsNil(t *testing.T) {
 				"/metrics":   ok("vllm:num_requests_running{model_name=\"qwen\"} 5.0\n"),
 			}, nil)
 
-			sample, err := ex.readEngineCapacity(context.Background(), "vllm", 8000, false)
+			sample, err := ex.readEngineCapacity(context.Background(), "vllm", 8000)
 			require.NoError(t, err)
 			require.Nil(t, sample.Models, "zero nameable rows stay nil, never the serves-nothing []")
 			requireReported(t, "SlotsInUse (the counters survive)", sample.SlotsInUse, 5)
@@ -1504,7 +1498,7 @@ func TestReadOllamaCapacity_ListsModelsAsDownloadedNotLoaded(t *testing.T) {
 	}, hits)
 	markRunning(t, ex, "ollama", nil)
 
-	sample, err := ex.readEngineCapacity(context.Background(), "ollama", 8123, false)
+	sample, err := ex.readEngineCapacity(context.Background(), "ollama", 8123)
 	require.NoError(t, err)
 	require.False(t, sample.ObservedAt.IsZero())
 
@@ -1550,7 +1544,7 @@ func TestReadOllamaCapacity_StatesNoEngineStateFacts(t *testing.T) {
 	}, nil)
 	markRunning(t, ex, "ollama", nil)
 
-	sample, err := ex.readEngineCapacity(context.Background(), "ollama", 8123, false)
+	sample, err := ex.readEngineCapacity(context.Background(), "ollama", 8123)
 	require.NoError(t, err)
 
 	require.Nil(t, sample.Enabled, "the capture states no ON fact, so the reader states none")
@@ -1588,7 +1582,7 @@ func TestReadOllamaCapacity_PsRowWinsLoadedAndActualContext(t *testing.T) {
 	}, nil)
 	markRunning(t, ex, "ollama", nil)
 
-	sample, err := ex.readEngineCapacity(context.Background(), "ollama", 8123, false)
+	sample, err := ex.readEngineCapacity(context.Background(), "ollama", 8123)
 	require.NoError(t, err)
 
 	require.Len(t, sample.Models, 2)
@@ -1637,7 +1631,7 @@ func TestReadOllamaCapacity_UnreadableEngineIsUnknownNotEmpty(t *testing.T) {
 			markRunning(t, ex, "ollama", nil)
 			ex.client = capacityTransport(t, tc.routes, nil)
 
-			sample, err := ex.readEngineCapacity(context.Background(), "ollama", 8123, false)
+			sample, err := ex.readEngineCapacity(context.Background(), "ollama", 8123)
 			require.NoError(t, err, "an unreadable surface is an unknown answer, not a failed sweep")
 			require.Nil(t, sample.Models, "an unreadable surface stays nil, never the [] that claims serves-nothing")
 			require.Empty(t, sample.Models)
@@ -1661,7 +1655,7 @@ func TestReadOllamaCapacity_UnreadableEngineIsUnknownNotEmpty(t *testing.T) {
 			"/api/ps":   ok(`{"models":[]}`),
 		}, hits)
 
-		sample, err := ex.readEngineCapacity(context.Background(), "ollama", 8123, false)
+		sample, err := ex.readEngineCapacity(context.Background(), "ollama", 8123)
 		require.NoError(t, err)
 		require.Nil(t, sample.Models)
 		require.Equal(t, map[string]int{"/api/tags": 1}, hits, "the reader stops at the unreadable inventory")
@@ -1681,7 +1675,7 @@ func TestReadOllamaCapacity_LoadedRowMissingFromTagsStillCounts(t *testing.T) {
 	}, nil)
 	markRunning(t, ex, "ollama", nil)
 
-	sample, err := ex.readEngineCapacity(context.Background(), "ollama", 8123, false)
+	sample, err := ex.readEngineCapacity(context.Background(), "ollama", 8123)
 	require.NoError(t, err)
 
 	require.Len(t, sample.Models, 2, "the resident model the tags list omits still carries a row")
@@ -1715,7 +1709,7 @@ func TestReadOllamaCapacity_MalformedRowsAreDroppedNotFatal(t *testing.T) {
 			"/api/ps": ok(`{"models":[]}`),
 		}, nil)
 
-		sample, err := ex.readEngineCapacity(context.Background(), "ollama", 8123, false)
+		sample, err := ex.readEngineCapacity(context.Background(), "ollama", 8123)
 		require.NoError(t, err, "one malformed row is not a failed sweep")
 		require.Len(t, sample.Models, 1, "only the nameable row publishes")
 		row := sample.Models["qwen2.5-coder:0.5b"]
@@ -1730,7 +1724,7 @@ func TestReadOllamaCapacity_MalformedRowsAreDroppedNotFatal(t *testing.T) {
 			"/api/ps":   ok(`{"models":[{"model":"ghost","size_vram":1}]}`),
 		}, nil)
 
-		sample, err := ex.readEngineCapacity(context.Background(), "ollama", 8123, false)
+		sample, err := ex.readEngineCapacity(context.Background(), "ollama", 8123)
 		require.NoError(t, err)
 		require.Len(t, sample.Models, 1, "the unnamed ps row invents no row")
 		require.Contains(t, sample.Models, "qwen2.5-coder:0.5b")
@@ -1748,7 +1742,7 @@ func TestReadOllamaCapacity_MalformedRowsAreDroppedNotFatal(t *testing.T) {
 			"/api/ps":   ok(`{"models":[{"name":"qwen2.5-coder:0.5b","parallel":"two"}]}`),
 		}, nil)
 
-		sample, err := ex.readEngineCapacity(context.Background(), "ollama", 8123, false)
+		sample, err := ex.readEngineCapacity(context.Background(), "ollama", 8123)
 		require.NoError(t, err)
 		assert.Nil(t, sample.Models, "unknown, not the tags half of a grounded answer")
 	})
@@ -1772,7 +1766,7 @@ func TestReadOllamaCapacity_DuplicateNamesMergeLastWinsNotDoubleRows(t *testing.
 			"/api/ps": ok(`{"models":[]}`),
 		}, nil)
 
-		sample, err := ex.readEngineCapacity(context.Background(), "ollama", 8123, false)
+		sample, err := ex.readEngineCapacity(context.Background(), "ollama", 8123)
 		require.NoError(t, err)
 		require.Len(t, sample.Models, 1, "the duplicate is the same model, not a second row")
 		requireReported(t, "Models[qwen2.5-coder:0.5b].ContextPerSlot (the later listing wins)",
@@ -1788,7 +1782,7 @@ func TestReadOllamaCapacity_DuplicateNamesMergeLastWinsNotDoubleRows(t *testing.
 				`]}`),
 		}, nil)
 
-		sample, err := ex.readEngineCapacity(context.Background(), "ollama", 8123, false)
+		sample, err := ex.readEngineCapacity(context.Background(), "ollama", 8123)
 		require.NoError(t, err)
 		require.Len(t, sample.Models, 1, "the duplicate stays one model")
 		row := sample.Models["qwen2.5-coder:0.5b"]
@@ -1831,7 +1825,7 @@ func TestReadOllamaCapacity_LoadedRowsCarryRunnerArgvSlotsAndTag(t *testing.T) {
 	}, hits)
 	markRunning(t, ex, "ollama", nil)
 
-	sample, err := ex.readEngineCapacity(context.Background(), "ollama", 8123, false)
+	sample, err := ex.readEngineCapacity(context.Background(), "ollama", 8123)
 	require.NoError(t, err)
 
 	// The slot ladder reads nothing the two captured reads do not already
@@ -1880,7 +1874,7 @@ func TestReadOllamaCapacity_PsStatedParallelBeatsRunnerArgv(t *testing.T) {
 		}, hits)
 		markRunning(t, ex, "ollama", nil)
 
-		sample, err := ex.readEngineCapacity(context.Background(), "ollama", 8123, false)
+		sample, err := ex.readEngineCapacity(context.Background(), "ollama", 8123)
 		require.NoError(t, err)
 
 		row := sample.Models["qwen2.5-coder:0.5b"]
@@ -1904,7 +1898,7 @@ func TestReadOllamaCapacity_PsStatedParallelBeatsRunnerArgv(t *testing.T) {
 		}, hits)
 		markRunning(t, ex, "ollama", nil)
 
-		sample, err := ex.readEngineCapacity(context.Background(), "ollama", 8123, false)
+		sample, err := ex.readEngineCapacity(context.Background(), "ollama", 8123)
 		require.NoError(t, err)
 
 		row := sample.Models["qwen2.5-coder:0.5b"]
@@ -1938,7 +1932,7 @@ func TestReadOllamaCapacity_EnumerationFailureKeepsSlotsAbsent(t *testing.T) {
 	}, hits)
 	markRunning(t, ex, "ollama", nil)
 
-	sample, err := ex.readEngineCapacity(context.Background(), "ollama", 8123, false)
+	sample, err := ex.readEngineCapacity(context.Background(), "ollama", 8123)
 	require.NoError(t, err)
 
 	// A failed rung never becomes a new HTTP read: the sweep is still exactly
@@ -1985,7 +1979,7 @@ func TestReadOllamaCapacity_DeclaredEnvStatesUnloadedSlots(t *testing.T) {
 	markRunningWithEnv(t, ex, "ollama", []string{"/opt/ollama", "serve"},
 		[]string{"PATH=/usr/bin", "OLLAMA_NUM_PARALLEL=3"})
 
-	sample, err := ex.readEngineCapacity(context.Background(), "ollama", 8123, false)
+	sample, err := ex.readEngineCapacity(context.Background(), "ollama", 8123)
 	require.NoError(t, err)
 	require.Equal(t, map[string]int{"/api/tags": 1, "/api/ps": 1}, hits,
 		"the declaration comes from the process record, never from a new HTTP read")
@@ -2047,7 +2041,7 @@ func TestReadOllamaCapacity_DeclaredEnvZeroOrGarbageIsUnset(t *testing.T) {
 			slog.SetDefault(slog.New(captured))
 			t.Cleanup(func() { slog.SetDefault(previousLogger) })
 
-			sample, err := ex.readEngineCapacity(context.Background(), "ollama", 8123, false)
+			sample, err := ex.readEngineCapacity(context.Background(), "ollama", 8123)
 			require.NoError(t, err)
 
 			for name, row := range sample.Models {
@@ -2116,7 +2110,7 @@ func TestReadOllamaCapacity_DerivedDefaultOnlyForStatedLlamaCppRunner(t *testing
 			`{"name":"llama3.2:1b","model":"llama3.2:1b","context_length":4096,"runner":"mlx"}` +
 			`]}`),
 	}, nil)
-	first, err := ex.readEngineCapacity(context.Background(), "ollama", 8123, false)
+	first, err := ex.readEngineCapacity(context.Background(), "ollama", 8123)
 	require.NoError(t, err)
 	loaded := first.Models["qwen2.5-coder:0.5b"]
 	require.True(t, loaded.Loaded, "the first sweep sees the model resident")
@@ -2128,7 +2122,7 @@ func TestReadOllamaCapacity_DerivedDefaultOnlyForStatedLlamaCppRunner(t *testing
 		"/api/tags": ok(tags),
 		"/api/ps":   ok(`{"models":[]}`),
 	}, nil)
-	sample, err := ex.readEngineCapacity(context.Background(), "ollama", 8123, false)
+	sample, err := ex.readEngineCapacity(context.Background(), "ollama", 8123)
 	require.NoError(t, err)
 
 	derived := sample.Models["qwen2.5-coder:0.5b"]
@@ -2191,7 +2185,7 @@ func TestReadOllamaCapacity_DeclaredEnvOutranksDerivedDefault(t *testing.T) {
 				"/api/ps":   ok(`{"models":[]}`),
 			}, nil)
 
-			sample, err := ex.readEngineCapacity(context.Background(), "ollama", 8123, false)
+			sample, err := ex.readEngineCapacity(context.Background(), "ollama", 8123)
 			require.NoError(t, err)
 
 			row := sample.Models["qwen2.5-coder:0.5b"]
@@ -2226,7 +2220,7 @@ func TestReadOllamaCapacity_RunnerCachePrunedToListing(t *testing.T) {
 			`]}`),
 	}, nil)
 
-	sample, err := ex.readEngineCapacity(context.Background(), "ollama", 8123, false)
+	sample, err := ex.readEngineCapacity(context.Background(), "ollama", 8123)
 	require.NoError(t, err)
 	require.Contains(t, sample.Models, "ghost-model:latest",
 		"the residency row survives; only the cache is pruned")
@@ -2298,7 +2292,7 @@ func TestReadEngineCapacity_ReadsTheFakeEngineServingItsRecordedRouterShape(t *t
 	})
 	st := engineStatusPort(t, ex, "llamacpp")
 
-	sample, err := ex.readEngineCapacity(context.Background(), "llamacpp", st.Port, false)
+	sample, err := ex.readEngineCapacity(context.Background(), "llamacpp", st.Port)
 	require.NoError(t, err)
 	requireReported(t, "SlotsTotal", sample.SlotsTotal, 8)
 	requireReported(t, "SlotsInUse", sample.SlotsInUse, 2)
@@ -2380,7 +2374,7 @@ func TestReadEngineCapacity_ReadsTheFakeEngineServingItsLMStudioCapacityShape(t 
 	require.Contains(t, body, `"mlx-llm"`, "the captured instances state the engine kind: %s", body)
 	require.NotContains(t, body, "queue", "the real build states no queue field: %s", body)
 
-	sample, err := ex.readEngineCapacity(context.Background(), "lmstudio", st.Port, false)
+	sample, err := ex.readEngineCapacity(context.Background(), "lmstudio", st.Port)
 	require.NoError(t, err)
 	require.Len(t, sample.Models, 2, "every registered model carries a row")
 	warm := sample.Models["llama3.2:1b"]
@@ -2440,7 +2434,7 @@ func TestReadEngineCapacity_ReadsTheFakeEngineServingItsOllamaCapacityShape(t *t
 	require.Contains(t, body, `"runner"`, "the captured ps shape states the runner: %s", body)
 	require.NotContains(t, body, "parallel", "the capture states no parallel field: %s", body)
 
-	sample, err := ex.readEngineCapacity(context.Background(), "ollama", st.Port, false)
+	sample, err := ex.readEngineCapacity(context.Background(), "ollama", st.Port)
 	require.NoError(t, err)
 	require.Len(t, sample.Models, 2, "every registry model carries a row")
 	warm := sample.Models["qwen2.5-coder:0.5b"]
@@ -2482,7 +2476,7 @@ func TestReadEngineCapacity_TreatsAMissingMetricsEndpointAsNoOpinion(t *testing.
 	})
 	st := engineStatusPort(t, ex, "llamacpp")
 
-	sample, err := ex.readEngineCapacity(context.Background(), "llamacpp", st.Port, false)
+	sample, err := ex.readEngineCapacity(context.Background(), "llamacpp", st.Port)
 	require.NoError(t, err)
 	requireUnknown(t, "QueueLength", sample.QueueLength)
 	requireReported(t, "SlotsTotal", sample.SlotsTotal, 4)
@@ -2552,7 +2546,7 @@ func TestLlamaCppSweep_HungModelRowAgesWithoutPoisoningSiblings(t *testing.T) {
 
 	// Sweep one: both children answer. This seeds the bookkeeping the hung
 	// sweep ages from.
-	first, err := ex.readEngineCapacity(context.Background(), "llamacpp", st.Port, false)
+	first, err := ex.readEngineCapacity(context.Background(), "llamacpp", st.Port)
 	require.NoError(t, err)
 	requireReported(t, "SlotsInUse (healthy sweep)", first.SlotsInUse, 2)
 	requireReported(t, "Models[qwen:7b].InFlightEngine (healthy sweep)", first.Models[llamaQwen].InFlightEngine, 2)
@@ -2570,7 +2564,7 @@ func TestLlamaCppSweep_HungModelRowAgesWithoutPoisoningSiblings(t *testing.T) {
 	})
 
 	began := time.Now()
-	second, err := ex.readEngineCapacity(context.Background(), "llamacpp", st.Port, false)
+	second, err := ex.readEngineCapacity(context.Background(), "llamacpp", st.Port)
 	elapsed := time.Since(began)
 	require.NoError(t, err, "a hung model read is an unknown answer, not a failed sweep")
 	require.Less(t, elapsed, capacityReadTimeout+time.Second,
@@ -2663,7 +2657,7 @@ func TestLlamaCppSweep_AllReadsBoundedIndividually(t *testing.T) {
 
 	capture := &deadlineCaptureTransport{}
 	ex.client = &http.Client{Transport: capture}
-	sample, err := ex.readEngineCapacity(context.Background(), "llamacpp", st.Port, false)
+	sample, err := ex.readEngineCapacity(context.Background(), "llamacpp", st.Port)
 	require.NoError(t, err)
 	requireReported(t, "SlotsInUse (the sweep completed)", sample.SlotsInUse, 1)
 
@@ -2740,4 +2734,26 @@ func TestLlamaCppSweep_ConnectionDownStillPublishesNothing(t *testing.T) {
 	got = capacityCeiling(h)
 	require.NotNil(t, got, "a failed sweep must not empty the cache")
 	require.Equal(t, 8, *got, "a failed sweep publishes nothing; the cache keeps the previous sample")
+}
+
+func TestEngineCapacity_ReadsAnAdoptedEngineLikeAnyOther(t *testing.T) {
+	// Adoption is no longer a reason to withhold the read: what an engine
+	// reports is decided by what its reader can read. An adopted, running
+	// llama.cpp with an answering surface must publish a stated pool.
+	ex := llamaTestExecutor(t, "llamacpp")
+	ex.client = capacityTransport(t, map[string]capacityRoute{
+		"/models":                 ok(modelsDoc(llamaQwen)),
+		"/slots" + q(llamaQwen):   ok(slotsJSON(8, 2, 4096)),
+		"/metrics" + q(llamaQwen): ok(metricsText(2, 1)),
+	}, nil)
+	markRunning(t, ex, "llamacpp", nil)
+	st, err := ex.state("llamacpp")
+	require.NoError(t, err)
+	st.mu.Lock()
+	st.adopted = true
+	st.mu.Unlock()
+
+	samples, err := ex.engineCapacity(context.Background())
+	require.NoError(t, err)
+	requireReported(t, "SlotsTotal", samples["llamacpp"].SlotsTotal, 8)
 }
