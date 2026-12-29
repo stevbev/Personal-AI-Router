@@ -162,9 +162,13 @@ type Executor struct {
 	// pullClaims holds the accepted pull requests per engine+model that have
 	// not finished, so a cancel can stop one that has not registered its
 	// download yet. Claimed where the request is accepted; see claimPull.
-	pullClaims       map[pullKey][]*pullClaim
-	settingsHub      settings.Hub
-	settingsParent   func(context.Context, string, settings.Request, string) (json.RawMessage, error)
+	pullClaims     map[pullKey][]*pullClaim
+	settingsHub    settings.Hub
+	settingsParent func(context.Context, string, settings.Request, string) (json.RawMessage, error)
+	// strataKeyLookup stands in for the instance-config key resolver
+	// (enginestate_strata_key.go) in tests that count lookups or supply
+	// keys; nil in production means the real argv/scan resolution runs.
+	strataKeyLookup  func(port int) (string, bool)
 	reg              *Registry
 	reporter         *Reporter
 	emit             func(method string, params any)
