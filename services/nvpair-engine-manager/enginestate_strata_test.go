@@ -5,6 +5,8 @@ package main
 
 import (
 	"context"
+	"fmt"
+	"log/slog"
 	"net/http"
 	"strconv"
 	"strings"
@@ -177,4 +179,164 @@ func TestReadStrataCapacity_KeepsThePoolWhenTheMetricsSurfaceIsAbsent(t *testing
 	requireReported(t, "SlotsTotal", sample.SlotsTotal, 1)
 	requireReported(t, "SlotsInUse", sample.SlotsInUse, 0)
 	requireUnknown(t, "QueueLength (unlisted path answers 404)", sample.QueueLength)
+}
+
+// A GUI-launched Strata gates /slots and /metrics behind a key the GUI
+// generated itself. The reader's first attempt is keyless — console and
+// sentinel engines answer it — and a 401 resolves the key once, inside this
+// sweep: the retry carries it, /metrics inherits it, and /health, which
+// Strata always serves keyless, is never asked to carry anything.
+func TestReadStrataCapacity_AuthenticatesFromTheInstanceConfigAfterARefusal(t *testing.T) {
+	const key = "a-generated-instance-key"
+	ex := llamaTestExecutor(t, "strata")
+	hits := map[string]int{}
+	auth := map[string][]string{}
+	ex.client = capacityTransportGuarded(t,
+		func(path string) string {
+			if path == "/slots" || path == "/metrics" {
+				return key
+			}
+			return ""
+		},
+		map[string]string{
+			"/health":  strataHealth(true),
+			"/slots":   strataSlots(strataSlotIdle, strataSlotBusy),
+			"/metrics": strataMetrics(intPtr(3)),
+		}, hits, auth)
+	ex.strataKeyLookup = func(int) (string, bool) { return key, true }
+
+	sample, err := ex.readStrataCapacity(context.Background(), "strata", 47831)
+	require.NoError(t, err)
+	requireReported(t, "SlotsTotal", sample.SlotsTotal, 2)
+	requireReported(t, "QueueLength", sample.QueueLength, 3)
+	assert.Equal(t, []string{"", "Bearer " + key}, auth["/slots"], "one keyless attempt, one authenticated retry, never more")
+	assert.Equal(t, []string{"Bearer " + key}, auth["/metrics"], "the resolved key carries the rest of the sweep")
+	assert.Equal(t, []string{""}, auth["/health"], "/health is the keyless surface even when a key is in play")
+}
+
+// A refusal whose key cannot be resolved is exactly today's honest unknown:
+// the authority pair failed, so the whole read fails with the original
+// error and /metrics is never consulted.
+func TestReadStrataCapacity_KeepsHonestUnknownWhenNoKeyIsResolvable(t *testing.T) {
+	ex := llamaTestExecutor(t, "strata")
+	hits := map[string]int{}
+	ex.client = capacityTransportGuarded(t,
+		func(path string) string {
+			if path == "/slots" || path == "/metrics" {
+				return "some-key"
+			}
+			return ""
+		},
+		map[string]string{
+			"/health": strataHealth(true),
+			"/slots":  strataSlots(strataSlotIdle),
+		}, hits, nil)
+	ex.strataKeyLookup = func(int) (string, bool) { return "", false }
+
+	sample, err := ex.readStrataCapacity(context.Background(), "strata", 47831)
+	require.Error(t, err, "a refusal with no key is still a failed authority read")
+	assert.Equal(t, "strata slots: GET /slots: HTTP 401", err.Error(), "the reader's own wrap of the untouched status error")
+	var st *engineHTTPStatusError
+	require.ErrorAs(t, err, &st)
+	assert.Equal(t, http.StatusUnauthorized, st.code)
+	assert.Nil(t, sample.Models)
+	require.Equal(t, 1, hits["/slots"], "one attempt, no retry storm")
+	require.NotContains(t, hits, "/metrics", "a failed authority pair ends the reads")
+}
+
+// The disk is touched only for engines that refuse: a keyless Strata pays no
+// lookup at all, and no read carries a credential it was not refused for.
+func TestReadStrataCapacity_NeverLooksUpAKeyAnEngineDidNotRefuse(t *testing.T) {
+	ex := llamaTestExecutor(t, "strata")
+	auth := map[string][]string{}
+	ex.client = capacityTransportGuarded(t,
+		func(string) string { return "" },
+		map[string]string{
+			"/health":  strataHealth(true),
+			"/slots":   strataSlots(strataSlotIdle),
+			"/metrics": strataMetrics(intPtr(0)),
+		}, nil, auth)
+	lookups := 0
+	ex.strataKeyLookup = func(int) (string, bool) {
+		lookups++
+		return "", false
+	}
+
+	_, err := ex.readStrataCapacity(context.Background(), "strata", 47831)
+	require.NoError(t, err)
+	assert.Zero(t, lookups, "no refusal, no key lookup")
+	for path, headers := range auth {
+		for _, h := range headers {
+			assert.Empty(t, h, "read of %s carried a credential without being refused for one", path)
+		}
+	}
+}
+
+// A GUI "Load" rotates the key and replaces the config file. Nothing may be
+// cached across sweeps: the sweep after the rotation resolves afresh and
+// carries the new key.
+func TestReadStrataCapacity_ReReadsTheConfigKeyEverySweepAfterRotation(t *testing.T) {
+	current := "k1"
+	ex := llamaTestExecutor(t, "strata")
+	auth := map[string][]string{}
+	ex.client = capacityTransportGuarded(t,
+		func(path string) string {
+			if path == "/slots" || path == "/metrics" {
+				return current
+			}
+			return ""
+		},
+		map[string]string{
+			"/health": strataHealth(true),
+			"/slots":  strataSlots(strataSlotIdle),
+		}, nil, auth)
+	ex.strataKeyLookup = func(int) (string, bool) { return current, true }
+
+	_, err := ex.readStrataCapacity(context.Background(), "strata", 47831)
+	require.NoError(t, err)
+	current = "k2"
+	_, err = ex.readStrataCapacity(context.Background(), "strata", 47831)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"", "Bearer k1", "", "Bearer k2"}, auth["/slots"],
+		"sweep two re-resolves: the rotation is used immediately and nothing stale is remembered")
+}
+
+// The key is a credential: not in the sweep's Debug records, not in the
+// published sample, not in the error a wrong key produces.
+func TestReadStrataCapacity_KeepsTheKeyOutOfLogsAndErrors(t *testing.T) {
+	const key = "sensitive-generated-key"
+	ex := llamaTestExecutor(t, "strata")
+	bodies := map[string]string{
+		"/health": strataHealth(true),
+		"/slots":  strataSlots(strataSlotIdle),
+	}
+	guard := func(path string) string {
+		if path == "/slots" || path == "/metrics" {
+			return key
+		}
+		return ""
+	}
+	captured := &captureDebug{}
+	previousLogger := slog.Default()
+	slog.SetDefault(slog.New(captured))
+	t.Cleanup(func() { slog.SetDefault(previousLogger) })
+
+	ex.client = capacityTransportGuarded(t, guard, bodies, nil, nil)
+	ex.strataKeyLookup = func(int) (string, bool) { return key, true }
+	sample, err := ex.readStrataCapacity(context.Background(), "strata", 47831)
+	require.NoError(t, err)
+	require.NotEmpty(t, captured.matching("strata"), "the sweep logged at all — the assertion below would otherwise pass vacuously")
+	for _, rec := range captured.matching() {
+		require.NotContains(t, rec, key, "a Debug record carried the credential")
+	}
+	require.NotContains(t, fmt.Sprintf("%+v", sample), key, "the published sample carried the credential")
+
+	// A wrong key keeps failing honestly — and its error stays clean too.
+	ex2 := llamaTestExecutor(t, "strata")
+	ex2.client = capacityTransportGuarded(t, guard, bodies, nil, nil)
+	ex2.strataKeyLookup = func(int) (string, bool) { return "a-stale-key", true }
+	_, err = ex2.readStrataCapacity(context.Background(), "strata", 47831)
+	require.Error(t, err)
+	require.NotContains(t, err.Error(), key)
+	require.NotContains(t, err.Error(), "a-stale-key")
 }

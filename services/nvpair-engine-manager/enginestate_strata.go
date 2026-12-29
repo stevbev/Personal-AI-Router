@@ -24,13 +24,23 @@
 // /status is deliberately not read: observed in the fleet it serves stale
 // phase and token fields after an unload, while /metrics.live is freshly
 // stamped, so the queue comes from the surface that proves it lives.
+//
+// Key policy of these surfaces: /health is served keyless by Strata's own
+// design, so it is always read without a credential. /slots and /metrics
+// answer keyless for console-started instances (and for any instance whose
+// operator chose the keyless sentinel); a GUI-launched instance gates them
+// behind a key the GUI generated, and a 401 there resolves that key from
+// the instance config once per sweep (enginestate_strata_key.go) — the key
+// is a credential: never logged, never wrapped into an error, loopback-only.
 
 package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"time"
 )
 
@@ -77,13 +87,33 @@ func (e *Executor) readStrataCapacity(ctx context.Context, engine string, port i
 	}
 
 	var slots []strataSlotDoc
-	if err := e.readEngineState(ctx, port, "/slots", &slots); err != nil {
-		return sample, fmt.Errorf("strata slots: %w", err)
+	bearer := ""
+	slotsErr := e.readEngineStateAuth(ctx, port, "/slots", bearer, &slots)
+	if slotsErr != nil {
+		var st *engineHTTPStatusError
+		if errors.As(slotsErr, &st) && st.code == http.StatusUnauthorized {
+			// A GUI-launched instance gates this surface behind a key it
+			// generated. Resolve it once, inside this sweep, and retry once:
+			// an engine that still refuses after that is a stranger again,
+			// and the read lands the honest all-unknown sample.
+			if key, ok := e.strataKeyForPort(ctx, port); ok {
+				if retryErr := e.readEngineStateAuth(ctx, port, "/slots", key, &slots); retryErr == nil {
+					slotsErr = nil
+					bearer = key
+					slog.Debug("strata capacity read with instance-config key", "engine", engine, "port", port)
+				} else {
+					slotsErr = retryErr
+				}
+			}
+		}
+	}
+	if slotsErr != nil {
+		return sample, fmt.Errorf("strata slots: %w", slotsErr)
 	}
 
 	// Garnish fact: an absent or unreadable /metrics voids the queue alone.
 	var metrics strataMetricsDoc
-	if err := e.readEngineState(ctx, port, "/metrics", &metrics); err != nil {
+	if err := e.readEngineStateAuth(ctx, port, "/metrics", bearer, &metrics); err != nil {
 		slog.Debug("strata metrics unreadable", "engine", engine, "err", err)
 	} else {
 		sample.QueueLength = metrics.Live.Queued
