@@ -7,6 +7,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -64,6 +65,10 @@ func TestStrataKeyFromConfigFile_TakesSentinelAndGarbageAsNoKey(t *testing.T) {
 		"blank key":          `{"port":18500,"api_key":"  "}`,
 		"missing field":      `{"port":18500}`,
 		"malformed JSON":     `{"port":18500,"api_key":`,
+		// A GUI config is a few kilobytes; anything this large is not one,
+		// and the reader must only ever look at its bounded head — a valid
+		// prefix padded past the limit stays unread, exactly like garbage.
+		"oversized valid prefix": `{"port":18500,"api_key":"secret","pad":"` + strings.Repeat("x", 1<<20) + `"}`,
 	}
 	for name, body := range cases {
 		t.Run(name, func(t *testing.T) {

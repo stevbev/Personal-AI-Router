@@ -29,6 +29,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -47,10 +48,22 @@ type strataInstanceConfig struct {
 	APIKey string `json:"api_key"`
 }
 
+// strataConfigReadLimit bounds one config read. The GUI writes a few
+// kilobytes; a file past this limit is not a run config, and the reader
+// never looks past the head of it — mirroring how the capacity HTTP reads
+// bound every engine body.
+const strataConfigReadLimit = 1 << 20
+
 // strataPeekConfig reads the two fields once, for the strict reader and the
-// scan alike.
+// scan alike. Anything unreadable, unparseable, or oversized is simply "no
+// config here".
 func strataPeekConfig(path string) (strataInstanceConfig, bool) {
-	raw, err := os.ReadFile(path)
+	f, err := os.Open(path)
+	if err != nil {
+		return strataInstanceConfig{}, false
+	}
+	defer f.Close()
+	raw, err := io.ReadAll(io.LimitReader(f, strataConfigReadLimit))
 	if err != nil {
 		return strataInstanceConfig{}, false
 	}
@@ -100,14 +113,18 @@ func strataConfigPathFromArgs(argv []string, wantPort int) (string, bool) {
 }
 
 // strataServingConfigPath asks the process itself which config it serves.
-// The gopsutil reads are bounded local syscalls (the same treatment
-// ollamaRunnerArgs gives them); the ctx is the sweep's for the seam's sake.
-func strataServingConfigPath(port int) (string, bool) {
+// The ctx rides the gopsutil reads the way supervisedRunnerArgv passes its
+// context (runnerprocs.go): those reads are local and short and do not
+// cancel mid-syscall — the ctx parameterizes the /proc path lookup. The
+// leg's real bound is pidOnPort's own: it shells out to lsof, falling back
+// to ss, each lookup capped at portLookupTimeout, so one resolution — a
+// path only an engine's own 401 ever reaches — costs at most a few seconds
+// and never hangs.
+func strataServingConfigPath(ctx context.Context, port int) (string, bool) {
 	pid, _, ok := pidOnPort(port)
 	if !ok {
 		return "", false
 	}
-	ctx := context.Background()
 	proc, err := process.NewProcessWithContext(ctx, int32(pid))
 	if err != nil {
 		return "", false
@@ -163,7 +180,7 @@ func (e *Executor) strataKeyForPort(ctx context.Context, port int) (string, bool
 	if e.strataKeyLookup != nil {
 		return e.strataKeyLookup(port)
 	}
-	if path, found := strataServingConfigPath(port); found {
+	if path, found := strataServingConfigPath(ctx, port); found {
 		key, ok := strataKeyFromConfigFile(path, port)
 		if ok {
 			slog.Debug("strata capacity key resolved", "port", port, "key-source", "argv")
