@@ -129,12 +129,15 @@ const ProxyComponent = "nvpair-proxy"
 func (e Engine) ComponentName() string { return e.Name + "-proxy" }
 
 // The engine ids, for a caller that has to treat one engine differently from
-// another. Each is the Name of its entry below.
+// another. Each is the Name of its entry below, except NameStrata: this name
+// classifies Strata processes and facade figures, but PAIR does not yet
+// manage a Strata launch, so the ordered set below has no entry for it.
 const (
 	NameOllama   = "ollama"
 	NameLMStudio = "lmstudio"
 	NameLlamaCPP = "llamacpp"
 	NameVLLM     = "vllm"
+	NameStrata   = "strata"
 )
 
 // all is the ordered engine set. Ollama is first; see the package comment.

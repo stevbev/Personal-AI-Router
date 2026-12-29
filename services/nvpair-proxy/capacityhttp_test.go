@@ -652,3 +652,19 @@ func TestCapacitySnapshotDoc_ProjectsTheModelRowShareWhenTheRecordStatesNoPool(t
 		assert.False(t, node.Stale)
 	})
 }
+
+// The strata class is conditional, unlike LM Studio's unconditional rule:
+// a Strata row carries a slot statement only when the engine stated its
+// pool (the reader stamps InFlightEngine exactly then), and an evicted or
+// pool-unmaterialized row must stay unknown rather than pose stated
+// capacity it never got.
+func TestCapacityProvenance_StrataStatesSlotsOnlyWhenThePoolWasStated(t *testing.T) {
+	stated := noderec.ModelEntry{Name: "qwen4-35b-a3b-ud-iq4_xs", Loaded: true, InFlightEngine: capacityInt(0)}
+	assert.Equal(t, capacityProvenanceEngineStated, capacityProvenance("strata", stated, 0))
+
+	evicted := noderec.ModelEntry{Name: "qwen4-35b-a3b-ud-iq4_xs", Loaded: false}
+	assert.Equal(t, capacityProvenanceUnknown, capacityProvenance("strata", evicted, 0))
+
+	unmaterialized := noderec.ModelEntry{Name: "qwen4-35b-a3b-ud-iq4_xs", Loaded: true}
+	assert.Equal(t, capacityProvenanceUnknown, capacityProvenance("strata", unmaterialized, 0))
+}

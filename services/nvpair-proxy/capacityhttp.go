@@ -164,6 +164,18 @@ func capacityProvenance(engine string, row noderec.ModelEntry, peak int) string 
 		// vLLM slots come from the operator's launch flags, not from the
 		// engine measuring itself.
 		return capacityProvenanceOperatorDeclared
+	case engines.NameStrata:
+		// Strata states its pool on /slots, and the reader stamps
+		// InFlightEngine exactly when that list was non-empty — so the
+		// stamp is the row's slot statement. Conditional like llama.cpp's
+		// nil-share rule rather than LM Studio's unconditional one, because
+		// a Strata row legitimately exists for an evicted model or a pool
+		// that has not materialized, and calling those engine-stated would
+		// let downstream consumers honor a capacity figure nobody stated.
+		if row.InFlightEngine == nil {
+			return capacityProvenanceUnknown
+		}
+		return capacityProvenanceEngineStated
 	default:
 		return capacityProvenanceUnknown
 	}
