@@ -423,10 +423,10 @@ that actually answered.
 | --- | --- |
 | engine key absent | the record was not read: the engine is not installed, or has no state block on this host |
 | `"models": []` | the inventory was read and the engine serves **nothing** |
-| `"models": null` | the inventory was **not** read (Ollama, LM Studio, an adopted process, a stopped engine, or a running engine whose inventory read just failed) |
+| `"models": null` | the inventory was **not** read (Ollama, LM Studio, a stopped engine, or a running engine whose inventory read just failed) |
 | counter absent | the engine did not report it — never 0, and never this node's guess |
 | `downloaded` absent | **this reader does not report download state.** It is not evidence the model is off disk: `downloadedByEngine` on `engine:models` is the disk inventory. llama.cpp rows carry the key, because that engine's own model list states each model's status: `true` for a model on disk, `false` for one whose download is still running |
-| `enabled` / `awaitingModel` absent | **this reader does not report the ON/awaiting state** — never a stated `false`. vLLM states `enabled: true` from PAIR's managed state (its reader only runs for installed, running, non-adopted engines); no reader states `awaitingModel` today — the sweep reads running engines only, and awaiting means no serving process runs — the fields exist for carriage |
+| `enabled` / `awaitingModel` absent | **this reader does not report the ON/awaiting state** — never a stated `false`. vLLM states `enabled: true` from PAIR's managed state (the capacity sweep runs readers for installed, running engines only; adoption is not a suppression); no reader states `awaitingModel` today — the sweep reads running engines only, and awaiting means no serving process runs — the fields exist for carriage |
 | `servingModel` / `kvCachePct` absent | **the row's engine surface states no served-model / KV fact.** vLLM states both: the `/v1/models` id as the served model, and the observed `kv_cache_usage_perc` gauge × 100 — exactly one series, a fraction in [0, 1]; anything else stays unreported, and a stated `0` is a fact |
 
 The engine-state facts — `enabled` and `awaitingModel` on the record,
