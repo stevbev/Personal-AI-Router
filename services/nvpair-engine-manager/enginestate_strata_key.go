@@ -170,12 +170,16 @@ func strataNativeInstancesScan(wantPort int) (string, bool) {
 	return newest, true
 }
 
-// strataKeyForPort resolves the key for one refused Strata engine, once per
-// sweep. When the serving process's own config is readable it is the sole
-// authority: if it carries no usable key the answer is no key, because
-// scanning sibling files could hand one engine another's credential. The
-// scan is reached only when the process leg cannot answer at all. The seam
-// (nil in production) lets reader tests supply keys and count lookups.
+// strataKeyForPort resolves the key for one refused Strata engine call.
+// Every caller pays one resolution per refusal — the capacity sweep and
+// an HTTP action's 401 retry both call it fresh, nothing is cached across
+// calls, because the GUI regenerates the key on every launch and a cached
+// answer could outlive the instance it named. When the serving process's
+// own config is readable it is the sole authority: if it carries no usable
+// key the answer is no key, because scanning sibling files could hand one
+// engine another's credential. The scan is reached only when the process
+// leg cannot answer at all. The seam (nil in production) lets reader tests
+// supply keys and count lookups.
 func (e *Executor) strataKeyForPort(ctx context.Context, port int) (string, bool) {
 	if e.strataKeyLookup != nil {
 		return e.strataKeyLookup(port)
