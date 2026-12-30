@@ -210,7 +210,7 @@ func (e *Executor) dispatchAction(ctx context.Context, st *engineState, engine, 
 			}
 			status, data = retryStatus, retryData
 			if status >= 200 && status < 300 {
-				slog.Debug("strata action read with instance-config key", "engine", engine, "action", action)
+				slog.Debug("strata action read with instance-config key", "engine", engine, "action", action, "port", port)
 			}
 		}
 	}
