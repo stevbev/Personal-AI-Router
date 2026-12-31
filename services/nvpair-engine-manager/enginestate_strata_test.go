@@ -298,6 +298,37 @@ func TestReadStrataCapacity_AuthenticatesFromTheInstanceConfigAfterARefusal(t *t
 	assert.Equal(t, []string{""}, auth["/health"], "/health is the keyless surface even when a key is in play")
 }
 
+// The ceiling ride: a keyed GUI instance gates /v1/status behind the same
+// key as /slots, so the read that resolved the key on the slot refusal must
+// carry it onward — a keyless status read is a refusal, and the stated
+// ceiling would never be published. The one materialized slot makes the
+// ceiling of 2 proof that the status read actually landed.
+func TestReadStrataCapacity_StatusReadCarriesTheResolvedInstanceKey(t *testing.T) {
+	const key = "a-generated-instance-key"
+	ex := llamaTestExecutor(t, "strata")
+	auth := map[string][]string{}
+	ex.client = capacityTransportGuarded(t,
+		func(path string) string {
+			if path == "/slots" || path == "/metrics" || path == "/v1/status" {
+				return key
+			}
+			return ""
+		},
+		map[string]string{
+			"/health":    strataHealth(true),
+			"/slots":     strataSlots(strataSlotIdle),
+			"/metrics":   strataMetrics(intPtr(0)),
+			"/v1/status": strataStatus(2, 0),
+		}, nil, auth)
+	ex.strataKeyLookup = func(int) (string, bool) { return key, true }
+
+	sample, err := ex.readStrataCapacity(context.Background(), "strata", 47831)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"", "Bearer " + key}, auth["/slots"], "one keyless attempt, one authenticated retry")
+	assert.Equal(t, []string{"Bearer " + key}, auth["/v1/status"], "the status read rides the same resolved key the /slots retry carried")
+	requireReported(t, "SlotsTotal", sample.SlotsTotal, 2)
+}
+
 // A refusal whose key cannot be resolved is exactly today's honest unknown:
 // the authority pair failed, so the whole read fails with the original
 // error and /metrics is never consulted.
