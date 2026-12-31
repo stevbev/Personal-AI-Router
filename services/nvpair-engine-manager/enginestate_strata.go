@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-// The Strata capacity reader. Strata states its capacity on three surfaces
+// The Strata capacity reader. Strata states its capacity on four surfaces
 // of the serving process, all keyless when the operator starts it with
 // --no-api-key (the spelling PAIR's own manifest fixes):
 //
@@ -17,13 +17,20 @@
 //     downstream consumers that honor stated ceilings.
 //   - /metrics' live block answers the queue depth. It is the garnish
 //     fact: a read failure here voids only the queue.
+//   - /v1/status answers the engine's own fitted slot ceiling
+//     (concurrency.serving), the live in-flight count (activity.in_flight),
+//     and the model's context window (context.native). It is keyed like
+//     /slots: the same bearer, keyless answers when the engine is unkeyed.
+//     A read failure here voids only the stated ceiling, never the sample.
 //
 // The authority pair is health+slots: either failing fails the whole read,
 // because without residency an empty slot list cannot be told from
 // "unmaterialized" and without the list no pool fact has grounding.
-// /status is deliberately not read: observed in the fleet it serves stale
-// phase and token fields after an unload, while /metrics.live is freshly
-// stamped, so the queue comes from the surface that proves it lives.
+// /v1/status stands outside the pair, and is asked only of a loaded
+// instance: while the model is evicted a stated ceiling describes a pool
+// that is not there. The queue stays with /metrics: observed in the fleet,
+// /status serves stale phase and token fields after an unload, so the
+// queue keeps coming from the surface that proves it lives.
 //
 // Key policy of these surfaces: /health is served keyless by Strata's own
 // design, so it is always read without a credential. /slots and /metrics
@@ -84,10 +91,13 @@ type strataStatusDoc struct {
 // readStrataCapacity reads one Strata instance's capacity per the design's
 // state table: a loaded engine with a materialized pool states ceiling,
 // usage, queue, and per-slot context; a loaded engine with an empty pool
-// states residency and queue but withholds every pool counter; an evicted
-// model is listed with Loaded false and no capacity claims; a refusal or a
-// nameless health answer fails the read so the sweep publishes the honest
-// all-unknown sample.
+// states residency and queue, and publishes every pool counter too —
+// ceiling, usage, and the window through the engine-stated context —
+// whenever the engine states a ceiling, while an engine that states no
+// ceiling keeps the pool counters withheld; an evicted model is listed
+// with Loaded false and no capacity claims; a refusal or a nameless health
+// answer fails the read so the sweep publishes the honest all-unknown
+// sample.
 func (e *Executor) readStrataCapacity(ctx context.Context, engine string, port int) (engineCapacitySample, error) {
 	sample := engineCapacitySample{ObservedAt: time.Now()}
 

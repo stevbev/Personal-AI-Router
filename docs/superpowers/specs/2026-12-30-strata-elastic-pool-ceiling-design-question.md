@@ -5,9 +5,11 @@ SPDX-License-Identifier: Apache-2.0
 
 # Design question: what ceiling should PAIR state for an elastic Strata pool?
 
-Status: OPEN — raised from fleet observation on 2026-12-30 by the
-`feat/routing-capacity-truth` session (ledger R2A-30). This document hands
-the question to the omnibus Strata line; no decision is implied here.
+Status: Resolved 2026-12-31 by
+`2026-12-31-strata-stated-ceiling-v1status-design.md` — raised from fleet
+observation on 2026-12-30 by the `feat/routing-capacity-truth` session
+(ledger R2A-30). This document handed the question to the omnibus Strata
+line; the design named above records the decision.
 
 ## The question
 
