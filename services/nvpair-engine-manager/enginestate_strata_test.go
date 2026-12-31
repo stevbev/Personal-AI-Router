@@ -48,6 +48,15 @@ func strataMetrics(queued *int) string {
 	return `{"live":{"queued":` + v + `,"state":"idle"}}`
 }
 
+// strataStatus is the /v1/status slice the reader reads: the engine's own
+// fitted slot ceiling, its live in-flight count, and the model's native
+// context window.
+func strataStatus(serving, inFlight int) string {
+	return `{"activity":{"in_flight":` + strconv.Itoa(inFlight) +
+		`},"concurrency":{"serving":` + strconv.Itoa(serving) +
+		`},"context":{"native":65536}}`
+}
+
 func boolJSON(b bool) string {
 	if b {
 		return "true"
@@ -107,6 +116,27 @@ func TestReadStrataCapacity_WithholdsThePoolFromAnEmptySlotList(t *testing.T) {
 	require.NotNil(t, row.ServingModel)
 }
 
+// The elastic-pool case: model resident, pool dematerialized, engine
+// states its fitted ceiling. Routing must see capacity it could use.
+func TestReadStrataCapacity_LoadedIdlePoolPublishesStatedCeiling(t *testing.T) {
+	ex := llamaTestExecutor(t, "strata")
+	ex.client = capacityTransport(t, map[string]capacityRoute{
+		"/health":    ok(strataHealth(true)),
+		"/slots":     ok(strataSlots()),
+		"/v1/status": ok(strataStatus(2, 0)),
+		"/metrics":   ok(strataMetrics(intPtr(0))),
+	}, nil)
+	sample, err := ex.readStrataCapacity(context.Background(), "strata", 18500)
+	require.NoError(t, err)
+	require.NotNil(t, sample.SlotsTotal)
+	assert.Equal(t, 2, *sample.SlotsTotal, "the engine's stated pool, not the empty materialized one")
+	require.NotNil(t, sample.SlotsInUse)
+	assert.Equal(t, 0, *sample.SlotsInUse)
+	row := sample.Models[strataModel]
+	require.NotNil(t, row.ContextPerSlot)
+	assert.Equal(t, 65536, *row.ContextPerSlot, "the stated window carries the row across the idle pool")
+}
+
 // An evicted model is a stated cold fact, not free capacity: the row stays
 // in the inventory with Loaded false, every slot counter stays nil, and the
 // queue — a live fact of the serving process, not of residency — still
@@ -129,6 +159,23 @@ func TestReadStrataCapacity_ListsAnEvictedModelWithoutCapacityClaims(t *testing.
 	assert.Nil(t, row.InFlightEngine)
 	assert.Nil(t, row.ContextPerSlot)
 	require.NotNil(t, row.ServingModel)
+}
+
+// Residency gates the claim: an instance that says it is not loaded states
+// no pool, so its stated ceiling is never even asked for — the eviction's
+// honest unknown stays unknown.
+func TestReadStrataCapacity_UnloadedInstanceIgnoresTheStatedCeiling(t *testing.T) {
+	ex := llamaTestExecutor(t, "strata")
+	hits := map[string]int{}
+	ex.client = capacityTransport(t, map[string]capacityRoute{
+		"/health":  ok(strataHealth(false)),
+		"/slots":   ok(strataSlots()),
+		"/metrics": ok(strataMetrics(intPtr(0))),
+	}, hits)
+	sample, err := ex.readStrataCapacity(context.Background(), "strata", 18500)
+	require.NoError(t, err)
+	assert.Nil(t, sample.SlotsTotal, "residency stays the only capacity claim while unloaded")
+	assert.Zero(t, hits["/v1/status"], "an unloaded instance is not asked its status")
 }
 
 // A /health that names no model is a shape the fleet must never see from a

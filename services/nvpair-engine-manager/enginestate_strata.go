@@ -64,6 +64,23 @@ type strataMetricsDoc struct {
 	} `json:"live"`
 }
 
+// strataStatusDoc is the /v1/status slice the reader reads (#465): the
+// engine's own fitted slot ceiling and the live in-flight count. serving
+// is a pointer so "engine too old for the surface" (404) and "engine
+// states 1" stay distinguishable; a stated ceiling ≤ 0 is treated as
+// absent — a running engine cannot state one (its own floor is 1).
+type strataStatusDoc struct {
+	Activity struct {
+		InFlight int `json:"in_flight"`
+	} `json:"activity"`
+	Concurrency struct {
+		Serving *int `json:"serving"`
+	} `json:"concurrency"`
+	Context struct {
+		Native int `json:"native"`
+	} `json:"context"`
+}
+
 // readStrataCapacity reads one Strata instance's capacity per the design's
 // state table: a loaded engine with a materialized pool states ceiling,
 // usage, queue, and per-slot context; a loaded engine with an empty pool
@@ -119,31 +136,63 @@ func (e *Executor) readStrataCapacity(ctx context.Context, engine string, port i
 		sample.QueueLength = metrics.Live.Queued
 	}
 
+	// A stated ceiling is only asked of a loaded instance: while the model
+	// is evicted the ceiling describes a pool that is not there, and the
+	// residency fact from /health stays the only capacity claim. A read
+	// failure of any kind voids the ceiling alone, never the sample.
+	var status strataStatusDoc
+	statusOK := false
+	if health.Loaded {
+		if err := e.readEngineStateAuth(ctx, port, "/v1/status", bearer, &status); err != nil {
+			slog.Debug("strata status unreadable", "engine", engine, "err", err)
+		} else if status.Concurrency.Serving != nil && *status.Concurrency.Serving > 0 {
+			statusOK = true
+		}
+	}
+
 	row := modelCapacity{
 		Loaded:       health.Loaded,
 		ServingModel: &health.Model,
 	}
-	if len(slots) > 0 {
-		busy := 0
-		for _, slot := range slots {
-			if slot.IsProcessing {
-				busy++
-			}
+	busy := 0
+	for _, slot := range slots {
+		if slot.IsProcessing {
+			busy++
 		}
-		total := len(slots)
+	}
+	total := len(slots)
+	inUse := busy
+	// One model per instance means one slot sizing; the first entry's
+	// window is that model's. A future multi-sizing build would need a
+	// unanimity rule like llama.cpp's, not this line.
+	ctxPerSlot := 0
+	if len(slots) > 0 {
+		ctxPerSlot = slots[0].NCTX
+	}
+	if statusOK {
+		serving := *status.Concurrency.Serving
+		if serving > total {
+			total = serving
+		}
+		if status.Activity.InFlight > inUse {
+			inUse = status.Activity.InFlight
+		}
+		if ctxPerSlot == 0 && status.Context.Native > 0 {
+			ctxPerSlot = status.Context.Native
+		}
+	}
+	if total > 0 {
 		sample.SlotsTotal = &total
-		sample.SlotsInUse = &busy
+		sample.SlotsInUse = &inUse
 		// The same pointer serves both counters deliberately: for Strata the
-		// busy slots ARE the model's in-flight requests — one model per
-		// instance, one request per slot — so the engine-level and row-level
-		// figures are one fact, and nothing downstream mutates a sample's
-		// pointers, only copies them into fresh wire values.
-		row.InFlightEngine = &busy
-		// One model per instance means one slot sizing; the first entry's
-		// window is that model's. A future multi-sizing build would need a
-		// unanimity rule like llama.cpp's, not this line.
-		ctxPerSlot := slots[0].NCTX
-		row.ContextPerSlot = &ctxPerSlot
+		// engine-level and row-level usage figures are one fact — one model
+		// per instance — so they share one number, and nothing downstream
+		// mutates a sample's pointers, only copies them into fresh wire
+		// values.
+		row.InFlightEngine = &inUse
+		if ctxPerSlot > 0 {
+			row.ContextPerSlot = &ctxPerSlot
+		}
 	}
 	sample.Models = map[string]modelCapacity{health.Model: row}
 
