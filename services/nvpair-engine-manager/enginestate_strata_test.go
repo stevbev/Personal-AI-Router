@@ -174,6 +174,60 @@ func TestReadStrataCapacity_MaterializedPoolOutranksLowerStatedCeiling(t *testin
 	assert.Equal(t, 2, *sample.SlotsInUse)
 }
 
+// An unreported slot window (n_ctx 0) is never published as a zero-context
+// claim: the engine-stated context.native replaces it while a stated
+// ceiling is in play; with no stated context at all it stays unreported.
+func TestReadStrataCapacity_UnreportedSlotWindowTakesTheStatedContext(t *testing.T) {
+	// The slot is busy, so this also pins usage taken from the slot when
+	// busy == in_flight rather than only from the engine's live count.
+	const slotWithoutWindow = `{"id":0,"n_ctx":0,"is_processing":true,"n_prompt_tokens":0}`
+	t.Run("with a stated context the slot's unreported window is replaced", func(t *testing.T) {
+		ex := llamaTestExecutor(t, "strata")
+		ex.client = capacityTransport(t, map[string]capacityRoute{
+			"/health":    ok(strataHealth(true)),
+			"/slots":     ok(strataSlots(slotWithoutWindow)),
+			"/v1/status": ok(strataStatus(2, 1)),
+		}, nil)
+		sample, err := ex.readStrataCapacity(context.Background(), "strata", 18500)
+		require.NoError(t, err)
+		row := sample.Models[strataModel]
+		require.NotNil(t, row.ContextPerSlot)
+		assert.Equal(t, 65536, *row.ContextPerSlot, "the stated native window replaces the unreported one, never a zero claim")
+		requireReported(t, "SlotsInUse", sample.SlotsInUse, 1)
+	})
+	t.Run("with no stated context the unreported window stays unreported", func(t *testing.T) {
+		ex := llamaTestExecutor(t, "strata")
+		ex.client = capacityTransport(t, map[string]capacityRoute{
+			"/health": ok(strataHealth(true)),
+			"/slots":  ok(strataSlots(slotWithoutWindow)),
+		}, nil)
+		sample, err := ex.readStrataCapacity(context.Background(), "strata", 18500)
+		require.NoError(t, err)
+		row := sample.Models[strataModel]
+		assert.Nil(t, row.ContextPerSlot, "an unreported window with nothing stated stays unreported")
+	})
+}
+
+// A stated ceiling of zero is not a claim a running engine can make, so it
+// is treated as absent: the materialized pool speaks for itself — its
+// length as the ceiling, the slot's own window as the context, and never
+// the status surface's native fallback.
+func TestReadStrataCapacity_CeilingNotAboveZeroBehavesAsAbsent(t *testing.T) {
+	ex := llamaTestExecutor(t, "strata")
+	ex.client = capacityTransport(t, map[string]capacityRoute{
+		"/health":    ok(strataHealth(true)),
+		"/slots":     ok(strataSlots(`{"id":0,"n_ctx":4096,"is_processing":false,"n_prompt_tokens":0}`)),
+		"/v1/status": ok(strataStatus(0, 0)),
+	}, nil)
+	sample, err := ex.readStrataCapacity(context.Background(), "strata", 18500)
+	require.NoError(t, err)
+	requireReported(t, "SlotsTotal (the materialized length)", sample.SlotsTotal, 1)
+	requireReported(t, "SlotsInUse", sample.SlotsInUse, 0)
+	row := sample.Models[strataModel]
+	require.NotNil(t, row.ContextPerSlot)
+	assert.Equal(t, 4096, *row.ContextPerSlot, "the slot's own window, never the native 65536 of an absent ceiling")
+}
+
 // An evicted model is a stated cold fact, not free capacity: the row stays
 // in the inventory with Loaded false, every slot counter stays nil, and the
 // queue — a live fact of the serving process, not of residency — still
