@@ -171,6 +171,10 @@ func (e *Executor) readStrataCapacity(ctx context.Context, engine string, port i
 	}
 	if statusOK {
 		serving := *status.Concurrency.Serving
+		if serving < len(slots) {
+			slog.Debug("strata states a smaller pool than materialized",
+				"engine", engine, "port", port, "serving", serving, "materialized", len(slots))
+		}
 		if serving > total {
 			total = serving
 		}

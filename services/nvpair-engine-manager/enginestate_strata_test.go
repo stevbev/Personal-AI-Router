@@ -156,6 +156,24 @@ func TestReadStrataCapacity_SoloPathRequestCountsInUseOnStatedCeiling(t *testing
 	assert.Equal(t, 1, *sample.Models[strataModel].InFlightEngine)
 }
 
+// The engine contradicting its own live state: a pool that is materialized
+// and running beats the lower ceiling the engine states about itself.
+func TestReadStrataCapacity_MaterializedPoolOutranksLowerStatedCeiling(t *testing.T) {
+	ex := llamaTestExecutor(t, "strata")
+	ex.client = capacityTransport(t, map[string]capacityRoute{
+		"/health":    ok(strataHealth(true)),
+		"/slots":     ok(strataSlots(strataSlotBusy, strataSlotIdle)),
+		"/v1/status": ok(strataStatus(1, 2)),
+		"/metrics":   ok(strataMetrics(intPtr(0))),
+	}, nil)
+	sample, err := ex.readStrataCapacity(context.Background(), "strata", 18500)
+	require.NoError(t, err)
+	require.NotNil(t, sample.SlotsTotal)
+	assert.Equal(t, 2, *sample.SlotsTotal, "a pool the engine is running beats its own lower claim")
+	require.NotNil(t, sample.SlotsInUse)
+	assert.Equal(t, 2, *sample.SlotsInUse)
+}
+
 // An evicted model is a stated cold fact, not free capacity: the row stays
 // in the inventory with Loaded false, every slot counter stays nil, and the
 // queue — a live fact of the serving process, not of residency — still
