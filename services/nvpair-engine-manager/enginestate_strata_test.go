@@ -57,6 +57,22 @@ func strataStatus(serving, inFlight int) string {
 		`},"context":{"native":65536}}`
 }
 
+// strataStatusCeilingOnly is /v1/status stating the fitted ceiling with no
+// activity block at all: the spelling of an engine that never reports the
+// in-flight counter.
+func strataStatusCeilingOnly(serving int) string {
+	return `{"concurrency":{"serving":` + strconv.Itoa(serving) +
+		`},"context":{"native":65536}}`
+}
+
+// strataStatusNullActivity is /v1/status with the activity block present and
+// in_flight null: the engine names the counter and states that it is not
+// measuring it.
+func strataStatusNullActivity(serving int) string {
+	return `{"activity":{"in_flight":null},"concurrency":{"serving":` + strconv.Itoa(serving) +
+		`},"context":{"native":65536}}`
+}
+
 func boolJSON(b bool) string {
 	if b {
 		return "true"
@@ -154,6 +170,76 @@ func TestReadStrataCapacity_SoloPathRequestCountsInUseOnStatedCeiling(t *testing
 	assert.Equal(t, 1, *sample.SlotsInUse)
 	require.NotNil(t, sample.Models[strataModel].InFlightEngine)
 	assert.Equal(t, 1, *sample.Models[strataModel].InFlightEngine)
+}
+
+// Usage needs an engine that states it: with an empty pool and no stated
+// activity counter there is no usage fact to publish, and the ceiling the
+// engine stated stands alone — a zero there would be a guess, not a reading.
+// Absent key and null are the same absence; the third case separates them
+// from a stated zero, which is a fact and publishes.
+func TestReadStrataCapacity_WithholdsUsageTheEngineNeverStated(t *testing.T) {
+	t.Run("an engine with no activity block states no usage", func(t *testing.T) {
+		ex := llamaTestExecutor(t, "strata")
+		ex.client = capacityTransport(t, map[string]capacityRoute{
+			"/health":    ok(strataHealth(true)),
+			"/slots":     ok(strataSlots()),
+			"/v1/status": ok(strataStatusCeilingOnly(2)),
+			"/metrics":   ok(strataMetrics(intPtr(0))),
+		}, nil)
+		sample, err := ex.readStrataCapacity(context.Background(), "strata", 18500)
+		require.NoError(t, err)
+		requireReported(t, "SlotsTotal (the engine's stated ceiling)", sample.SlotsTotal, 2)
+		requireUnknown(t, "SlotsInUse (an unstated counter is never a zero)", sample.SlotsInUse)
+		row := sample.Models[strataModel]
+		assert.Nil(t, row.InFlightEngine, "usage the engine never stated is not stamped")
+	})
+	t.Run("a null in_flight is the engine's not-measuring and states no usage", func(t *testing.T) {
+		ex := llamaTestExecutor(t, "strata")
+		ex.client = capacityTransport(t, map[string]capacityRoute{
+			"/health":    ok(strataHealth(true)),
+			"/slots":     ok(strataSlots()),
+			"/v1/status": ok(strataStatusNullActivity(2)),
+			"/metrics":   ok(strataMetrics(intPtr(0))),
+		}, nil)
+		sample, err := ex.readStrataCapacity(context.Background(), "strata", 18500)
+		require.NoError(t, err)
+		requireReported(t, "SlotsTotal (the engine's stated ceiling)", sample.SlotsTotal, 2)
+		requireUnknown(t, "SlotsInUse (a null counter is never a zero)", sample.SlotsInUse)
+		row := sample.Models[strataModel]
+		assert.Nil(t, row.InFlightEngine, "the not-measuring spelling is not stamped either")
+	})
+	t.Run("a stated zero is a fact and publishes", func(t *testing.T) {
+		ex := llamaTestExecutor(t, "strata")
+		ex.client = capacityTransport(t, map[string]capacityRoute{
+			"/health":    ok(strataHealth(true)),
+			"/slots":     ok(strataSlots()),
+			"/v1/status": ok(strataStatus(2, 0)),
+			"/metrics":   ok(strataMetrics(intPtr(0))),
+		}, nil)
+		sample, err := ex.readStrataCapacity(context.Background(), "strata", 18500)
+		require.NoError(t, err)
+		requireReported(t, "SlotsInUse (a stated zero is a fact)", sample.SlotsInUse, 0)
+		requireReported(t, "Models[...].InFlightEngine", sample.Models[strataModel].InFlightEngine, 0)
+	})
+}
+
+// Ceiling and usage publish as the engine states them, each on its own: with
+// the pool empty, a stated ceiling of 1, and 2 requests in flight, the row
+// keeps the ceiling at 1 and the live usage at 2 rather than clamping —
+// an engine at odds with itself is shown at odds.
+func TestReadStrataCapacity_UsageIsNeverClampedToTheStatedCeiling(t *testing.T) {
+	ex := llamaTestExecutor(t, "strata")
+	ex.client = capacityTransport(t, map[string]capacityRoute{
+		"/health":    ok(strataHealth(true)),
+		"/slots":     ok(strataSlots()),
+		"/v1/status": ok(strataStatus(1, 2)),
+		"/metrics":   ok(strataMetrics(intPtr(0))),
+	}, nil)
+	sample, err := ex.readStrataCapacity(context.Background(), "strata", 18500)
+	require.NoError(t, err)
+	requireReported(t, "SlotsTotal (the stated ceiling stands)", sample.SlotsTotal, 1)
+	requireReported(t, "SlotsInUse (usage is never clamped)", sample.SlotsInUse, 2)
+	requireReported(t, "Models[...].InFlightEngine", sample.Models[strataModel].InFlightEngine, 2)
 }
 
 // The engine contradicting its own live state: a pool that is materialized

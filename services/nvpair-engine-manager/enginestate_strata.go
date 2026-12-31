@@ -76,9 +76,12 @@ type strataMetricsDoc struct {
 // is a pointer so "engine too old for the surface" (404) and "engine
 // states 1" stay distinguishable; a stated ceiling ≤ 0 is treated as
 // absent — a running engine cannot state one (its own floor is 1).
+// in_flight is a pointer for the same reason at the other end: "engine
+// states no activity counter" and "engine states 0" are different facts,
+// and only the stated zero may publish.
 type strataStatusDoc struct {
 	Activity struct {
-		InFlight int `json:"in_flight"`
+		InFlight *int `json:"in_flight"`
 	} `json:"activity"`
 	Concurrency struct {
 		Serving *int `json:"serving"`
@@ -172,6 +175,10 @@ func (e *Executor) readStrataCapacity(ctx context.Context, engine string, port i
 	}
 	total := len(slots)
 	inUse := busy
+	// Usage needs a source: a materialized pool (busy is the measured
+	// floor) or a stated in-flight counter. An empty pool with no stated
+	// activity has no usage fact to make, and zero would be a guess.
+	usageStated := len(slots) > 0
 	// One model per instance means one slot sizing; the first entry's
 	// window is that model's. A future multi-sizing build would need a
 	// unanimity rule like llama.cpp's, not this line.
@@ -188,8 +195,11 @@ func (e *Executor) readStrataCapacity(ctx context.Context, engine string, port i
 		if serving > total {
 			total = serving
 		}
-		if status.Activity.InFlight > inUse {
-			inUse = status.Activity.InFlight
+		if status.Activity.InFlight != nil {
+			usageStated = true
+			if *status.Activity.InFlight > inUse {
+				inUse = *status.Activity.InFlight
+			}
 		}
 		if ctxPerSlot == 0 && status.Context.Native > 0 {
 			ctxPerSlot = status.Context.Native
@@ -197,6 +207,11 @@ func (e *Executor) readStrataCapacity(ctx context.Context, engine string, port i
 	}
 	if total > 0 {
 		sample.SlotsTotal = &total
+		if ctxPerSlot > 0 {
+			row.ContextPerSlot = &ctxPerSlot
+		}
+	}
+	if usageStated {
 		sample.SlotsInUse = &inUse
 		// The same pointer serves both counters deliberately: for Strata the
 		// engine-level and row-level usage figures are one fact — one model
@@ -204,9 +219,6 @@ func (e *Executor) readStrataCapacity(ctx context.Context, engine string, port i
 		// mutates a sample's pointers, only copies them into fresh wire
 		// values.
 		row.InFlightEngine = &inUse
-		if ctxPerSlot > 0 {
-			row.ContextPerSlot = &ctxPerSlot
-		}
 	}
 	sample.Models = map[string]modelCapacity{health.Model: row}
 
