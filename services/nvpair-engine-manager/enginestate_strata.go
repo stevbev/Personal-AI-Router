@@ -29,16 +29,19 @@
 // /v1/status stands outside the pair, and is asked only of a loaded
 // instance: while the model is evicted a stated ceiling describes a pool
 // that is not there. The queue stays with /metrics: observed in the fleet,
-// /status serves stale phase and token fields after an unload, so the
-// queue keeps coming from the surface that proves it lives.
+// the engine's unversioned /status surface (not the /v1/status read above)
+// serves stale phase and token fields after an unload, so the queue keeps
+// coming from the surface that proves it lives.
 //
 // Key policy of these surfaces: /health is served keyless by Strata's own
-// design, so it is always read without a credential. /slots and /metrics
-// answer keyless for console-started instances (and for any instance whose
-// operator chose the keyless sentinel); a GUI-launched instance gates them
-// behind a key the GUI generated, and a 401 there resolves that key from
-// the instance config once per sweep (enginestate_strata_key.go) — the key
-// is a credential: never logged, never wrapped into an error, loopback-only.
+// design, so it is always read without a credential. /slots, /metrics, and
+// /v1/status answer keyless for console-started instances (and for any
+// instance whose operator chose the keyless sentinel); a GUI-launched
+// instance gates them behind a key the GUI generated, and a 401 there
+// resolves that key from the instance config once per sweep
+// (enginestate_strata_key.go) — the /v1/status read then rides the bearer
+// the /slots retry settled. The key is a credential: never logged, never
+// wrapped into an error, loopback-only.
 
 package main
 
@@ -94,13 +97,14 @@ type strataStatusDoc struct {
 // readStrataCapacity reads one Strata instance's capacity per the design's
 // state table: a loaded engine with a materialized pool states ceiling,
 // usage, queue, and per-slot context; a loaded engine with an empty pool
-// states residency and queue, and publishes every pool counter too —
-// ceiling, usage, and the window through the engine-stated context —
-// whenever the engine states a ceiling, while an engine that states no
-// ceiling keeps the pool counters withheld; an evicted model is listed
-// with Loaded false and no capacity claims; a refusal or a nameless health
-// answer fails the read so the sweep publishes the honest all-unknown
-// sample.
+// states residency and queue, and publishes the pool counters the engine
+// itself states in that window — its ceiling, its in-flight usage when it
+// stated one (an unstated counter stays absent, never zero), and the
+// window through the engine-stated context — whenever the engine states a
+// ceiling, while an engine that states no ceiling keeps the pool counters
+// withheld; an evicted model is listed with Loaded false and no capacity
+// claims; a refusal or a nameless health answer fails the read so the
+// sweep publishes the honest all-unknown sample.
 func (e *Executor) readStrataCapacity(ctx context.Context, engine string, port int) (engineCapacitySample, error) {
 	sample := engineCapacitySample{ObservedAt: time.Now()}
 
